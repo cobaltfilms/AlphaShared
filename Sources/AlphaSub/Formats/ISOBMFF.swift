@@ -113,16 +113,34 @@ struct MP4SampleTable {
 
     struct Chunk { var offset: UInt64; var firstSample: Int; var count: Int }
 
+    /// Chunks with their samples, the stsc run for each found with a cursor.
+    /// Searching the whole table for every chunk made a file of 20 000
+    /// chunks and 10 000 stsc entries take minutes (security review
+    /// 2026-12-02, L-1). The run for chunk c is still the last entry whose
+    /// first chunk is at most c + 1.
     var chunks: [Chunk] {
         var out: [Chunk] = []
+        out.reserveCapacity(chunkOffsets.count)
+        let runs = stsc.enumerated().sorted { ($0.element.first, $0.offset) < ($1.element.first, $1.offset) }.map(\.element)
+        var run = -1
         var sample = 0
         for (c, offset) in chunkOffsets.enumerated() {
-            let n = stsc.last(where: { $0.first <= c + 1 })?.perChunk ?? 0
+            while run + 1 < runs.count, runs[run + 1].first <= c + 1 { run += 1 }
+            let n = run >= 0 ? runs[run].perChunk : 0
             out.append(Chunk(offset: offset, firstSample: sample,
                              count: max(0, min(n, sampleSizes.count - sample))))
-            sample += n
+            sample = min(sample + n, sampleSizes.count)
         }
         return out
+    }
+
+    /// The track's samples together fit in the file. Each is distinct bytes
+    /// of it, so more is a table that points chunks at the same bytes over
+    /// and over: 1 MB samples in 20 000 chunks all at one offset made the
+    /// caption reader walk 20 GB of a 1 MB file (L-1).
+    func checkSampleBytes(fileSize: Int) throws {
+        let total = sampleSizes.reduce(UInt64(0)) { $0 + UInt64($1) }
+        guard total <= UInt64(fileSize) else { throw MP4Error.malformed("samples larger than the file") }
     }
 
     /// Presentation order of each sample (0-based rank by dts + composition offset).

@@ -36,6 +36,7 @@ public enum H264CaptionCarriage {
         let tables = try file.traks.map { try MP4SampleTable(trak: $0) }
         guard let v = videoTrackIndex(tables), let lengthSize = tables[v].nalLengthSize else { throw MP4Error.noAVCTrack }
         let video = tables[v]
+        for table in tables { try table.checkSampleBytes(fileSize: file.data.count) }
 
         let rate = try frameRate(of: video, preferring: startTimecode)
         let start = startFrame(startTimecode, rate: rate)
@@ -60,11 +61,32 @@ public enum H264CaptionCarriage {
         }
         located.sort { $0.oldOffset < $1.oldOffset }
 
+        // Every chunk is copied once, so chunks that share bytes multiply the
+        // output: a small file whose audio chunks all sat at offset 0 wrote
+        // 302 MB, and pushed the offsets past what stco holds (security
+        // review 2026-12-02, L-1). Chunks must not overlap.
+        var previousEnd: UInt64 = 0
+        for item in located {
+            let chunk = allChunks[item.track][item.chunk]
+            let sizes = tables[item.track].sampleSizes
+            let length = (chunk.firstSample..<(chunk.firstSample + chunk.count)).reduce(UInt64(0)) { $0 + UInt64(sizes[$1]) }
+            guard length > 0 else { continue }
+            let fileSize = UInt64(file.data.count)
+            guard item.oldOffset <= fileSize, length <= fileSize - item.oldOffset else {
+                throw MP4Error.malformed("chunk past the file")
+            }
+            guard item.oldOffset >= previousEnd else { throw MP4Error.malformed("overlapping chunks") }
+            previousEnd = item.oldOffset + length
+        }
+
         var newVideoSizes = video.sampleSizes
         for chunk in allChunks[v] {
             var offset = chunk.offset
             for s in chunk.firstSample..<(chunk.firstSample + chunk.count) {
-                newVideoSizes[s] = UInt32(try rewrite(s, offset: offset).count)
+                guard let size = UInt32(exactly: try rewrite(s, offset: offset).count) else {
+                    throw MP4Error.malformed("sample \(s) too large")
+                }
+                newVideoSizes[s] = size
                 offset += UInt64(video.sampleSizes[s])
             }
         }
@@ -79,7 +101,9 @@ public enum H264CaptionCarriage {
         }
         let payloadLength = cursor
         let largeMdat = payloadLength + 8 > 0xFFFF_FFFF
-        let wide = largeMdat || UInt64(file.data.count) + payloadLength / 2 > 0xFFFF_0000
+        let mdatHeader: [UInt8] = largeMdat
+            ? MP4Bytes.be32(1) + MP4Bytes.fourCC("mdat") + MP4Bytes.be64(payloadLength + 16)
+            : MP4Bytes.be32(UInt32(payloadLength + 8)) + MP4Bytes.fourCC("mdat")
 
         // Everything before the media data except what is rebuilt.
         var preamble: [UInt8] = []
@@ -87,7 +111,7 @@ public enum H264CaptionCarriage {
             preamble += [UInt8](file.data[(file.data.startIndex + box.range.lowerBound)..<(file.data.startIndex + box.range.upperBound)])
         }
 
-        func buildMoov(base: UInt64) -> [UInt8] {
+        func buildMoov(base: UInt64, wide: Bool) -> [UInt8] {
             var moov = file.moov
             var trakSeen = 0
             for i in moov.children.indices where moov.children[i].type == "trak" {
@@ -117,12 +141,15 @@ public enum H264CaptionCarriage {
             return moov.serialized()
         }
 
-        let mdatHeader: [UInt8] = largeMdat
-            ? MP4Bytes.be32(1) + MP4Bytes.fourCC("mdat") + MP4Bytes.be64(payloadLength + 16)
-            : MP4Bytes.be32(UInt32(payloadLength + 8)) + MP4Bytes.fourCC("mdat")
-        let moovSize = UInt64(buildMoov(base: 0).count)
-        let base = UInt64(preamble.count) + moovSize + UInt64(mdatHeader.count)
-        let moov = buildMoov(base: base)
+        // 32-bit offsets when the last chunk's, written that way, still fits;
+        // otherwise co64. Decided from the real maximum rather than guessed
+        // from the file size, so `UInt32(_:)` in buildMoov can never trap.
+        func base(wide: Bool) -> UInt64 {
+            UInt64(preamble.count) + UInt64(buildMoov(base: 0, wide: wide).count) + UInt64(mdatHeader.count)
+        }
+        let wide = largeMdat || base(wide: false) + payloadLength > 0xFFFF_FFFF
+        let moovSize = UInt64(buildMoov(base: 0, wide: wide).count)
+        let moov = buildMoov(base: base(wide: wide), wide: wide)
         precondition(UInt64(moov.count) == moovSize, "moov size must not depend on the offsets")
 
         // Pass 2: write.
@@ -172,6 +199,7 @@ public enum H264CaptionCarriage {
         let tables = try file.traks.map { try MP4SampleTable(trak: $0) }
         guard let v = videoTrackIndex(tables), let lengthSize = tables[v].nalLengthSize else { throw MP4Error.noAVCTrack }
         let video = tables[v]
+        try video.checkSampleBytes(fileSize: file.data.count)
         let rate = try frameRate(of: video, preferring: startTimecode)
         let start = startFrame(startTimecode, rate: rate)
         let rank = video.presentationRank

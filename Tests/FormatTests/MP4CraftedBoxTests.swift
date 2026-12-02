@@ -1,4 +1,5 @@
 import XCTest
+import AlphaSubCore
 @testable import AlphaSubFormats
 
 /// Box sizes an MP4 states are checked against the bytes present (security
@@ -94,5 +95,107 @@ final class MP4CraftedBoxTests: XCTestCase {
             let url = try file(mp4(chunkOffsetBox: box("co64", be32(0) + be32(1) + be64(offset))))
             XCTAssertThrowsError(try H264CaptionCarriage.extract(from: url))
         }
+    }
+
+    // MARK: Sample tables that point at the same bytes (re-review)
+
+    /// One track's sample table: stsz, stts, stsc and stco given whole.
+    private func table(_ type: String, entry: [UInt8], sizes: [UInt8], stsc: [UInt8], offsets: [UInt8]) -> [UInt8] {
+        let sampleEntry = be32(UInt32(8 + 78 + entry.count)) + Array(type.utf8) + [UInt8](repeating: 0, count: 78) + entry
+        let count = (sizes.count >= 12 ? sizes[8..<12].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } : 0)
+        return box("stbl", box("stsd", be32(0) + be32(1) + sampleEntry) + box("stsz", sizes)
+                   + box("stts", be32(0) + be32(1) + be32(count) + be32(1001)) + box("stsc", stsc) + box("stco", offsets))
+    }
+
+    private func trak(_ handler: String, _ stbl: [UInt8], timescale: UInt32 = 30000) -> [UInt8] {
+        let hdlr = box("hdlr", be32(0) + be32(0) + Array(handler.utf8) + [UInt8](repeating: 0, count: 12))
+        let mdhd = box("mdhd", be32(0) + be32(0) + be32(0) + be32(timescale) + be32(2002) + be32(0))
+        return box("trak", box("mdia", hdlr + mdhd + box("minf", stbl)))
+    }
+
+    private let avcC: [UInt8] = [0, 0, 0, 15] + Array("avcC".utf8) + [1, 0x64, 0, 0x1F, 0xFF, 0xE0, 0]
+
+    /// A file whose `moov` is built twice: once to learn its size, once with
+    /// the chunk offsets pointing at `mdat`.
+    private func movie(prefix: [UInt8] = [], moov: (UInt32) -> [UInt8], mdat: [UInt8]) -> [UInt8] {
+        let head = box("ftyp", Array("isom".utf8) + be32(0)) + prefix
+        let offset = UInt32(head.count + moov(0).count + 8)
+        return head + moov(offset) + box("mdat", mdat)
+    }
+
+    /// One H.264 sample of `size` bytes: a single slice NAL.
+    private func sample(_ size: Int) -> [UInt8] { be32(UInt32(size - 4)) + [0x41] + [UInt8](repeating: 0, count: size - 5) }
+
+    /// 2 000 chunks, each one 1 MB sample, all at the same offset of a 1 MB
+    /// file: the caption reader walked 2 GB, and quadratic work like it took
+    /// six minutes. The samples together must fit in the file.
+    func testSamplesLargerThanTheFileAreRefused() throws {
+        let n = 2_000, size = 1 << 20
+        let bytes = movie(moov: { off in
+            box("moov", self.trak("vide", self.table("avc1", entry: self.avcC,
+                sizes: self.be32(0) + self.be32(UInt32(size)) + self.be32(UInt32(n)),
+                stsc: self.be32(0) + self.be32(1) + self.be32(1) + self.be32(1) + self.be32(1),
+                offsets: self.be32(0) + self.be32(UInt32(n)) + Array((0..<n).map { _ in self.be32(off) }.joined()))))
+        }, mdat: sample(size))
+        let url = try file(bytes)
+        let started = Date()
+        XCTAssertThrowsError(try H264CaptionCarriage.extract(from: url))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
+    /// 20 000 chunks and 10 000 stsc entries, none of which applies: the run
+    /// for each chunk was searched for over the whole table.
+    func testChunkRunsAreFoundWithoutRescanningTheTable() throws {
+        let chunks = 20_000, entries = 10_000
+        let stsc = be32(0) + be32(UInt32(entries)) + Array((0..<entries).map { _ in self.be32(0xFFFF_FFFF) + self.be32(1) + self.be32(1) }.joined())
+        let bytes = movie(moov: { off in
+            box("moov", self.trak("vide", self.table("avc1", entry: self.avcC,
+                sizes: self.be32(0) + self.be32(16) + self.be32(2), stsc: stsc,
+                offsets: self.be32(0) + self.be32(UInt32(chunks)) + Array((0..<chunks).map { _ in self.be32(off) }.joined()))))
+        }, mdat: sample(16) + sample(16))
+        let url = try file(bytes)
+        let started = Date()
+        _ = try? H264CaptionCarriage.extract(from: url)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
+    /// A second track whose chunks all sit at offset 0: every chunk was
+    /// copied, so a small file wrote hundreds of megabytes, and the offsets
+    /// passed what a 32-bit stco holds (`UInt32(_:)` trapped).
+    func testEmbeddingRefusesOverlappingChunks() throws {
+        let cue = Subtitle(startTime: Timecode(totalFrames: 0, frameRate: .fps29_97_ndf),
+                           endTime: Timecode(totalFrames: 1, frameRate: .fps29_97_ndf),
+                           textBlocks: [TextBlock(segments: [TextSegment(text: "x")])])
+        let track = Track(name: "t", language: "", subtitles: [cue], formatOrigin: nil, frameRate: .fps29_97_ndf)
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("embedded-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: destination) }
+
+        // 300 chunks of 1 MB (more than the file), then 4 of 64 KB (less,
+        // but on top of each other).
+        for (m, size) in [(300, 1 << 20), (4, 64 << 10)] {
+        let bytes = movie(prefix: box("uuid", [UInt8](repeating: 0, count: 1 << 20)), moov: { off in
+            let video = self.trak("vide", self.table("avc1", entry: self.avcC,
+                sizes: self.be32(0) + self.be32(16) + self.be32(2),
+                stsc: self.be32(0) + self.be32(1) + self.be32(1) + self.be32(2) + self.be32(1),
+                offsets: self.be32(0) + self.be32(1) + self.be32(off)))
+            let audio = self.trak("soun", self.table("sowt", entry: [],
+                sizes: self.be32(0) + self.be32(UInt32(size)) + self.be32(UInt32(m)),
+                stsc: self.be32(0) + self.be32(1) + self.be32(1) + self.be32(1) + self.be32(1),
+                offsets: self.be32(0) + self.be32(UInt32(m)) + Array((0..<m).map { _ in self.be32(0) }.joined())), timescale: 48_000)
+            return box("moov", video + audio)
+        }, mdat: sample(16) + sample(16))
+        let url = try file(bytes)
+        XCTAssertThrowsError(try H264CaptionCarriage.embed(track, from: url, to: destination), "\(m) × \(size)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        }
+
+        // The same file without the second track's overlap embeds.
+        let fine = movie(moov: { off in
+            box("moov", self.trak("vide", self.table("avc1", entry: self.avcC,
+                sizes: self.be32(0) + self.be32(16) + self.be32(2),
+                stsc: self.be32(0) + self.be32(1) + self.be32(1) + self.be32(2) + self.be32(1),
+                offsets: self.be32(0) + self.be32(1) + self.be32(off))))
+        }, mdat: sample(16) + sample(16))
+        XCTAssertNoThrow(try H264CaptionCarriage.embed(track, from: try file(fine), to: destination))
     }
 }

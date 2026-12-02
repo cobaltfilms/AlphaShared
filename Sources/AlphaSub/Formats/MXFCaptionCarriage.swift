@@ -77,6 +77,12 @@ public enum MXFCaptionCarriage {
     /// and Length, both Int64). Clamped to 0...2^40 — no file has a trillion
     /// edit units — so that sums with entry numbers cannot overflow, which
     /// `Int(UInt64)` and the sums did on a crafted value (L-1).
+    /// A four-byte property value, or nil when the property is shorter.
+    private static func u32(_ v: [UInt8]?) -> UInt32? {
+        guard let v, v.count >= 4 else { return nil }
+        return MP4Bytes.u32(v, 0)
+    }
+
     private static func indexPosition(_ v: [UInt8]) -> Int {
         guard v.count >= 8 else { return 0 }
         return Int(min(max(Int64(bitPattern: MP4Bytes.u64(v, 0)), 0), 1 << 40))
@@ -353,9 +359,17 @@ public enum MXFCaptionCarriage {
               let matVideo = tracks(of: matIdx).first(where: isPicture)
         else { throw MXFError.unsupported("no picture track") }
 
-        func trackID(_ t: Int) -> UInt32 { sets[t].prop(0x4801).map { MP4Bytes.u32($0, 0) } ?? 0 }
-        let newFileID = (tracks(of: fileIdx).map(trackID).max() ?? 0) + 1
-        let newMatID = (tracks(of: matIdx).map(trackID).max() ?? 0) + 1
+        // A property is as long as the file says: an empty TrackID was read
+        // past its end, and a TrackID of 0xFFFFFFFF overflowed the + 1
+        // (security review 2026-12-02, L-1).
+        func trackID(_ t: Int) -> UInt32 { u32(sets[t].prop(0x4801)) ?? 0 }
+        func nextID(_ pkg: Int) throws -> UInt32 {
+            let (next, overflow) = (tracks(of: pkg).map(trackID).max() ?? 0).addingReportingOverflow(1)
+            guard !overflow else { throw MXFError.unsupported("no free track ID") }
+            return next
+        }
+        let newFileID = try nextID(fileIdx)
+        let newMatID = try nextID(matIdx)
         let seed = sets[fileIdx].uid ?? []
         let editRate = sets[fileVideo].prop(0x4B01) ?? [0, 0, 0, 25, 0, 0, 0, 1]
 
@@ -750,7 +764,7 @@ public enum MXFCaptionCarriage {
         let startPosition = props.first { $0.tag == 0x3F0C }.map { indexPosition($0.value) } ?? 0
         for k in props.indices {
             switch props[k].tag {
-            case 0x3F05 where MP4Bytes.u32(props[k].value, 0) != 0:
+            case 0x3F05 where (u32(props[k].value) ?? 0) != 0:
                 let sizes = Set(zip(units.dropFirst(), units).map { $0.element - $1.element })
                 guard sizes.count == 1, let size = sizes.first else {
                     throw MXFError.unsupported("variable edit-unit size under a constant-rate index")

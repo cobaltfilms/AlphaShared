@@ -64,10 +64,25 @@ public struct AnnotationEditImporter: FormatImporter {
         return try outcome.get()
     }
 
+    /// The most cues one project may hold, all tracks together. The
+    /// unarchiver hands back a shared object as often as it is referenced,
+    /// and each reference became a cue of its own (L-1).
+    static let maxCues = 100_000
+
     private static func decode(_ data: Data, options: ImportOptions?) throws -> [Track] {
+        // Shape first: nothing the unarchiver would recurse or loop on
+        // without limit gets that far (KeyedArchiveShape).
+        let archive: Data
+        do {
+            archive = try KeyedArchiveShape.checked(data)
+        } catch KeyedArchiveShape.ShapeError.refused(let why) {
+            throw FormatError.invalidData(String(localized: "This Annotation Edit project cannot be read safely (\(why))."))
+        } catch {
+            throw FormatError.invalidData(String(localized: "This is not an Annotation Edit project."))
+        }
         let unarchiver: NSKeyedUnarchiver
         do {
-            unarchiver = try NSKeyedUnarchiver(forReadingFrom: data)
+            unarchiver = try NSKeyedUnarchiver(forReadingFrom: archive)
         } catch {
             throw FormatError.invalidData(String(localized: "This is not an Annotation Edit project."))
         }
@@ -89,6 +104,9 @@ public struct AnnotationEditImporter: FormatImporter {
         }
         guard let tracks else {
             throw FormatError.invalidData(String(localized: "This is not an Annotation Edit project."))
+        }
+        guard tracks.reduce(0, { $0 + $1.entries.count }) <= maxCues else {
+            throw FormatError.invalidData(String(localized: "This Annotation Edit project holds more than \(maxCues) cues."))
         }
 
         let timecodeInfo = unarchiver.decodeObject(

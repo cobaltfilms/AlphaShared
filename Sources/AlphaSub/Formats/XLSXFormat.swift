@@ -39,22 +39,28 @@ public struct XLSXImporter: FormatImporter {
             throw FormatError.invalidData("XLSX has no data rows")
         }
 
-        let header = rows[0].map { $0.lowercased().trimmingCharacters(in: .whitespaces) }
+        // Rows are sparse — column → value — so a cell at column XFD costs
+        // one entry, not sixteen thousand (a 107 KB sheet of such rows was
+        // 1 GB as arrays, L-1). `width` is what the array's count was.
+        func width(_ row: [Int: String]) -> Int { (row.keys.max() ?? -1) + 1 }
+        let headerRow = rows[0]
+        let headerWidth = width(headerRow)
+        let header = headerRow.mapValues { $0.lowercased().trimmingCharacters(in: .whitespaces) }
         let inCol: Int? = colIndex(for: ["timecode_in", "timecode in", "tc_in", "tc in", "in", "start", "begin"], in: header)
-            ?? (header.count >= 2 ? 1 : nil)
+            ?? (headerWidth >= 2 ? 1 : nil)
         let outCol: Int? = colIndex(for: ["timecode_out", "timecode out", "tc_out", "tc out", "out", "end"], in: header)
-            ?? (header.count >= 3 ? 2 : nil)
+            ?? (headerWidth >= 3 ? 2 : nil)
         let textCol: Int? = colIndex(for: ["text", "subtitle", "caption", "content", "dialogue"], in: header)
-            ?? (header.count >= 4 ? 3 : (header.count >= 3 ? 2 : 1))
+            ?? (headerWidth >= 4 ? 3 : (headerWidth >= 3 ? 2 : 1))
 
         var subtitles: [Subtitle] = []
         for row in rows.dropFirst() {
             let maxCol = [inCol, outCol, textCol].compactMap { $0 }.max() ?? -1
-            guard row.count > maxCol else { continue }
+            guard width(row) > maxCol else { continue }
             guard let i = inCol, let o = outCol, let t = textCol else { continue }
-            let inStr = row[i]
-            let outStr = row[o]
-            let textStr = row[t]
+            let inStr = row[i] ?? ""
+            let outStr = row[o] ?? ""
+            let textStr = row[t] ?? ""
             guard !inStr.isEmpty, !outStr.isEmpty else { continue }
             guard let startTC = parseTimecode(inStr, frameRate: frameRate),
                   let endTC = parseTimecode(outStr, frameRate: frameRate) else { continue }
@@ -76,9 +82,10 @@ public struct XLSXImporter: FormatImporter {
         )]
     }
 
-    private static func colIndex(for names: [String], in header: [String]) -> Int? {
+    /// The leftmost column whose header is one of `names`, in their order.
+    private static func colIndex(for names: [String], in header: [Int: String]) -> Int? {
         for name in names {
-            if let idx = header.firstIndex(of: name) { return idx }
+            if let idx = header.filter({ $0.value == name }).keys.min() { return idx }
         }
         return nil
     }
@@ -184,26 +191,22 @@ public struct XLSXImporter: FormatImporter {
         return reader.strings
     }
 
-    private static func parseSheetRows(_ xml: Data, sharedStrings: [String]) throws -> [[String]] {
+    private static func parseSheetRows(_ xml: Data, sharedStrings: [String]) throws -> [[Int: String]] {
         let reader = SheetReader(sharedStrings: sharedStrings)
-        try run(reader, on: xml)
-        let cellsByRow = reader.cellsByRow
-
+        do {
+            try run(reader, on: xml)
+        } catch where reader.overBudget {
+            throw FormatError.invalidData("The XLSX sheet has more than \(maxCells) cells")
+        }
         // The rows that exist, in order. `1...maxRow` trapped on a sheet
         // whose only row was A0 and walked a billion empty rows for one
         // numbered 1 000 000 000 (L-1).
-        var result: [[String]] = []
-        for row in cellsByRow.keys.sorted() {
-            guard let cells = cellsByRow[row] else { continue }
-            let maxCol = cells.map(\.col).max() ?? 0
-            var rowArr = Array(repeating: "", count: maxCol + 1)
-            for cell in cells where cell.col < rowArr.count {
-                rowArr[cell.col] = cell.value
-            }
-            result.append(rowArr)
-        }
-        return result
+        return reader.cellsByRow.keys.sorted().compactMap { reader.cellsByRow[$0] }
     }
+
+    /// The most cells one sheet may hold: two hundred and fifty thousand
+    /// four-column subtitles.
+    static let maxCells = 1_000_000
 
     private static func run(_ delegate: XMLParserDelegate, on xml: Data) throws {
         try UntrustedXML.check(xml)
@@ -253,7 +256,9 @@ public struct XLSXImporter: FormatImporter {
     /// Cell values by row: a shared string, an inline string or the raw value.
     private final class SheetReader: NSObject, XMLParserDelegate {
         let sharedStrings: [String]
-        var cellsByRow: [Int: [(col: Int, value: String)]] = [:]
+        var cellsByRow: [Int: [Int: String]] = [:]
+        private(set) var overBudget = false
+        private var cells = 0
         private var cell: (row: Int, col: Int, type: String)?
         private var text = ""
         private var inValue = false
@@ -299,8 +304,13 @@ public struct XLSXImporter: FormatImporter {
                 } else {
                     value = text
                 }
-                cellsByRow[c.row, default: []].append((col: c.col, value: value))
+                cellsByRow[c.row, default: [:]][c.col] = value
                 cell = nil
+                cells += 1
+                if cells > XLSXImporter.maxCells {
+                    overBudget = true
+                    parser.abortParsing()
+                }
             default: break
             }
         }
@@ -587,6 +597,7 @@ enum ZIPReader {
         // included.
         var pos = u32(eocd + 16)
         var budget = maxTotalSize
+        var seen = Set<String>()
 
         for _ in 0..<totalEntries {
             guard pos + 46 <= bytes.count,
@@ -603,7 +614,10 @@ enum ZIPReader {
             let name = String(bytes: bytes[(pos + 46)..<(pos + 46 + nameLen)], encoding: .utf8)
             pos += 46 + nameLen + extraLen + commentLen
 
-            guard let name, names?.contains(name) ?? true else { continue }
+            // Each name once: a directory repeating one name 65 535 times,
+            // each copy failing to inflate, was read (and its stream copied)
+            // 65 535 times — 15 minutes for a 4.8 MB file (L-1).
+            guard let name, names?.contains(name) ?? true, seen.insert(name).inserted else { continue }
             // The data follows the LOCAL header, whose own name and extra
             // field lengths may differ from the central directory's.
             let lho = localHeaderOffset
@@ -613,17 +627,17 @@ enum ZIPReader {
             let fileDataStart = lho + 30 + u16(lho + 26) + u16(lho + 28)
             guard fileDataStart + compSize <= bytes.count else { continue }
 
-            let cost = compMethod == 0 ? compSize : uncompSize
+            // Charged before the work, whether or not it succeeds: the bytes
+            // copied, plus the buffer an inflation allocates.
+            guard compMethod == 0 || compMethod == 8 else { continue }
+            let cost = compSize + (compMethod == 8 ? max(uncompSize, 1024) : 0)
             guard cost <= budget else { break }
+            budget -= cost
             let entryData = Data(bytes[fileDataStart..<(fileDataStart + compSize)])
             if compMethod == 0 {
                 entries[name] = entryData
-                budget -= cost
-            } else if compMethod == 8 {
-                if let decompressed = inflateDeflate(entryData, uncompressedSize: uncompSize) {
-                    entries[name] = decompressed
-                    budget -= cost
-                }
+            } else if let decompressed = inflateDeflate(entryData, uncompressedSize: uncompSize) {
+                entries[name] = decompressed
             }
         }
 
