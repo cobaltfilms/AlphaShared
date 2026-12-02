@@ -22525,6 +22525,126 @@
         }
       }
     },
+    "This KDM's signature does not verify: %@. Its keys were not kept.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La signature de cette KDM n'est pas valide : %1$@. Ses clés n'ont pas été conservées."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Signatur dieser KDM ist nicht gültig: %1$@. Ihre Schlüssel wurden nicht übernommen."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De handtekening van deze KDM klopt niet: %1$@. De sleutels zijn niet bewaard."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La firma de esta KDM no es válida: %1$@. Sus claves no se han conservado."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A assinatura desta KDM não é válida: %1$@. As suas chaves não foram guardadas."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La firma di questa KDM non è valida: %1$@. Le sue chiavi non sono state conservate."
+          }
+        }
+      }
+    },
+    "no readable IssueDate": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aucune IssueDate lisible"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "keine lesbare IssueDate"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "geen leesbare IssueDate"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ninguna IssueDate legible"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nenhuma IssueDate legível"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nessuna IssueDate leggibile"
+          }
+        }
+      }
+    },
+    "a cipher block names a signer other than the certificate that signed the KDM": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "un bloc chiffré désigne un autre signataire que le certificat qui a signé la KDM"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ein Cipher-Block nennt einen anderen Unterzeichner als das Zertifikat, das die KDM signiert hat"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "een cipherblok noemt een andere ondertekenaar dan het certificaat dat de KDM heeft ondertekend"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "un bloque cifrado nombra a un firmante distinto del certificado que firmó la KDM"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "um bloco cifrado indica um signatário diferente do certificado que assinou a KDM"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "un blocco cifrato indica un firmatario diverso dal certificato che ha firmato la KDM"
+          }
+        }
+      }
+    },
     "The routed audio source “%@” was not prepared for writing, so the package would have shipped silence in its place.": {
       "localizations": {
         "fr": {

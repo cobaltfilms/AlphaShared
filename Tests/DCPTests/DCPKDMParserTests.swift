@@ -180,8 +180,9 @@ final class DCPKDMParserTests: XCTestCase {
         }
     }
 
-    /// A tampered CipherValue must surface as a decrypt failure — never as a
-    /// silently wrong key.
+    /// A tampered CipherValue must be refused — never yield a silently wrong
+    /// key. The AuthenticatedPrivate digest catches it now, before any
+    /// decryption is attempted (it used to surface as an OAEP failure).
     func testTamperedCipherValueFails() throws {
         let us = try generateChain(into: dir)
         let now = Date()
@@ -202,9 +203,10 @@ final class DCPKDMParserTests: XCTestCase {
         try Data(xml.utf8).write(to: tampered)
 
         XCTAssertThrowsError(try DCPKDMParser.parse(url: tampered, signer: us, now: now)) { error in
-            guard case DCPKDMParser.KDMError.decryptFailed = error else {
-                return XCTFail("expected decryptFailed, got \(error)")
+            guard case DCPKDMParser.KDMError.signatureInvalid(let why) = error else {
+                return XCTFail("expected signatureInvalid, got \(error)")
             }
+            XCTAssertTrue(why.contains("AuthenticatedPrivate"), why)
         }
     }
 

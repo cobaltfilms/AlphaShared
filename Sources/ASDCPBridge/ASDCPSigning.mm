@@ -1159,3 +1159,429 @@ int asdcpb_rsa_oaep_decrypt(const char *privKeyPath,
     *plainLenOut = (int)outlen;
     return 0;
 }
+
+// MARK: - KDM (ETM) signature verification
+//
+// The inverse of the signing in asdcpb_generate_kdm, written to accept what
+// other KDM tools sign as well: an ST 430-3 ETM whose ds:Signature (a child of
+// the root) has one Reference to #<AuthenticatedPublic@Id> and one to
+// #<AuthenticatedPrivate@Id>, and whose KeyInfo carries the signer's chain.
+//
+// What a success means, exactly:
+//   - the document is an ETM with exactly one AuthenticatedPublic, one
+//     AuthenticatedPrivate and one Signature under its root, and nothing else
+//     there — so the elements the caller reads keys from are the ones signed;
+//   - no other element anywhere carries either of their Ids;
+//   - each reference digest matches its element (inclusive or exclusive c14n
+//     1.0/1.1, SHA-1/256/384/512);
+//   - SignedInfo, canonicalized as it declares, verifies with RSA (SHA-1/256/
+//     384/512) against the KeyInfo certificate whose serial number the
+//     Signer element in AuthenticatedPublic names; that key is RSA ≥ 2048 bits,
+//     not a CA, and allowed to sign;
+//   - the KeyInfo certificates form a chain from that signer to a self-signed
+//     certificate also in KeyInfo: issuer names, issuer signatures, CA flags
+//     and path lengths (OpenSSL's X509_verify_cert), each valid at `checkTime`
+//     (the KDM's IssueDate) when non-zero.
+// What it does NOT mean: that the root is anyone in particular. Nothing here
+// knows which facilities to trust; the root's subject and thumbprint go back
+// to the caller so it can be shown and, one day, pinned.
+
+namespace {
+
+const char *const kETMNamespace = "http://www.smpte-ra.org/schemas/430-3/2006/ETM";
+const char *const kDSigNamespace = "http://www.w3.org/2000/09/xmldsig#";
+const char *const kExcC14NNamespace = "http://www.w3.org/2001/10/xml-exc-c14n#";
+
+bool is_element(xmlNodePtr n, const char *ns, const char *local) {
+    return n && n->type == XML_ELEMENT_NODE
+        && xmlStrcmp(n->name, (const xmlChar *)local) == 0
+        && n->ns && n->ns->href && xmlStrcmp(n->ns->href, (const xmlChar *)ns) == 0;
+}
+
+std::vector<xmlNodePtr> element_children(xmlNodePtr n) {
+    std::vector<xmlNodePtr> out;
+    for (xmlNodePtr c = n ? n->children : nullptr; c; c = c->next)
+        if (c->type == XML_ELEMENT_NODE) out.push_back(c);
+    return out;
+}
+
+// The one child element `local` in `ns`; nullptr when there is none OR more
+// than one — a second copy is never silently ignored.
+xmlNodePtr only_child(xmlNodePtr n, const char *ns, const char *local) {
+    xmlNodePtr found = nullptr;
+    for (xmlNodePtr c : element_children(n)) {
+        if (!is_element(c, ns, local)) continue;
+        if (found) return nullptr;
+        found = c;
+    }
+    return found;
+}
+
+std::string no_ns_attr(xmlNodePtr n, const char *name) {
+    xmlChar *v = xmlGetNoNsProp(n, (const xmlChar *)name);
+    std::string s = v ? (const char *)v : "";
+    if (v) xmlFree(v);
+    return s;
+}
+
+std::string trimmed_text(xmlNodePtr n) {
+    xmlChar *v = n ? xmlNodeGetContent(n) : nullptr;
+    std::string s = v ? (const char *)v : "";
+    if (v) xmlFree(v);
+    const char *ws = " \t\r\n";
+    size_t a = s.find_first_not_of(ws);
+    if (a == std::string::npos) return "";
+    size_t b = s.find_last_not_of(ws);
+    return s.substr(a, b - a + 1);
+}
+
+struct C14NMethod { int mode; int withComments; };
+
+bool c14n_method(const std::string &alg, C14NMethod &out) {
+    static const struct { const char *uri; int mode; int comments; } table[] = {
+        {"http://www.w3.org/TR/2001/REC-xml-c14n-20010315", XML_C14N_1_0, 0},
+        {"http://www.w3.org/TR/2001/REC-xml-c14n-20010315#WithComments", XML_C14N_1_0, 1},
+        {"http://www.w3.org/2001/10/xml-exc-c14n#", XML_C14N_EXCLUSIVE_1_0, 0},
+        {"http://www.w3.org/2001/10/xml-exc-c14n#WithComments", XML_C14N_EXCLUSIVE_1_0, 1},
+        {"http://www.w3.org/2006/12/xml-c14n11", XML_C14N_1_1, 0},
+        {"http://www.w3.org/2006/12/xml-c14n11#WithComments", XML_C14N_1_1, 1},
+    };
+    for (const auto &t : table) {
+        if (alg == t.uri) { out = {t.mode, t.comments}; return true; }
+    }
+    return false;
+}
+
+const EVP_MD *digest_method(const std::string &alg) {
+    if (alg == "http://www.w3.org/2000/09/xmldsig#sha1") return EVP_sha1();
+    if (alg == "http://www.w3.org/2001/04/xmlenc#sha256") return EVP_sha256();
+    if (alg == "http://www.w3.org/2001/04/xmldsig-more#sha384") return EVP_sha384();
+    if (alg == "http://www.w3.org/2001/04/xmlenc#sha512") return EVP_sha512();
+    return nullptr;
+}
+
+const EVP_MD *signature_method(const std::string &alg) {
+    if (alg == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256") return EVP_sha256();
+    if (alg == "http://www.w3.org/2000/09/xmldsig#rsa-sha1") return EVP_sha1();
+    if (alg == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384") return EVP_sha384();
+    if (alg == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512") return EVP_sha512();
+    return nullptr;
+}
+
+// ec:InclusiveNamespaces/@PrefixList of an exclusive c14n method.
+std::vector<std::string> inclusive_prefixes(xmlNodePtr method) {
+    std::vector<std::string> out;
+    for (xmlNodePtr c : element_children(method)) {
+        if (!is_element(c, kExcC14NNamespace, "InclusiveNamespaces")) continue;
+        std::string list = no_ns_attr(c, "PrefixList");
+        size_t i = 0;
+        while (i < list.size()) {
+            while (i < list.size() && isspace((unsigned char)list[i])) ++i;
+            size_t j = i;
+            while (j < list.size() && !isspace((unsigned char)list[j])) ++j;
+            if (j > i) out.push_back(list.substr(i, j - i));
+            i = j;
+        }
+    }
+    return out;
+}
+
+// One element's subtree, canonicalized in its document context.
+bool c14n_subtree(xmlDocPtr doc, xmlNodePtr target, const C14NMethod &m,
+                  const std::vector<std::string> &prefixes, std::string &out) {
+    std::vector<xmlChar *> list;
+    for (const auto &p : prefixes) list.push_back((xmlChar *)p.c_str());
+    list.push_back(nullptr);
+    xmlBufferPtr buf = xmlBufferCreate();
+    if (!buf) return false;
+    xmlOutputBufferPtr ob = xmlOutputBufferCreateBuffer(buf, nullptr);
+    if (!ob) { xmlBufferFree(buf); return false; }
+    const bool exclusive = m.mode == XML_C14N_EXCLUSIVE_1_0;
+    int rc = xmlC14NExecute(doc, sig_node_visible, target, m.mode,
+                            exclusive && !prefixes.empty() ? list.data() : nullptr,
+                            m.withComments, ob);
+    int closed = xmlOutputBufferClose(ob);
+    bool ok = rc >= 0 && closed >= 0;
+    if (ok) {
+        const xmlChar *content = xmlBufferContent(buf);
+        out.assign(content ? (const char *)content : "", content ? (size_t)xmlBufferLength(buf) : 0);
+    }
+    xmlBufferFree(buf);
+    return ok;
+}
+
+std::string thumbprint_b64(X509 *cert) {
+    unsigned char *der = nullptr;
+    int len = i2d_X509(cert, &der);
+    if (len <= 0) return "";
+    unsigned char digest[SHA_DIGEST_LENGTH];
+    SHA1(der, (size_t)len, digest);
+    OPENSSL_free(der);
+    return base64(digest, SHA_DIGEST_LENGTH);
+}
+
+// Every element carrying an identifier attribute, by value. "Id" is what
+// ST 430-3 uses; "ID" and "id" are counted too, so a second element cannot
+// claim a signed element's identifier under another spelling and confuse a
+// resolver that honours that spelling.
+void collect_ids(xmlNodePtr n, std::vector<std::pair<std::string, xmlNodePtr>> &out) {
+    for (; n; n = n->next) {
+        if (n->type != XML_ELEMENT_NODE) continue;
+        for (const char *name : {"Id", "ID", "id"}) {
+            if (xmlHasNsProp(n, (const xmlChar *)name, nullptr))
+                out.emplace_back(no_ns_attr(n, name), n);
+        }
+        collect_ids(n->children, out);
+    }
+}
+
+struct VerifyResources {
+    xmlDocPtr doc = nullptr;
+    std::vector<X509 *> certs;
+    X509_STORE *store = nullptr;
+    STACK_OF(X509) *untrusted = nullptr;
+    X509_STORE_CTX *ctx = nullptr;
+    ~VerifyResources() {
+        if (ctx) X509_STORE_CTX_free(ctx);
+        if (untrusted) sk_X509_free(untrusted);   // the certificates are freed below
+        if (store) X509_STORE_free(store);
+        for (X509 *c : certs) X509_free(c);
+        if (doc) xmlFreeDoc(doc);
+    }
+};
+
+} // namespace
+
+extern "C"
+int asdcpb_verify_etm_signature(const char *xml, int xmlLen,
+                                long long checkTime,
+                                char *signerSubjectOut, int signerSubjectCap,
+                                char *signerThumbprintOut, int signerThumbprintCap,
+                                char *rootSubjectOut, int rootSubjectCap,
+                                char *rootThumbprintOut, int rootThumbprintCap,
+                                char *errOut, int errCap) {
+    auto fail = [&](const std::string &why) { sig_error(errOut, errCap, why.c_str()); return 1; };
+    if (!xml || xmlLen <= 0 || xmlLen > 16 * 1024 * 1024) return fail("no KDM document to verify");
+
+    VerifyResources r;
+    // NONET, and neither NOENT nor DTD loading: entities stay unexpanded and a
+    // document with any DTD is refused below. Blanks are kept — they are
+    // inside the signed octets.
+    r.doc = xmlReadMemory(xml, xmlLen, "kdm.xml", nullptr, XML_PARSE_NONET);
+    if (!r.doc) return fail("the KDM is not well-formed XML");
+    if (r.doc->intSubset || r.doc->extSubset) return fail("the KDM declares a DTD");
+
+    // 1. Shape: the root holds exactly the three signed-message parts.
+    xmlNodePtr root = xmlDocGetRootElement(r.doc);
+    if (!is_element(root, kETMNamespace, "DCinemaSecurityMessage"))
+        return fail("the document is not an ST 430-3 security message");
+    xmlNodePtr pub = nullptr, priv = nullptr, sig = nullptr;
+    for (xmlNodePtr c : element_children(root)) {
+        xmlNodePtr *slot = is_element(c, kETMNamespace, "AuthenticatedPublic") ? &pub
+                         : is_element(c, kETMNamespace, "AuthenticatedPrivate") ? &priv
+                         : is_element(c, kDSigNamespace, "Signature") ? &sig : nullptr;
+        if (!slot) return fail(std::string("unexpected element <") + (const char *)c->name
+                               + "> in the security message");
+        if (*slot) return fail(std::string("the security message holds two <")
+                               + (const char *)c->name + "> elements");
+        *slot = c;
+    }
+    if (!pub || !priv) return fail("the security message lacks AuthenticatedPublic or AuthenticatedPrivate");
+    if (!sig) return fail("the KDM is not signed");
+
+    xmlNodePtr signedInfo = only_child(sig, kDSigNamespace, "SignedInfo");
+    xmlNodePtr sigValueNode = only_child(sig, kDSigNamespace, "SignatureValue");
+    xmlNodePtr keyInfo = only_child(sig, kDSigNamespace, "KeyInfo");
+    if (!signedInfo || !sigValueNode || !keyInfo)
+        return fail("the signature lacks SignedInfo, SignatureValue or KeyInfo");
+
+    xmlNodePtr c14nNode = only_child(signedInfo, kDSigNamespace, "CanonicalizationMethod");
+    xmlNodePtr sigMethodNode = only_child(signedInfo, kDSigNamespace, "SignatureMethod");
+    if (!c14nNode || !sigMethodNode) return fail("the signature lacks its canonicalization or signature method");
+    C14NMethod siC14N;
+    const std::string c14nAlg = no_ns_attr(c14nNode, "Algorithm");
+    if (!c14n_method(c14nAlg, siC14N)) return fail("unsupported canonicalization method " + c14nAlg);
+    const std::string sigAlg = no_ns_attr(sigMethodNode, "Algorithm");
+    const EVP_MD *sigMD = signature_method(sigAlg);
+    if (!sigMD) return fail("unsupported signature method " + sigAlg);
+
+    // 2. References: exactly one to each authenticated part, by an Id no
+    //    other element shares.
+    const std::string pubId = no_ns_attr(pub, "Id"), privId = no_ns_attr(priv, "Id");
+    if (pubId.empty() || privId.empty() || pubId == privId)
+        return fail("AuthenticatedPublic and AuthenticatedPrivate need two distinct Id attributes");
+    std::vector<std::pair<std::string, xmlNodePtr>> ids;
+    collect_ids(root, ids);
+    bool pubCovered = false, privCovered = false;
+    int references = 0;
+    for (xmlNodePtr ref : element_children(signedInfo)) {
+        if (!is_element(ref, kDSigNamespace, "Reference")) continue;
+        ++references;
+        const std::string uri = no_ns_attr(ref, "URI");
+        if (uri.size() < 2 || uri[0] != '#') return fail("a signature reference is not a same-document #Id");
+        const std::string id = uri.substr(1);
+        xmlNodePtr target = nullptr;
+        int matches = 0;
+        for (const auto &entry : ids) if (entry.first == id) { ++matches; target = entry.second; }
+        if (matches != 1) return fail("the signature reference #" + id + " does not name exactly one element");
+        bool &covered = target == pub ? pubCovered : privCovered;
+        if ((target != pub && target != priv) || covered)
+            return fail("the signature references something other than the two authenticated parts");
+        covered = true;
+
+        // No Transforms: a same-document #Id dereferences to the element's
+        // subtree without comments, serialized with inclusive c14n 1.0.
+        // Declared c14n transforms change the serialization; enveloped-
+        // signature is a no-op here (the Signature is not inside either part).
+        C14NMethod refC14N = {XML_C14N_1_0, 0};
+        std::vector<std::string> refPrefixes;
+        if (xmlNodePtr transforms = only_child(ref, kDSigNamespace, "Transforms")) {
+            for (xmlNodePtr t : element_children(transforms)) {
+                if (!is_element(t, kDSigNamespace, "Transform")) return fail("malformed signature transforms");
+                const std::string alg = no_ns_attr(t, "Algorithm");
+                C14NMethod m;
+                if (alg == "http://www.w3.org/2000/09/xmldsig#enveloped-signature") continue;
+                if (!c14n_method(alg, m)) return fail("unsupported signature transform " + alg);
+                refC14N = {m.mode, 0};   // comments already gone with the #Id
+                refPrefixes = inclusive_prefixes(t);
+            }
+        }
+        xmlNodePtr digestMethodNode = only_child(ref, kDSigNamespace, "DigestMethod");
+        xmlNodePtr digestValueNode = only_child(ref, kDSigNamespace, "DigestValue");
+        if (!digestMethodNode || !digestValueNode) return fail("a signature reference lacks its digest");
+        const std::string digestAlg = no_ns_attr(digestMethodNode, "Algorithm");
+        const EVP_MD *md = digest_method(digestAlg);
+        if (!md) return fail("unsupported digest method " + digestAlg);
+        std::vector<unsigned char> expected;
+        if (!base64_decode(trimmed_text(digestValueNode).c_str(), expected))
+            return fail("unreadable digest value");
+
+        std::string octets;
+        if (!c14n_subtree(r.doc, target, refC14N, refPrefixes, octets))
+            return fail("canonicalization failed");
+        unsigned char actual[EVP_MAX_MD_SIZE];
+        unsigned int actualLen = 0;
+        if (EVP_Digest(octets.data(), octets.size(), actual, &actualLen, md, nullptr) != 1)
+            return fail("digest failed");
+        if (expected.size() != actualLen || memcmp(expected.data(), actual, actualLen) != 0)
+            return fail(std::string("the KDM was altered after it was signed (the digest of ")
+                        + (target == pub ? "AuthenticatedPublic" : "AuthenticatedPrivate")
+                        + " does not match)");
+    }
+    if (references != 2 || !pubCovered || !privCovered)
+        return fail("the signature does not cover exactly AuthenticatedPublic and AuthenticatedPrivate");
+
+    // 3. The certificates the KDM carries.
+    std::vector<xmlNodePtr> stack = element_children(keyInfo);
+    while (!stack.empty()) {
+        xmlNodePtr n = stack.back();
+        stack.pop_back();
+        if (is_element(n, kDSigNamespace, "X509Certificate")) {
+            if (r.certs.size() >= 16) return fail("the KDM carries too many certificates");
+            std::vector<unsigned char> der;
+            if (!base64_decode(trimmed_text(n).c_str(), der)) return fail("a certificate in the KDM is not base64");
+            const unsigned char *p = der.data();
+            X509 *cert = d2i_X509(nullptr, &p, (long)der.size());
+            if (!cert) return fail("a certificate in the KDM cannot be read");
+            r.certs.push_back(cert);
+            if (p != der.data() + der.size()) return fail("a certificate in the KDM has trailing data");
+        } else {
+            for (xmlNodePtr c : element_children(n)) stack.push_back(c);
+        }
+    }
+    if (r.certs.empty()) return fail("the KDM carries no certificate");
+
+    // 4. The signer: the KeyInfo certificate whose serial number the Signer
+    //    element of AuthenticatedPublic (signed) names. The issuer name is
+    //    only used to break a tie — tools spell distinguished names
+    //    differently, and the chain check below binds the issuer anyway.
+    xmlNodePtr signerNode = only_child(pub, kETMNamespace, "Signer");
+    xmlNodePtr signerIssuerNode = signerNode ? only_child(signerNode, kDSigNamespace, "X509IssuerName") : nullptr;
+    xmlNodePtr signerSerialNode = signerNode ? only_child(signerNode, kDSigNamespace, "X509SerialNumber") : nullptr;
+    if (!signerSerialNode) return fail("the KDM does not name its signer (AuthenticatedPublic/Signer)");
+    const std::string serialText = trimmed_text(signerSerialNode);
+    if (serialText.empty() || serialText.size() > 100
+        || serialText.find_first_not_of("0123456789") != std::string::npos)
+        return fail("the KDM's Signer serial number is not a decimal number");
+    const std::string issuerText = trimmed_text(signerIssuerNode);
+    BIGNUM *wanted = nullptr;
+    if (!BN_dec2bn(&wanted, serialText.c_str()) || !wanted) return fail("the KDM's Signer serial number is not a decimal number");
+    std::vector<X509 *> bySerial;
+    for (X509 *c : r.certs) {
+        BIGNUM *serial = ASN1_INTEGER_to_BN(X509_get_serialNumber(c), nullptr);
+        if (serial && BN_cmp(serial, wanted) == 0) bySerial.push_back(c);
+        if (serial) BN_free(serial);
+    }
+    BN_free(wanted);
+    if (bySerial.size() > 1) {
+        std::vector<X509 *> byIssuer;
+        for (X509 *c : bySerial) if (name_rfc2253(X509_get_issuer_name(c)) == issuerText) byIssuer.push_back(c);
+        bySerial = byIssuer;
+    }
+    if (bySerial.empty()) return fail("the certificate named by the KDM's Signer is not among the certificates it carries");
+    if (bySerial.size() != 1) return fail("the KDM's Signer matches more than one certificate");
+    X509 *signer = bySerial[0];
+
+    EVP_PKEY *signerKey = X509_get0_pubkey(signer);
+    if (!signerKey || EVP_PKEY_get_base_id(signerKey) != EVP_PKEY_RSA || EVP_PKEY_get_bits(signerKey) < 2048)
+        return fail("the signer key is not an RSA key of at least 2048 bits");
+    if (X509_check_ca(signer) != 0) return fail("the KDM is signed with a CA certificate, not a signer certificate");
+    if ((X509_get_extension_flags(signer) & EXFLAG_KUSAGE)
+        && !(X509_get_key_usage(signer) & KU_DIGITAL_SIGNATURE))
+        return fail("the signer certificate is not allowed to sign");
+
+    // 5. The signature value over SignedInfo, canonicalized as declared.
+    std::string siOctets;
+    if (!c14n_subtree(r.doc, signedInfo, siC14N, inclusive_prefixes(c14nNode), siOctets))
+        return fail("canonicalization of SignedInfo failed");
+    std::vector<unsigned char> sigBytes;
+    if (!base64_decode(trimmed_text(sigValueNode).c_str(), sigBytes)) return fail("unreadable signature value");
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+    const bool sigOK = mdctx
+        && EVP_DigestVerifyInit(mdctx, nullptr, sigMD, nullptr, signerKey) == 1
+        && EVP_DigestVerify(mdctx, sigBytes.data(), sigBytes.size(),
+                            (const unsigned char *)siOctets.data(), siOctets.size()) == 1;
+    if (mdctx) EVP_MD_CTX_free(mdctx);
+    if (!sigOK) return fail("the signature value does not verify against the signer certificate");
+
+    // 6. The chain inside the KDM, from the signer to a self-signed
+    //    certificate it also carries.
+    if (X509_self_signed(signer, 1) == 1)
+        return fail("the signer certificate is self-signed: the KDM carries no certificate chain");
+    r.store = X509_STORE_new();
+    r.untrusted = sk_X509_new_null();
+    r.ctx = X509_STORE_CTX_new();
+    if (!r.store || !r.untrusted || !r.ctx) return fail("out of memory");
+    int anchors = 0;
+    for (X509 *c : r.certs) {
+        if (c == signer) continue;
+        if (X509_self_signed(c, 1) == 1) {
+            if (X509_STORE_add_cert(r.store, c) == 1) ++anchors;
+        } else {
+            sk_X509_push(r.untrusted, c);
+        }
+    }
+    if (anchors == 0) return fail("the KDM does not carry the root of its signer's certificate chain");
+    if (X509_STORE_CTX_init(r.ctx, r.store, signer, r.untrusted) != 1) return fail("chain check could not start");
+    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(r.ctx);
+    // The anchor comes out of the document itself, so a security level would
+    // reject old genuine chains without keeping out a single forgery.
+    X509_VERIFY_PARAM_set_auth_level(param, 0);
+    if (checkTime > 0) X509_STORE_CTX_set_time(r.ctx, 0, (time_t)checkTime);
+    if (X509_verify_cert(r.ctx) != 1) {
+        return fail(std::string("the certificate chain in the KDM does not hold together (")
+                    + X509_verify_cert_error_string(X509_STORE_CTX_get_error(r.ctx)) + ")");
+    }
+    STACK_OF(X509) *chain = X509_STORE_CTX_get0_chain(r.ctx);
+    X509 *chainRoot = chain && sk_X509_num(chain) > 0 ? sk_X509_value(chain, sk_X509_num(chain) - 1) : nullptr;
+    if (!chainRoot || chainRoot == signer) return fail("the KDM carries no certificate chain");
+
+    auto put = [](char *out, int cap, const std::string &v) {
+        if (out && cap > 0) snprintf(out, (size_t)cap, "%s", v.c_str());
+    };
+    put(signerSubjectOut, signerSubjectCap, name_rfc2253(X509_get_subject_name(signer)));
+    put(signerThumbprintOut, signerThumbprintCap, thumbprint_b64(signer));
+    put(rootSubjectOut, rootSubjectCap, name_rfc2253(X509_get_subject_name(chainRoot)));
+    put(rootThumbprintOut, rootThumbprintCap, thumbprint_b64(chainRoot));
+    return 0;
+}

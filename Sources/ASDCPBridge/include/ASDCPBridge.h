@@ -341,6 +341,22 @@ int asdcpb_rsa_oaep_decrypt(const char *privKeyPath,
                             int *plainLenOut,
                             char *errOut, int errCap);
 
+/// Verifies the XML signature of an ST 430-3 ETM (a KDM): the document's shape
+/// (exactly one AuthenticatedPublic, AuthenticatedPrivate and ds:Signature
+/// under the root), both reference digests, the RSA signature over SignedInfo
+/// with the KeyInfo certificate the Signer element names, and that the KeyInfo
+/// certificates chain from that signer to a self-signed root they include,
+/// each valid at `checkTime` (Unix seconds; 0 skips the dates). It does NOT
+/// decide whether that root is trusted: its subject and thumbprint are
+/// returned for the caller to show. Thumbprints are base64(SHA-1(DER)).
+/// Returns 0 when everything holds; otherwise 1 with the reason in errOut.
+int asdcpb_verify_etm_signature(const char *xml, int xmlLen,
+                                long long checkTime,
+                                char *signerSubjectOut, int signerSubjectCap,
+                                char *signerThumbprintOut, int signerThumbprintCap,
+                                char *rootSubjectOut, int rootSubjectCap,
+                                char *rootThumbprintOut, int rootThumbprintCap,
+                                char *errOut, int errCap);
 
 
 // MARK: - Authoring a picture track file

@@ -13,8 +13,12 @@ import ASDCPBridge
 // everything downstream (package import, playback decryption) works
 // unchanged, exactly as if a `.keys.json` had been loaded.
 //
-// Two checks run BEFORE any decryption, because they are the two real-world
-// failure modes and "decryption failed" describes neither:
+// Three checks run BEFORE any decryption:
+//   0. The ETM signature (`asdcpb_verify_etm_signature`): both reference
+//      digests, the RSA signature, and the certificate chain the KDM carries,
+//      from its signer to a self-signed root, valid at the KDM's IssueDate.
+//      Everything below reads only the AuthenticatedPublic and
+//      AuthenticatedPrivate that signature covers.
 //   1. The addressing (`KDMRequiredExtensions/Recipient`) must name our
 //      signer leaf — a KDM addressed to someone else can never decrypt here.
 //      NOT the DeviceList: that is the Trusted Device List, and in every
@@ -22,11 +26,17 @@ import ASDCPBridge
 //      than the recipient (ST 430-1 §6.3.6; ISDCF Doc 5 §1).
 //   2. The validity window (`ContentKeysNotValidBefore/After`) must cover
 //      now — an expired or not-yet-valid KDM says so by name.
+// After decryption each cipher block must name, as its signer thumbprint,
+// the certificate that signed the ETM, and every key goes through
+// `DCPKeyBundle.validated()` like any other key file.
 //
-// Not implemented (deliberately — we are a player trusting a local file, not
-// a projector enforcing the DCI CTP): ETM signature verification and signer
-// chain validation. The worst a forged KDM can do here is deliver keys that
-// don't decrypt the package, which the import reports as a key mismatch.
+// What the signature does NOT establish: WHO signed. No list of trusted
+// roots exists here — operators receive KDMs and DKDMs from many facilities —
+// so a KDM signed by any self-consistent chain is accepted, and the signer
+// and root are returned (`ParsedKDM.signer…`, `.root…`) for the operator to
+// see. The signature proves the KDM is intact as its signer issued it; it
+// does not prove its keys are a title's genuine keys. That is settled when
+// they meet the essence (`DCPContentKeyResolver`).
 
 public enum DCPKDMParser {
 
@@ -40,6 +50,14 @@ public enum DCPKDMParser {
         public var recipientSubjectName: String
         public var notValidBefore: Date
         public var notValidAfter: Date
+        /// The certificate that signed the KDM (RFC 2253 subject) and its
+        /// thumbprint, base64(SHA-1(DER)).
+        public var signerSubjectName: String = ""
+        public var signerThumbprint: String = ""
+        /// The self-signed root its chain ends in. Not checked against any
+        /// list: shown so the operator can tell whose KDM this is.
+        public var rootSubjectName: String = ""
+        public var rootThumbprint: String = ""
         public var keyCount: Int { bundle.keys.count }
     }
 
@@ -51,6 +69,9 @@ public enum DCPKDMParser {
         case expired(since: Date, title: String)
         case decryptFailed(String)
         case malformed(String)
+        /// The ETM signature or the certificate chain it carries does not
+        /// hold; the reason is the verifier's, in English.
+        case signatureInvalid(String)
 
         public var errorDescription: String? {
             switch self {
@@ -68,6 +89,8 @@ public enum DCPKDMParser {
                 return String(localized: "A content key in this KDM could not be decrypted (\(m)).")
             case .malformed(let m):
                 return String(localized: "This KDM is malformed: \(m)")
+            case .signatureInvalid(let m):
+                return String(localized: "This KDM's signature does not verify: \(m). Its keys were not kept.")
             }
         }
 
@@ -93,8 +116,29 @@ public enum DCPKDMParser {
     /// content keys as a bundle. `now` is injectable for testing the window.
     public static func parse(url: URL, signer: DCPSigner, now: Date = Date()) throws -> ParsedKDM {
         let data = try Data(contentsOf: url)
+        // Only the two signed parts are read, by absolute path: the verifier
+        // refuses a document whose root holds anything but one
+        // AuthenticatedPublic, one AuthenticatedPrivate and one Signature, so
+        // these are the elements the signature covers. A search anywhere in
+        // the document (`//KDMRequiredExtensions`) would read a copy planted
+        // outside them.
+        let publicPath = "/*[local-name()='DCinemaSecurityMessage']/*[local-name()='AuthenticatedPublic']"
+        let privatePath = "/*[local-name()='DCinemaSecurityMessage']/*[local-name()='AuthenticatedPrivate']"
         guard let doc = try? UntrustedXML.document(data: data),
-              let kdmExt = (try? doc.nodes(forXPath: "//*[local-name()='KDMRequiredExtensions']"))?.first
+              (try? doc.nodes(forXPath: "//*[local-name()='KDMRequiredExtensions']"))?.isEmpty == false
+        else { throw KDMError.notAKDM }
+
+        // 0. Signed, intact, by the chain it carries — before anything in it
+        //    is believed. The certificates are checked at the IssueDate; one
+        //    that cannot be read skips that check and refuses the KDM after.
+        let issueText = (try? doc.nodes(forXPath: publicPath + "/*[local-name()='IssueDate']"))?
+            .first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let issued = DCPIssueDate.parse(issueText)
+        let signature = try verifySignature(data, issued: issued)
+        guard issued != nil else { throw KDMError.malformed(String(localized: "no readable IssueDate")) }
+        guard let extensions = try? doc.nodes(forXPath: publicPath
+                + "/*[local-name()='RequiredExtensions']/*[local-name()='KDMRequiredExtensions']"),
+              extensions.count == 1, let kdmExt = extensions.first
         else { throw KDMError.notAKDM }
 
         func text(_ local: String, under node: XMLNode? = nil) -> String? {
@@ -159,14 +203,18 @@ public enum DCPKDMParser {
         if now >= notAfter { throw KDMError.expired(since: notAfter, title: title) }
 
         // 3. Unwrap each EncryptedKey with our leaf private key.
-        let cipherValues = (try? doc.nodes(forXPath: "//*[local-name()='EncryptedKey']/*[local-name()='CipherData']/*[local-name()='CipherValue']")) ?? []
+        let cipherValues = (try? doc.nodes(forXPath: privatePath + "/*[local-name()='EncryptedKey']/*[local-name()='CipherData']/*[local-name()='CipherValue']")) ?? []
         guard !cipherValues.isEmpty else { throw KDMError.noKeys }
 
-        let issueDate = text("IssueDate") ?? ""
+        let signerThumbprint = Data(base64Encoded: signature.signerThumbprint) ?? Data()
         var keys: [DCPKeyBundle.Key] = []
         for node in cipherValues {
             guard let b64 = node.stringValue else { continue }
             let block = try unwrap(cipherB64: b64, leafKey: signer.leafKey)
+            // ST 430-1: each block names the certificate that signed the KDM.
+            guard block[16..<36] == signerThumbprint else {
+                throw KDMError.malformed(String(localized: "a cipher block names a signer other than the certificate that signed the KDM"))
+            }
             keys.append(try key(from: block, expectedCPL: cplID))
         }
         guard !keys.isEmpty else { throw KDMError.noKeys }
@@ -181,13 +229,51 @@ public enum DCPKDMParser {
         let bundle: DCPKeyBundle
         do {
             bundle = try DCPKeyBundle(packageName: packageName, contentTitle: title,
-                                      createdISO8601: issueDate, keys: keys).validated()
+                                      createdISO8601: issueText, keys: keys).validated()
         } catch let DCPKeyBundle.DigestError.invalidEntry(_, problem) {
             throw KDMError.malformed(problem.localizedDescription)
         }
-        return ParsedKDM(bundle: bundle, cplID: cplID, contentTitle: bundle.contentTitle,
-                         recipientSubjectName: recipient,
-                         notValidBefore: notBefore, notValidAfter: notAfter)
+        var parsed = ParsedKDM(bundle: bundle, cplID: cplID, contentTitle: bundle.contentTitle,
+                               recipientSubjectName: recipient,
+                               notValidBefore: notBefore, notValidAfter: notAfter)
+        parsed.signerSubjectName = signature.signerSubject
+        parsed.signerThumbprint = signature.signerThumbprint
+        parsed.rootSubjectName = signature.rootSubject
+        parsed.rootThumbprint = signature.rootThumbprint
+        return parsed
+    }
+
+    /// Who signed a KDM whose signature verified.
+    struct SignatureFacts {
+        var signerSubject: String
+        var signerThumbprint: String
+        var rootSubject: String
+        var rootThumbprint: String
+    }
+
+    /// Verifies the ETM signature of `data` — see `asdcpb_verify_etm_signature`
+    /// for exactly what is checked. Certificates are checked at `issued`.
+    static func verifySignature(_ data: Data, issued: Date?) throws -> SignatureFacts {
+        var err = [CChar](repeating: 0, count: 512)
+        var signerSubject = [CChar](repeating: 0, count: 1024)
+        var signerThumb = [CChar](repeating: 0, count: 64)
+        var rootSubject = [CChar](repeating: 0, count: 1024)
+        var rootThumb = [CChar](repeating: 0, count: 64)
+        let checkTime = issued.map { max(Int64($0.timeIntervalSince1970.rounded(.down)), 1) } ?? 0
+        let status = data.withUnsafeBytes { raw -> Int32 in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return 1 }
+            return asdcpb_verify_etm_signature(base, Int32(clamping: raw.count), checkTime,
+                                               &signerSubject, Int32(signerSubject.count),
+                                               &signerThumb, Int32(signerThumb.count),
+                                               &rootSubject, Int32(rootSubject.count),
+                                               &rootThumb, Int32(rootThumb.count),
+                                               &err, Int32(err.count))
+        }
+        guard status == 0 else { throw KDMError.signatureInvalid(String(cString: err)) }
+        return SignatureFacts(signerSubject: String(cString: signerSubject),
+                              signerThumbprint: String(cString: signerThumb),
+                              rootSubject: String(cString: rootSubject),
+                              rootThumbprint: String(cString: rootThumb))
     }
 
     /// True when the file looks like a KDM (vs a `.keys.json` / `.dcpdig`) —
