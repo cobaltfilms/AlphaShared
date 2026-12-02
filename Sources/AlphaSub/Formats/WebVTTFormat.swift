@@ -298,9 +298,12 @@ public struct WebVTTImporter: FormatImporter {
 
         let hhmmssmmm = #/^(\d{2,}):(\d{2}):(\d{2})[.,](\d{3})$/#
         if #available(macOS 13.0, *) {
+            // The hours group is unbounded: twenty digits are not an Int, and
+            // the force unwrap crashed on them (L-1). Not a time, then.
             if let match = try? hhmmssmmm.wholeMatch(in: s) {
-                let h = Int(match.1)!, m = Int(match.2)!, sec = Int(match.3)!, ms = Int(match.4)!
-                let total = Double(h * 3600 + m * 60 + sec) + Double(ms) / 1000.0
+                guard let h = Int(match.1) else { return nil }
+                let m = Int(match.2)!, sec = Int(match.3)!, ms = Int(match.4)!
+                let total = Timecode.clockSeconds(h: h, m: m, s: sec) + Double(ms) / 1000.0
                 return Timecode.fromSeconds(total, frameRate: frameRate, rounding: .nearest)
             }
         } else {
@@ -308,7 +311,7 @@ public struct WebVTTImporter: FormatImporter {
             if parts.count == 4,
                let h = Int(parts[0]), let m = Int(parts[1]),
                let sec = Int(parts[2]), let ms = Int(parts[3]) {
-                let total = Double(h * 3600 + m * 60 + sec) + Double(ms) / 1000.0
+                let total = Timecode.clockSeconds(h: h, m: m, s: sec) + Double(ms) / 1000.0
                 return Timecode.fromSeconds(total, frameRate: frameRate, rounding: .nearest)
             }
         }

@@ -265,7 +265,7 @@ public struct ASSImporter: FormatImporter {
             return Timecode(h: h, m: m, s: sec, f: f, frameRate: frameRate)
         }
         if let fraction = Double("0.\(frac)") {
-            let totalSeconds = Double(h * 3600 + m * 60 + sec) + fraction
+            let totalSeconds = Timecode.clockSeconds(h: h, m: m, s: sec) + fraction
             return Timecode.fromSeconds(totalSeconds, frameRate: frameRate, rounding: .nearest)
         }
         return nil

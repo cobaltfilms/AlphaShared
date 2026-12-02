@@ -176,8 +176,11 @@ public struct DCPInterOpImporter: FormatImporter {
         else { return nil }
 
         // The 4th field is TICKS: 1 tick = 1/250 s = 4 ms (range 0–249).
-        let totalMs = (h * 3600 + m * 60 + sec) * 1000 + ticks * 4
-        let totalSeconds = Double(totalMs) / 1000.0
+        // In floating point: the fields come from the file, and the Int sum
+        // trapped on an hours field of 9223372036854775807 (L-1). The same
+        // whole milliseconds as before for every real stamp.
+        let totalMs = Timecode.clockSeconds(h: h, m: m, s: sec) * 1000 + Double(ticks) * 4
+        let totalSeconds = totalMs / 1000.0
         return Timecode.fromSeconds(totalSeconds, frameRate: frameRate, rounding: .nearest)
     }
 

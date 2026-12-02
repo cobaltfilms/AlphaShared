@@ -111,6 +111,20 @@ public struct Timecode: Codable, Equatable, Comparable, Hashable {
         self.frameRate = frameRate
     }
 
+    private enum CodingKeys: String, CodingKey { case totalFrames, frameRate }
+
+    /// A project file states frame counts directly, and one of Int64.max
+    /// made the first `+` or `-` on it trap (security review 2026-12-02,
+    /// L-1). Clamped to `frameLimit` like every other time read from a file;
+    /// no real project comes near it.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let limit = Int64(Self.frameLimit)
+        let frames = try c.decode(Int64.self, forKey: .totalFrames)
+        self.totalFrames = Swift.min(Swift.max(frames, -limit), limit)
+        self.frameRate = try c.decode(FrameRate.self, forKey: .frameRate)
+    }
+
     /// Create from hours, minutes, seconds, frames.
     /// For drop-frame rates the components are SMPTE labels: the dropped frame
     /// numbers (;00/;01 at 29.97DF) don't exist at the start of most minutes,
@@ -121,10 +135,43 @@ public struct Timecode: Codable, Equatable, Comparable, Hashable {
         let d = frameRate.droppedFramesPerMinute
         var f = f
         if d > 0, s == 0, m % 10 != 0, f < d { f = d }
+        self.totalFrames = Self.labelFrames(h: h, m: m, s: s, f: f, fps: fps, droppedPerMinute: d)
+        self.frameRate = frameRate
+    }
+
+    /// The frame count a label names, without trapping.
+    ///
+    /// Every component can come straight from a file, and an SRT, TTML, SCC
+    /// or DCP stamp of "9223372036854775807:00:00:00" overflowed `h * 3600`
+    /// and crashed the app (security review 2026-12-02, L-1). Components up
+    /// to a trillion — far past any real label — are summed exactly as
+    /// before; anything larger goes through floating point. Either way the
+    /// result is clamped to `frameLimit`, like every other time read from a
+    /// file.
+    static func labelFrames(h: Int, m: Int, s: Int, f: Int,
+                            fps: Int, droppedPerMinute d: Int) -> Int64 {
+        let exactLimit: UInt = 1_000_000_000_000
+        let limit = Int64(frameLimit)
+        guard h.magnitude <= exactLimit, m.magnitude <= exactLimit,
+              s.magnitude <= exactLimit, f.magnitude <= exactLimit else {
+            let minutes = Double(h) * 60 + Double(m)
+            let dropped = Double(d) * (minutes - (minutes / 10).rounded(.towardZero))
+            return wholeFrames(clockSeconds(h: h, m: m, s: s) * Double(fps) + Double(f) - dropped)
+        }
         let totalMinutes = h * 60 + m
         let dropped = d * (totalMinutes - totalMinutes / 10)
-        self.totalFrames = Int64(h * 3600 + m * 60 + s) * Int64(fps) + Int64(f) - Int64(dropped)
-        self.frameRate = frameRate
+        let frames = Int64(h * 3600 + m * 60 + s) * Int64(fps) + Int64(f) - Int64(dropped)
+        return Swift.min(Swift.max(frames, -limit), limit)
+    }
+
+    /// `h·3600 + m·60 + s` in seconds, for an importer about to add a
+    /// fraction and call `fromSeconds`. In floating point because the
+    /// components come from the file: the same sum in Int trapped on an
+    /// hours field of 9223372036854775807 (security review 2026-12-02, L-1).
+    /// Exact for every real stamp (all far below 2^53); `fromSeconds` clamps
+    /// the rest.
+    public static func clockSeconds(h: Int, m: Int, s: Int) -> Double {
+        Double(h) * 3600 + Double(m) * 60 + Double(s)
     }
 
     public var seconds: Double {
@@ -185,7 +232,7 @@ public struct Timecode: Codable, Equatable, Comparable, Hashable {
         if #available(macOS 13.0, *) {
             if let match = try? msPattern.wholeMatch(in: trimmed) {
                 let h = Int(match.1)!, m = Int(match.2)!, s = Int(match.3)!, ms = Int(match.4)!
-                let total = Double(h * 3600 + m * 60 + s) + Double(ms) / 1000.0
+                let total = clockSeconds(h: h, m: m, s: s) + Double(ms) / 1000.0
                 // Millisecond stamps are authored frame boundaries rounded to
                 // whole milliseconds, so snap to the closest frame rather than
                 // flooring — otherwise a 1 ms writer error costs a whole frame.
@@ -289,7 +336,9 @@ public struct Timecode: Codable, Equatable, Comparable, Hashable {
 
         // Promote for trailing dots, then right-align into (h, m, s, f).
         fields.append(contentsOf: Array(repeating: 0, count: promotions))
-        guard fields.count <= 4 else { return nil }
+        // A field of nineteen digits overflowed the carry below (L-1); no one
+        // types a billion of anything into a timecode field.
+        guard fields.count <= 4, fields.allSatisfy({ $0 <= 1_000_000_000 }) else { return nil }
         let padded = Array(repeating: 0, count: 4 - fields.count) + fields
         let (h, m, s, f) = (padded[0], padded[1], padded[2], padded[3])
 

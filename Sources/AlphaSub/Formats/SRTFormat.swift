@@ -250,7 +250,7 @@ public struct SRTImporter: FormatImporter {
                 throw FormatError.timecodeParseError(str)
             }
             let hms = try parseHMS(String(parts[0]))
-            let totalSeconds = Double(hms.h * 3600 + hms.m * 60 + hms.s) + Double(ms) / 1000.0
+            let totalSeconds = Timecode.clockSeconds(h: hms.h, m: hms.m, s: hms.s) + Double(ms) / 1000.0
             return Timecode.fromSeconds(totalSeconds, frameRate: frameRate, rounding: .nearest)
         }
         // HH:MM:SS:FF (frame-based, used by some tools)
@@ -266,7 +266,7 @@ public struct SRTImporter: FormatImporter {
                 throw FormatError.timecodeParseError(str)
             }
             let hms = try parseHMS(String(parts[0]))
-            let totalSeconds = Double(hms.h * 3600 + hms.m * 60 + hms.s) + Double(ms) / 1000.0
+            let totalSeconds = Timecode.clockSeconds(h: hms.h, m: hms.m, s: hms.s) + Double(ms) / 1000.0
             return Timecode.fromSeconds(totalSeconds, frameRate: frameRate, rounding: .nearest)
         }
         throw FormatError.timecodeParseError(str)

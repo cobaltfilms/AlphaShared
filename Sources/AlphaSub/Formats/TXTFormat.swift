@@ -151,7 +151,7 @@ public struct TXTImporter: FormatImporter {
                   let sec = Int(secParts[0]),
                   let ms = Int(secParts[1].padding(toLength: 3, withPad: "0", startingAt: 0))
             else { return nil }
-            let totalSeconds = Double(h * 3600 + m * 60 + sec) + Double(ms) / 1000.0
+            let totalSeconds = Timecode.clockSeconds(h: h, m: m, s: sec) + Double(ms) / 1000.0
             return Timecode.fromSeconds(totalSeconds, frameRate: frameRate, rounding: .nearest)
         }
 

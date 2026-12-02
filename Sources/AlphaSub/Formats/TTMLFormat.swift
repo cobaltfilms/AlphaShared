@@ -260,10 +260,10 @@ public struct TTMLImporter: FormatImporter {
                   let framesOrMs = Int(parts[3]) else { return nil }
             if s.contains(",") || s.contains(".") {
                 if parts[3].count == 2 {
-                    let total = Double(h * 3600 + m * 60 + sec) + Double(framesOrMs) / Double(frameRate.value)
+                    let total = Timecode.clockSeconds(h: h, m: m, s: sec) + Double(framesOrMs) / Double(frameRate.value)
                     return Timecode.fromSeconds(total, frameRate: frameRate, rounding: .nearest)
                 } else {
-                    let total = Double(h * 3600 + m * 60 + sec) + Double(framesOrMs) / 1000.0
+                    let total = Timecode.clockSeconds(h: h, m: m, s: sec) + Double(framesOrMs) / 1000.0
                     return Timecode.fromSeconds(total, frameRate: frameRate, rounding: .nearest)
                 }
             } else {
@@ -272,7 +272,7 @@ public struct TTMLImporter: FormatImporter {
         case 3:
             guard let h = Int(parts[0]), let m = Int(parts[1]),
                   let secFrac = Double(parts[2]) else { return nil }
-            let total = Double(h * 3600 + m * 60) + secFrac
+            let total = Timecode.clockSeconds(h: h, m: m, s: 0) + secFrac
             return Timecode.fromSeconds(total, frameRate: frameRate, rounding: .nearest)
         default:
             return nil

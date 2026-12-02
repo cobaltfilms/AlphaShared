@@ -165,7 +165,7 @@ public struct AVIDImporter: FormatImporter {
                let h = Int(colonParts[0]), let m = Int(colonParts[1]),
                let sec = Int(secParts[0]),
                let ms = Int(secParts[1].padding(toLength: 3, withPad: "0", startingAt: 0)) {
-                let total = Double(h * 3600 + m * 60 + sec) + Double(ms) / 1000.0
+                let total = Timecode.clockSeconds(h: h, m: m, s: sec) + Double(ms) / 1000.0
                 return Timecode.fromSeconds(total, frameRate: frameRate, rounding: .nearest)
             }
         }
