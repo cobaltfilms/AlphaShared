@@ -232,6 +232,77 @@ final class ForeignKeyFileTests: XCTestCase {
         }
     }
 
+    /// A file the stricter reader now refuses — here one already poisoned
+    /// the old way, the genuine key and a foreign one under one KeyId — must
+    /// not vanish from the store list: it is listed as refused, with the
+    /// reason, its keys are never used, and it can be deleted. A readable
+    /// file another one contradicts is flagged.
+    func testRefusedStoreFilesAreListedAndCanBeDeleted() throws {
+        let cpl = UUID(), kid = UUID()
+        let genuine = DCPKeyBundle(packageName: packageName, contentTitle: "ExampleFilm", createdISO8601: "",
+                                   keys: [.init(keyID: kid, keyHex: genuineHex, cplID: cpl, assetID: UUID())])
+        let genuineFile = try genuine.saveToKeystore()
+        var foreign = genuine
+        foreign.keys[0].keyHex = Self.randomHex()
+        let foreignFile = try foreign.saveToKeystore()
+
+        func asset(_ hex: String) -> String {
+            "<Reel><Id>\(urn(UUID()))</Id><MainPicture><Id>\(urn(UUID()))</Id>"
+                + "<KeyId>\(urn(kid)) </KeyId><Key>\(hex)</Key></MainPicture></Reel>"
+        }
+        let poisoned = store.appendingPathComponent("\(packageName)_poisoned.dcpdig")
+        try Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <DCPKeyDigest xmlns="\(DCPKeyBundle.digestNamespace)"><CompositionList><Composition>
+        <Id>\(urn(cpl))</Id><ReelList>\(asset(foreignHex))\(asset(genuineHex))</ReelList>
+        </Composition></CompositionList></DCPKeyDigest>
+        """.utf8).write(to: poisoned)
+        let invalid = store.appendingPathComponent("broken.keys.json")
+        try FileManager.default.copyItem(
+            at: try foreignJSON(keyID: urn(UUID()), keyHex: "</Key>", cplID: urn(cpl)), to: invalid)
+
+        let listed = DCPKeyBundle.keystoreContents()
+        XCTAssertEqual(Set(listed.map(\.url.lastPathComponent)),
+                       Set([genuineFile, foreignFile, poisoned, invalid].map(\.lastPathComponent)))
+        let byName = Dictionary(uniqueKeysWithValues: listed.map { ($0.url.lastPathComponent, $0) })
+        let refusedPoisoned = try XCTUnwrap(byName[poisoned.lastPathComponent])
+        XCTAssertTrue(refusedPoisoned.isRefused)
+        XCTAssertNil(refusedPoisoned.bundle)
+        XCTAssertEqual(refusedPoisoned.refusal,
+                       DCPKeyBundle.DigestError.invalidEntry(index: 2, problem: .twoValues(keyID: kid))
+                           .localizedDescription)
+        XCTAssertEqual(refusedPoisoned.packageName, "\(packageName)_poisoned")
+        let refusedJSON = try XCTUnwrap(byName[invalid.lastPathComponent])
+        XCTAssertEqual(refusedJSON.refusal,
+                       DCPKeyBundle.DigestError.invalidEntry(index: 1, problem: .notAnAESKey).localizedDescription)
+        for file in [genuineFile, foreignFile] {
+            let entry = try XCTUnwrap(byName[file.lastPathComponent])
+            XCTAssertNil(entry.refusal)
+            XCTAssertEqual(entry.conflictingKeyIDs, [kid], file.lastPathComponent)
+        }
+
+        // A refused file's keys are never used.
+        XCTAssertEqual(DCPKeyBundle.allStored().count, 2)
+        XCTAssertEqual(Set(DCPContentKeyResolver.candidateKeys(in: DCPKeyBundle.allStored())[kid] ?? []),
+                       [Self.hexData(genuineHex), Self.hexData(foreign.keys[0].keyHex)])
+
+        // Deleting works for refused files; nothing outside the store goes.
+        try DCPKeyBundle.removeStoredFile(at: poisoned)
+        try DCPKeyBundle.removeStoredFile(at: invalid)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: poisoned.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: invalid.path))
+        XCTAssertEqual(DCPKeyBundle.keystoreContents().count, 2)
+        let outside = dir.appendingPathComponent("received.keys.json")
+        XCTAssertThrowsError(try DCPKeyBundle.removeStoredFile(at: outside))
+        XCTAssertThrowsError(try DCPKeyBundle.removeStoredFile(
+            at: store.appendingPathComponent("../received.keys.json")))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+
+        // Deleting the foreign file clears the conflict flag.
+        try DCPKeyBundle.removeStoredFile(at: foreignFile)
+        XCTAssertEqual(DCPKeyBundle.keystoreContents().map(\.conflictingKeyIDs), [[]])
+    }
+
     // MARK: 2. Escaping on write
 
     /// A bundle built in code is not validated until it is written, so the

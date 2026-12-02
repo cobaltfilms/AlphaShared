@@ -39,6 +39,11 @@ public struct ContentKeyStoreSheet: View {
         let contentTitle: String
         let keyCount: Int
         let modified: Date?
+        /// Why the file was refused — its keys are not used. A refused file
+        /// is still listed, so it can be seen and deleted.
+        let refusal: String?
+        /// How many of its keys another stored file contradicts.
+        let conflicts: Int
     }
 
     @State private var entries: [Entry] = []
@@ -98,8 +103,8 @@ public struct ContentKeyStoreSheet: View {
     private var list: some View {
         List(entries) { entry in
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "key.fill")
-                    .foregroundStyle(.orange)
+                Image(systemName: entry.refusal == nil ? "key.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(entry.refusal == nil ? .orange : .red)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(entry.packageName)
@@ -109,6 +114,17 @@ public struct ContentKeyStoreSheet: View {
                     Text(detail(entry))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if let refusal = entry.refusal {
+                        Text("Refused — its keys are not used: \(refusal)")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if entry.conflicts > 0 {
+                        Text("Another stored key file gives \(String(entry.conflicts)) of these keys a different value. Opening the package decides which is right; delete the file that does not belong to it.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 8)
                 Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([entry.url]) }
@@ -137,7 +153,7 @@ public struct ContentKeyStoreSheet: View {
     }
 
     private func detail(_ entry: Entry) -> String {
-        var parts: [String] = ["\(entry.keyCount) key(s)"]
+        var parts: [String] = entry.refusal == nil ? ["\(entry.keyCount) key(s)"] : []
         if !entry.contentTitle.isEmpty, entry.contentTitle != entry.packageName {
             parts.append(entry.contentTitle)
         }
@@ -151,26 +167,22 @@ public struct ContentKeyStoreSheet: View {
 
     // MARK: Contents
 
+    /// Every key file in the store, refused ones included — see
+    /// `DCPKeyBundle.keystoreContents()`.
     private func reload() {
-        let dir = DCPKeyBundle.keystoreDirectory
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        entries = names
-            .filter { $0.hasSuffix(".keys.json") || $0.hasSuffix(".dcpdig") }
-            .sorted()
-            .compactMap { name in
-                let url = dir.appendingPathComponent(name)
-                guard let bundle = try? DCPKeyBundle.loadAny(from: url) else { return nil }
-                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                return Entry(url: url,
-                             packageName: bundle.packageName,
-                             contentTitle: bundle.contentTitle,
-                             keyCount: bundle.keys.count,
-                             modified: attrs?[.modificationDate] as? Date)
-            }
+        entries = DCPKeyBundle.keystoreContents().map { file in
+            Entry(url: file.url,
+                  packageName: file.packageName,
+                  contentTitle: file.bundle?.contentTitle ?? "",
+                  keyCount: file.bundle?.keys.count ?? 0,
+                  modified: file.modified,
+                  refusal: file.refusal,
+                  conflicts: file.conflictingKeyIDs.count)
+        }
     }
 
     private func remove(_ entry: Entry) {
-        try? FileManager.default.removeItem(at: entry.url)
+        try? DCPKeyBundle.removeStoredFile(at: entry.url)
         pendingRemoval = nil
         reload()
     }

@@ -22645,6 +22645,126 @@
         }
       }
     },
+    "Refused — its keys are not used: %@": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refusé — ses clés ne sont pas utilisées : %1$@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abgelehnt — seine Schlüssel werden nicht verwendet: %1$@"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geweigerd — de sleutels worden niet gebruikt: %1$@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rechazado — sus claves no se usan: %1$@"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recusado — as suas chaves não são usadas: %1$@"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rifiutato — le sue chiavi non vengono usate: %1$@"
+          }
+        }
+      }
+    },
+    "Another stored key file gives %@ of these keys a different value. Opening the package decides which is right; delete the file that does not belong to it.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un autre fichier de clés enregistré donne une valeur différente à %1$@ de ces clés. L'ouverture du paquet détermine laquelle est la bonne ; supprimez le fichier qui ne lui appartient pas."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine andere gespeicherte Schlüsseldatei gibt %1$@ dieser Schlüssel einen anderen Wert. Beim Öffnen des Pakets wird entschieden, welcher stimmt; löschen Sie die Datei, die nicht dazugehört."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Een ander opgeslagen sleutelbestand geeft %1$@ van deze sleutels een andere waarde. Bij het openen van het pakket wordt bepaald welke klopt; verwijder het bestand dat er niet bij hoort."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otro archivo de claves guardado da un valor distinto a %1$@ de estas claves. Al abrir el paquete se decide cuál es el correcto; elimine el archivo que no le corresponde."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Outro ficheiro de chaves guardado dá um valor diferente a %1$@ destas chaves. Ao abrir o pacote decide-se qual é o certo; elimine o ficheiro que não lhe pertence."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un altro file di chiavi memorizzato assegna un valore diverso a %1$@ di queste chiavi. L'apertura del pacchetto stabilisce quale sia giusto; elimini il file che non gli appartiene."
+          }
+        }
+      }
+    },
+    "That file is not in this Mac's content key store.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce fichier ne se trouve pas dans le magasin de clés de contenu de ce Mac."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Datei befindet sich nicht im Inhaltsschlüsselspeicher dieses Mac."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dat bestand staat niet in de contentsleutelopslag van deze Mac."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ese archivo no está en el almacén de claves de contenido de este Mac."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esse ficheiro não está no armazém de chaves de conteúdo deste Mac."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quel file non si trova nell’archivio delle chiavi di contenuto di questo Mac."
+          }
+        }
+      }
+    },
     "The routed audio source “%@” was not prepared for writing, so the package would have shipped silence in its place.": {
       "localizations": {
         "fr": {

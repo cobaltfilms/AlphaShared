@@ -779,6 +779,87 @@ public struct DCPKeyBundle: Codable, Sendable {
             .compactMap { try? loadAny(from: keystoreDirectory.appendingPathComponent($0)) }
     }
 
+    // MARK: - Listing the keystore, refused files included
+
+    /// One file in the keystore, as a list of the store shows it.
+    public struct StoredFile: Sendable, Identifiable {
+        public var id: URL { url }
+        public let url: URL
+        /// The file's keys — nil when the file was refused, and then its keys
+        /// are never used: `allStored()` and every lookup skip it.
+        public let bundle: DCPKeyBundle?
+        /// Why the file was refused (already localized), when it was.
+        public let refusal: String?
+        /// Key ids this file gives a value another stored file contradicts.
+        /// Which one is right is settled against the essence when the
+        /// package is opened (`DCPContentKeyResolver`).
+        public let conflictingKeyIDs: Set<UUID>
+        public let modified: Date?
+
+        /// The bundle's package name, or the file's own name for a refused file.
+        public var packageName: String {
+            if let bundle { return bundle.packageName }
+            var name = url.lastPathComponent
+            for suffix in [".keys.json", ".dcpdig"] where name.hasSuffix(suffix) {
+                name = String(name.dropLast(suffix.count))
+            }
+            return safePackageName(name)
+        }
+        public var isRefused: Bool { bundle == nil }
+    }
+
+    /// Every key file in the keystore, in name order — the ones `loadAny`
+    /// refuses as well, with the reason. A refused file used to vanish from
+    /// the list, so an operator could neither see nor delete it; one already
+    /// poisoned with two values for a KeyId (security review 2026-12-02,
+    /// M-1) still sits there holding the genuine key beside the foreign one.
+    public static func keystoreContents() -> [StoredFile] {
+        let directory = keystoreDirectory
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .filter { $0.hasSuffix(".keys.json") || $0.hasSuffix(".dcpdig") }
+            .sorted()
+        let read: [(url: URL, bundle: DCPKeyBundle?, refusal: String?)] = names.map { name in
+            let url = directory.appendingPathComponent(name)
+            do {
+                return (url, try loadAny(from: url), nil)
+            } catch let error as DigestError {
+                return (url, nil, error.localizedDescription)
+            } catch {
+                return (url, nil, DigestError.unreadable.localizedDescription)
+            }
+        }
+        let valid = read.compactMap(\.bundle)
+        return read.map { entry in
+            let conflicts = entry.bundle.map { mine in
+                valid.reduce(into: Set<UUID>()) { $0.formUnion(mine.conflictingKeyIDs(with: $1)) }
+            } ?? []
+            let attributes = try? FileManager.default.attributesOfItem(atPath: entry.url.path)
+            return StoredFile(url: entry.url, bundle: entry.bundle, refusal: entry.refusal,
+                              conflictingKeyIDs: conflicts,
+                              modified: attributes?[.modificationDate] as? Date)
+        }
+    }
+
+    public enum RemovalError: LocalizedError {
+        case notInKeystore
+        public var errorDescription: String? {
+            String(localized: "That file is not in this Mac's content key store.")
+        }
+    }
+
+    /// Deletes one key file from the keystore, read or refused. Anything
+    /// that is not a key file directly inside the keystore is left alone.
+    public static func removeStoredFile(at url: URL) throws {
+        let directory = keystoreDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        let parent = url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        let name = url.lastPathComponent
+        guard parent.path == directory.path,
+              name.hasSuffix(".keys.json") || name.hasSuffix(".dcpdig") else {
+            throw RemovalError.notInKeystore
+        }
+        try FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+    }
+
     // MARK: - EasyDCP .dcpdig import
 
     public enum DigestError: LocalizedError {
