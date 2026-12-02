@@ -8,22 +8,30 @@ final class SecureModeTests: XCTestCase {
     private var tmpDir: URL!
 
     override func setUpWithError() throws {
+        tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SecureModeTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
         // A throwaway defaults suite, not `.standard`. Every xctest process
         // shares the `com.apple.dt.xctest.tool` domain, so toggling the real
         // flag here reached suites running beside this one under
         // `--parallel`, and a crash left it set on disk for later runs.
-        suiteName = "SecureModeTests-\(UUID().uuidString)"
+        // Named by an absolute path, so its plist lives in the temp folder:
+        // a plain suite name left a SecureModeTests-*.plist in the user's
+        // ~/Library/Preferences on every run.
+        suiteName = tmpDir.appendingPathComponent("defaults").path
         suite = UserDefaults(suiteName: suiteName)
         SecureMode.defaults = suite
 
-        tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SecureModeTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        // `SecureMode.setEnabled` records into `AuditLog.shared`; without
+        // this it wrote into the real Application Support/AlphaSub/AuditLog/.
+        AuditLog.sharedOverride = AuditLog(directory: tmpDir.appendingPathComponent("SharedAuditLog"))
     }
 
     override func tearDownWithError() throws {
         SecureMode.defaults = .standard
-        UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        AuditLog.sharedOverride = nil
+        suite.removePersistentDomain(forName: suiteName)
         try? FileManager.default.removeItem(at: tmpDir)
     }
 
@@ -45,6 +53,11 @@ final class SecureModeTests: XCTestCase {
         SecureMode.setEnabled(false)
         XCTAssertFalse(SecureMode.isEnabled)
         XCTAssertFalse(suite.bool(forKey: SecureMode.defaultsKey))
+
+        // Both toggles were recorded — in the temporary log, nowhere else.
+        AuditLog.shared.flush()
+        XCTAssertTrue(AuditLog.shared.directory.path.hasPrefix(tmpDir.path))
+        XCTAssertFalse(AuditLog.shared.sessionFileURLs().isEmpty)
     }
 
     func testTogglePostsNotification() {

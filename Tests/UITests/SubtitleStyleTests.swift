@@ -128,8 +128,7 @@ final class SubtitleStyleTests: XCTestCase {
 final class CustomRatioGuideTests: XCTestCase {
 
     private func settings() -> ViewerGuideSettings {
-        let suite = UserDefaults(suiteName: "custom-ratio-\(UUID().uuidString)")!
-        return ViewerGuideSettings(defaults: suite)
+        ViewerGuideSettings(defaults: temporaryDefaults("custom-ratio"))
     }
 
     func testACustomRatioResolvesToAGuide() {

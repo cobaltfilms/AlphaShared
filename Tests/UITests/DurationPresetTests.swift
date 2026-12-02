@@ -184,8 +184,7 @@ final class DurationPresetTests: XCTestCase {
     /// Use a fresh UserDefaults instance so tests don't pollute or read
     /// the real user's saved presets.
     private func makeStore() -> UserPresetStore {
-        let suite = UserDefaults(suiteName: "alphasub.tests.\(UUID().uuidString)")!
-        return UserPresetStore(defaults: suite)
+        UserPresetStore(defaults: temporaryDefaults("presets"))
     }
 
     func testUserPresetSaveAndLoad() {

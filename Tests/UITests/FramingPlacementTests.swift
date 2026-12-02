@@ -55,9 +55,7 @@ final class FramingPlacementTests: XCTestCase {
 
     @MainActor
     func testTheGuideCanBeHiddenAndStaysHidden() {
-        let suite = "framing-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = temporaryDefaults("framing")
         let settings = ViewerGuideSettings(defaults: defaults)
         XCTAssertTrue(settings.showsRatioGuide, "shown by default")
         settings.ratioGuideLabel = "2.39"

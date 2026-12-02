@@ -19,8 +19,17 @@ import CryptoKit
 /// input is byte-stable and independent of `JSONEncoder` behavior.
 public final class AuditLog: @unchecked Sendable {
 
-    /// Process-wide log writing into ``defaultDirectory``.
-    public static let shared = AuditLog(directory: AuditLog.defaultDirectory)
+    /// Process-wide log writing into ``defaultDirectory`` — or, while
+    /// ``sharedOverride`` is set, that log instead.
+    public static var shared: AuditLog { sharedOverride ?? defaultShared }
+
+    private static let defaultShared = AuditLog(directory: AuditLog.defaultDirectory)
+
+    /// Tests set this to a log in a temporary folder, so `SecureMode` and the
+    /// network guard never write into the operator's real
+    /// `Application Support/AlphaSub/AuditLog/` (as `keystoreDirectoryOverride`
+    /// does for the content-key store). Nil in the apps.
+    static var sharedOverride: AuditLog?
 
     /// `~/Library/Application Support/AlphaSub/AuditLog/`
     public static var defaultDirectory: URL {

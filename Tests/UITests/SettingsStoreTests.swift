@@ -7,8 +7,7 @@ final class SettingsStoreTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        defaults = UserDefaults(suiteName: "alphasub.tests")!
-        defaults.removePersistentDomain(forName: "alphasub.tests")
+        defaults = temporaryDefaults("settings-store")
     }
 
     func testLoadReturnsDefaultsWhenEmpty() {
