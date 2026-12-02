@@ -104,6 +104,12 @@ public struct GrokDecoder: Sendable {
         public let planarData: Data
     }
 
+    /// The largest raw frame decoded: 8K, four 16-bit components, fits. A
+    /// few hundred bytes of codestream can describe a huge blank image, and
+    /// the decoder's output is held in memory whole (security review
+    /// 2026-12-02, L-1); a DCI frame is 53 MB.
+    public static let maxPlanarBytes = 512 << 20
+
     /// FAST PATH (~15 ms for a 2K frame at preview reduce): decode a J2K
     /// codestream to planar raw samples via `--out-fmt rawl` on stdout — no
     /// TIFF/PNG encode, no temp output file. The geometry comes from the
@@ -114,6 +120,9 @@ public struct GrokDecoder: Sendable {
         guard let grok = resolvedBinary else { throw DecodeError.grokMissing }
         let fullInfo = try J2KCodestreamInfo(codestream: codestream)
         let info = fullInfo.reduced(by: reduce)
+        guard info.planarByteCount <= Self.maxPlanarBytes else {
+            throw DecodeError.decodeFailed("a \(info.width)×\(info.height) frame is larger than this player decodes")
+        }
 
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("alphasub-dcp", isDirectory: true)
@@ -127,16 +136,18 @@ public struct GrokDecoder: Sendable {
         var args = ["-i", inURL.path, "--out-fmt", "rawl"]
         if reduce > 0 { args += ["-r", String(reduce)] }
 
-        var run = try runGrok(grok, arguments: args, threads: threadCount)
+        // Never more of stdout than the frame can be: past that the decode is
+        // wrong anyway, and the rest is not kept.
+        var run = try runGrok(grok, arguments: args, threads: threadCount, maxOutput: info.planarByteCount)
         if run.crashed && threadCount > 1 {
-            run = try runGrok(grok, arguments: args, threads: 1)
+            run = try runGrok(grok, arguments: args, threads: 1, maxOutput: info.planarByteCount)
         }
 
-        guard run.status == 0 else {
+        guard run.status == 0 || run.outputCapped else {
             throw DecodeError.decodeFailed(run.errorTail.isEmpty
                 ? "grk_decompress exited \(run.status)" : run.errorTail)
         }
-        guard run.output.count == info.planarByteCount else {
+        guard !run.outputCapped, run.output.count == info.planarByteCount else {
             throw DecodeError.decodeFailed(
                 "raw output \(run.output.count) B ≠ expected \(info.planarByteCount) B "
                 + "(\(info.width)×\(info.height)×\(info.componentCount)@\(info.precision)b)")
@@ -155,8 +166,10 @@ public struct GrokDecoder: Sendable {
     /// (2026-08-17: reproduced; `sample` showed every cooperative thread in
     /// this read and 14 grk children blocked in `__swrite` on stdout).
     /// A real `Thread` runs regardless of pool state.
-    private func runGrok(_ grok: String, arguments: [String], threads: Int) throws
-        -> (status: Int32, crashed: Bool, output: Data, errorTail: String) {
+    /// `maxOutput`: stdout past this many bytes is not kept, and the decoder
+    /// is stopped. stderr keeps only its last 64 KB — only the tail is shown.
+    private func runGrok(_ grok: String, arguments: [String], threads: Int, maxOutput: Int? = nil) throws
+        -> (status: Int32, crashed: Bool, output: Data, errorTail: String, outputCapped: Bool) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: grok)
         proc.qualityOfService = qualityOfService
@@ -178,15 +191,30 @@ public struct GrokDecoder: Sendable {
 
         var outData = Data()
         var errData = Data()
+        var outputCapped = false
         let group = DispatchGroup()
         group.enter()
         group.enter()
+        // Read in chunks to EOF either way, so the child never blocks on a
+        // full pipe; what is kept is bounded.
         let outThread = Thread {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let handle = outPipe.fileHandleForReading
+            while case let chunk = handle.availableData, !chunk.isEmpty {
+                if let limit = maxOutput, outData.count + chunk.count > limit {
+                    if !outputCapped, proc.isRunning { proc.terminate() }
+                    outputCapped = true
+                    continue
+                }
+                outData.append(chunk)
+            }
             group.leave()
         }
         let errThread = Thread {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let handle = errPipe.fileHandleForReading
+            while case let chunk = handle.availableData, !chunk.isEmpty {
+                errData.append(chunk)
+                if errData.count > 128 << 10 { errData = errData.suffix(64 << 10) }
+            }
             group.leave()
         }
         outThread.qualityOfService = qualityOfService
@@ -207,8 +235,8 @@ public struct GrokDecoder: Sendable {
         let tail = String(data: errData, encoding: .utf8)?
             .split(separator: "\n").suffix(3).joined(separator: " ") ?? ""
         return (proc.terminationStatus,
-                proc.terminationReason == .uncaughtSignal,
-                outData, tail)
+                proc.terminationReason == .uncaughtSignal && !outputCapped,
+                outData, tail, outputCapped)
     }
 
     /// Decodes a J2K codestream to a CGImage. The returned image carries the

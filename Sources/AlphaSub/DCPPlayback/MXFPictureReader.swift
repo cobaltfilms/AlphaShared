@@ -84,6 +84,10 @@ public final class MXFPictureReader {
         public let encrypted: Bool
     }
 
+    /// The most frames the index-table path builds: 115 hours at 24 fps,
+    /// 80 MB of offsets. A longer track is indexed by walking it.
+    static let maxIndexedFrames = 10_000_000
+
     /// Which strategy produced the index. Diagnostics and tests only — nothing
     /// in playback branches on it, but "why was this open slow?" is otherwise
     /// unanswerable from the outside.
@@ -139,12 +143,21 @@ public final class MXFPictureReader {
         try index().count
     }
 
+    /// The largest frame KLV read. A DCP frame is about a megabyte (250 Mb/s
+    /// at 24 fps); the walk accepts any BER length under 2^56, and reading one
+    /// of those whole was an allocation the file could not back (security
+    /// review 2026-12-02, L-1).
+    public static let maxFrameBytes: UInt64 = 256 << 20
+
     /// The complete J2K codestream for frame `i` (0-based), ready to hand to
     /// the decoder. Bytes are exactly SOC…EOC — no KLV key/length, no fill.
     public func codestream(at i: Int) throws -> Data {
         let idx = try index()
         guard idx.indices.contains(i) else { throw ReaderError.frameOutOfRange(i) }
         let entry = idx[i]
+        guard entry.klvLength <= Self.maxFrameBytes else {
+            throw ReaderError.malformed("picture frame \(i) claims \(entry.klvLength) bytes")
+        }
         try handle.seek(toOffset: entry.klvOffset)
         guard let klv = try handle.read(upToCount: Int(entry.klvLength)),
               klv.count == Int(entry.klvLength) else {
@@ -303,6 +316,9 @@ public final class MXFPictureReader {
             .map(\.offset)
             .filter { $0 > essenceStart }
             .min() ?? fileSize
+        // A StreamOffset is the file's say-so: 2^64 − 1 overflowed the sum
+        // (L-1). Past the end of the file, the table is unusable.
+        guard streamOffsets.allSatisfy({ $0 <= fileSize - essenceStart }) else { return [] }
         var bounds = streamOffsets.map { essenceStart + $0 }
         bounds.append(afterEssence)
         guard bounds == bounds.sorted(), bounds.last! <= fileSize else { return [] }
@@ -346,6 +362,7 @@ public final class MXFPictureReader {
         // emit them out of order. Collected with it, then sorted — assuming
         // file order would silently scramble the timeline.
         var segments: [(start: Int64, offsets: [UInt64])] = []
+        var frameTotal = 0
         var i = 0
         while i + 20 <= buf.count {
             let key = Array(buf[i ..< i + 16])
@@ -354,8 +371,15 @@ public final class MXFPictureReader {
                   valueStart + valueLength <= buf.count else { break }
             if Array(key.prefix(14)) == Self.indexTableKeyPrefix {
                 let segment = buf.subdata(in: valueStart ..< valueStart + valueLength)
-                if let parsed = Self.parseIndexTableSegment(segment) {
+                if let parsed = Self.parseIndexTableSegment(segment, fileSize: fileSize) {
                     segments.append(parsed)
+                    // Every frame is a KLV of at least 17 bytes, so the file
+                    // bounds how many there can be — whatever the segments say
+                    // — and so does `maxIndexedFrames`. Constant-size segments
+                    // each claiming ten million frames made 1.5 GB from 412
+                    // bytes (L-1). Past either, the KLV walk decides.
+                    frameTotal += parsed.offsets.count
+                    guard UInt64(frameTotal) <= min(fileSize / 17, UInt64(Self.maxIndexedFrames)) else { return [] }
                 }
             }
             i = valueStart + valueLength
@@ -391,7 +415,7 @@ public final class MXFPictureReader {
     /// and offsets are arithmetic, and VBE, where each entry carries its own
     /// offset. JPEG2000 is always VBE — frames compress differently — but a
     /// silent-black or test MXF can legitimately be CBE.
-    private static func parseIndexTableSegment(_ seg: Data) -> (start: Int64, offsets: [UInt64])? {
+    private static func parseIndexTableSegment(_ seg: Data, fileSize: UInt64) -> (start: Int64, offsets: [UInt64])? {
         var start: Int64 = 0
         var editUnitByteCount: UInt32 = 0
         var duration: Int64 = 0
@@ -417,8 +441,10 @@ public final class MXFPictureReader {
                 let size = Int(value.subdata(in: 4 ..< 8).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) })
                 // TemporalOffset(1) + KeyFrameOffset(1) + Flags(1) + StreamOffset(8).
                 // count × size from the file trapped on overflow (L6).
+                // And `8 + bytes` overflowed for a product of exactly Int.max
+                // (L-1): compared the other way round.
                 let (bytes, overflow) = count.multipliedReportingOverflow(by: size)
-                guard size >= 11, !overflow, 4 + 4 + bytes <= length else { break }
+                guard size >= 11, !overflow, bytes <= length - 8 else { break }
                 entryOffsets.reserveCapacity(count)
                 for e in 0 ..< count {
                     let base = 8 + e * size + 3
@@ -435,7 +461,9 @@ public final class MXFPictureReader {
         // A constant-size index states a duration and nothing to check it
         // against: 2^63 frames was an allocation, and start × stride an
         // overflow trap (L6). 10 million frames is 115 hours at 24 fps.
-        if editUnitByteCount > 0, duration > 0, duration <= 10_000_000, start <= 10_000_000 {
+        // And the frames have to fit in the file (L-1).
+        if editUnitByteCount > 0, duration > 0, duration <= 10_000_000, start <= 10_000_000,
+           UInt64(duration) * UInt64(editUnitByteCount) <= fileSize {
             let stride = UInt64(editUnitByteCount)
             let base = UInt64(max(0, start)) * stride
             return (start, (0 ..< Int(duration)).map { base + UInt64($0) * stride })
@@ -497,7 +525,9 @@ public final class MXFPictureReader {
         for i in 0 ..< count {
             length = (length << 8) | Int(data[base + 17 + i])
         }
-        guard length >= 0 else { return nil }
+        // Under 2^56 like `readBERLength`: a length near Int.max overflowed
+        // every `valueStart + valueLength` that followed (L-1).
+        guard length >= 0, length < 1 << 56 else { return nil }
         return (base + 17 + count, length)
     }
 

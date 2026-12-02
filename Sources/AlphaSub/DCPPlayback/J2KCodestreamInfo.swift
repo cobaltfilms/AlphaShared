@@ -38,13 +38,23 @@ public struct J2KCodestreamInfo: Sendable, Equatable {
     public enum ParseError: LocalizedError {
         case notJ2K
         case truncated
+        case unsupportedGeometry(String)
         public var errorDescription: String? {
             switch self {
             case .notJ2K: return "Not a JPEG2000 codestream (missing SOC/SIZ)."
             case .truncated: return "JPEG2000 SIZ header is truncated."
+            case .unsupportedGeometry(let what): return "JPEG2000 geometry not supported (\(what))."
             }
         }
     }
+
+    /// The widest or tallest image accepted, and the most components. A DCI
+    /// frame is at most 4096 × 2160 with three; 16384 covers 8K and more.
+    /// The SIZ is the codestream's say-so: an offset past the grid made the
+    /// size negative, and four 32-bit values multiplied in `planarByteCount`
+    /// overflowed (security review 2026-12-02, L-1).
+    public static let maxDimension = 16_384
+    public static let maxComponents = 16
 
     /// Parses the SIZ from the head of a codestream. Only the first ~64 bytes
     /// are read, so a peek is enough — no need for the whole frame.
@@ -65,6 +75,11 @@ public struct J2KCodestreamInfo: Sendable, Equatable {
         let xosiz = u32(16), yosiz = u32(20)
         let csiz = u16(40)
         guard csiz > 0, b.count >= 42 + 3 else { throw ParseError.truncated }
+        guard xsiz > xosiz, ysiz > yosiz,
+              xsiz - xosiz <= Self.maxDimension, ysiz - yosiz <= Self.maxDimension,
+              csiz <= Self.maxComponents else {
+            throw ParseError.unsupportedGeometry("\(xsiz - xosiz)×\(ysiz - yosiz), \(csiz) components")
+        }
 
         self.width = xsiz - xosiz
         self.height = ysiz - yosiz
