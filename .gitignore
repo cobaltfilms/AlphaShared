@@ -1,0 +1,86 @@
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Editors
+*~
+*.swp
+.vscode/
+.idea/
+
+# Temporary / lock files
+.~lock.*
+~$*
+
+# Build artifacts (when we start developing)
+build/
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserdata
+xcuserdata/
+
+# Dependencies (future)
+node_modules/
+Pods/
+
+# Coverage / profiling
+*.profraw
+*.profdata
+
+# graphify knowledge-graph output
+graphify-out/
+
+# Packaged distributables
+dist/
+
+# Real-world samples and media fixtures are never committed: they belong to
+# their rights holders. Tests read them from ALPHASHARED_PRIVATE_SAMPLES and
+# ALPHASHARED_FIXTURES (see README.md) and skip without them. A local samples/
+# folder stays ignored so nothing put there by habit can be added by accident.
+samples/
+
+# Blackmagic DeckLink SDK headers are not distributed (Vendor/DeckLinkSDK/README.md).
+# A developer who copies the SDK's Mac/include here must not commit it.
+Vendor/DeckLinkSDK/include/*
+!Vendor/DeckLinkSDK/include/.gitkeep
+
+# The bundled tool binaries (ffmpeg, ffprobe, grok, asdcp) ARE tracked, on
+# purpose, and this is a deliberate reversal of the old rule.
+#
+# ffmpeg used to be excluded here on size grounds and fetched at package time,
+# while grok and asdcp beside it were always committed. That inconsistency
+# stopped being tenable when the shared code became its own package: an app
+# consuming this package as a REMOTE dependency gets it as a SwiftPM checkout
+# under .build/checkouts, and there is no hook that can run a fetch script into
+# a checkout before the resource bundle is built. Anything not committed simply
+# is not there, and AlphaSubToolBinaries ships an empty bundle with no error.
+#
+# So the binaries are committed and AlphaShared stays self-contained. The cost
+# is real and worth stating: each ffmpeg rebuild adds ~18 MB to history for
+# good. If that becomes the dominant cost, the way out is the pattern already
+# used for the dictionary pack and ASDCPLib.xcframework — publish them as a
+# versioned release artifact and fetch into the APP repo at package time.
+__pycache__/
+
+# asdcplib build artifacts (rebuilt via scripts/build-asdcp.sh)
+Vendor/asdcplib/include/
+Vendor/asdcplib/lib/
+# The licences are copied in by build-asdcp.sh alongside the libraries. They
+# travel inside the built XCFramework, which is where redistribution needs
+# them; a second copy in the working tree is build output like the rest of it.
+Vendor/asdcplib/LICENSE-*.txt
+# Built from the two above by scripts/make-asdcp-xcframework.sh. Ignored for
+# the same reason they are: it is a 22 MB build product, not source. Hosting
+# it as a binaryTarget(url:checksum:) is the next step — see that script.
+Vendor/ASDCPLib.xcframework/
+Vendor/openssl/include/
+
+# Claude Code: settings.json is the shared project config and IS tracked.
+# The local override carries per-machine permission grants and absolute
+# scratchpad paths, and the lock file is runtime state — neither belongs
+# in the repo.
+.claude/settings.local.json
+.claude/*.lock

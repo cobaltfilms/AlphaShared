@@ -1,0 +1,13 @@
+Grok (grk_decompress, grk_compress) — JPEG2000 codec — is licensed under the
+GNU Affero General Public License v3.0 (AGPL-3.0). Copyright (c) Grok Image
+Compression.
+
+AlphaSub bundles grk_decompress and grk_compress, built from the unmodified
+source of the tag below, and uses them ONLY as separate subprocesses (they
+are not linked into AlphaSub).
+The complete corresponding source code for this version of Grok is available
+at:
+
+    https://github.com/GrokImageCompression/grok  (tag: v20.4.25, commit 46ab34dee9590dcd97026e40e9ecd9383706bcad)
+
+A copy of the AGPL-3.0 is available at https://www.gnu.org/licenses/agpl-3.0.txt

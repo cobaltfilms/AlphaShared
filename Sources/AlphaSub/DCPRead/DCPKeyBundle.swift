@@ -1,0 +1,727 @@
+import Foundation
+import AlphaSubCore
+import CryptoKit
+
+// MARK: - Portable content-key bundle (the encryption failsafe)
+//
+// When AlphaSub encrypts a DCP, the AES content keys exist only inside the
+// export at that moment. If they are lost, the encrypted DCP is unrecoverable
+// — no KDM can ever be issued. This bundle persists everything needed to
+// issue a KDM LATER, from ANY workstation, independent of the signer
+// certificate or system state: the CPL id, every asset's KeyId + AES key,
+// and the composition identity.
+//
+// It is deliberately plain JSON (not tied to our cert or Keychain). Treat it
+// as SECRET — anyone with it can decrypt the DCP. AlphaSub writes it next to
+// the package and to a keystore under Application Support, and never deletes
+// it automatically.
+
+public struct DCPKeyBundle: Codable, Sendable {
+    public struct Key: Codable, Sendable {
+        public var keyType: String       // "MDIK" — MXF Deciphering/Intra key
+        public var keyID: String         // urn:uuid
+        public var keyHex: String        // 32 hex chars (the AES-128 key)
+        public var cplID: String         // urn:uuid of the owning CPL
+        public var assetID: String       // urn:uuid of the encrypted asset
+
+        // The three below exist so a bundle can be written back out as a
+        // .dcpdig, whose shape is Composition → Reel → asset. Our own model is
+        // a flat list of keys, which loses the reel each asset sits on and the
+        // names the digest puts beside them.
+        //
+        // All optional, and decoded as such: every .keys.json written before
+        // this existed has none of them, and a bundle that cannot be re-read
+        // is a package that cannot be unlocked.
+
+        /// urn:uuid of the reel this asset belongs to.
+        public var reelID: String?
+        /// The asset's AnnotationText, e.g. "reel1" or "ExampleFilm_EN".
+        public var annotationText: String?
+        /// The owning CPL's ContentTitleText.
+        public var cplName: String?
+
+        public init(keyType: String = "MDIK", keyID: UUID, keyHex: String,
+                    cplID: UUID, assetID: UUID,
+                    reelID: UUID? = nil, annotationText: String? = nil,
+                    cplName: String? = nil) {
+            self.keyType = keyType
+            self.keyID = "urn:uuid:\(keyID.uuidString.lowercased())"
+            self.keyHex = keyHex
+            self.cplID = "urn:uuid:\(cplID.uuidString.lowercased())"
+            self.assetID = "urn:uuid:\(assetID.uuidString.lowercased())"
+            self.reelID = reelID.map { "urn:uuid:\($0.uuidString.lowercased())" }
+            self.annotationText = annotationText
+            self.cplName = cplName
+        }
+    }
+
+    /// The element name a key type takes inside a `.dcpdig` reel.
+    static func digestElement(forKeyType type: String) -> String {
+        switch type {
+        case "MDAK": return "MainSound"
+        case "MDSK": return "MainSubtitle"
+        default:     return "MainPicture"   // MDIK
+        }
+    }
+
+    public var formatVersion: Int
+    public var packageName: String
+    public var contentTitle: String
+    public var createdISO8601: String
+    public var keys: [Key]
+    /// Whether the package is InterOp rather than SMPTE — the digest states
+    /// both, and a reader that trusts it should be told the truth. Optional
+    /// because bundles written before this defaulted to nothing; nil is read
+    /// as SMPTE, which every package this app writes has been.
+    public var isInterop: Bool?
+
+    public init(packageName: String, contentTitle: String,
+                createdISO8601: String, keys: [Key], isInterop: Bool? = nil) {
+        self.formatVersion = 1
+        self.packageName = packageName
+        self.contentTitle = contentTitle
+        self.createdISO8601 = createdISO8601
+        self.keys = keys
+        self.isInterop = isInterop
+    }
+
+    // MARK: Persistence
+
+    /// Overridable store location, so tests never touch the real keystore.
+    static var keystoreDirectoryOverride: URL?
+
+    /// Keystore under Application Support, indexed by package name; the
+    /// durable copy that survives even if the exported folder is moved.
+    ///
+    /// Owner-only (0700, files 0600): it holds every content key this Mac
+    /// ever made or was given. A keystore written before that rule is
+    /// repaired the first time it is used in a run.
+    public static var keystoreDirectory: URL {
+        let directory = keystoreDirectoryOverride
+            ?? AppPaths.applicationSupportDirectory.appendingPathComponent("DCPKeys", isDirectory: true)
+        PrivateFiles.repairOnce(directory)
+        return directory
+    }
+
+    /// Filename convention: <package>.keys.json. Retained because the keystore
+    /// is full of them and they must keep loading; new bundles are written as
+    /// `.dcpdig` — see `digestFilename(for:)`.
+    public static func filename(for packageName: String) -> String {
+        safePackageName(packageName) + ".keys.json"
+    }
+
+    /// Filename convention for the digest we now write: <package>.dcpdig.
+    public static func digestFilename(for packageName: String) -> String {
+        safePackageName(packageName) + ".dcpdig"
+    }
+
+    /// A package name as a file name: its last path component, without
+    /// control characters, never empty, "." or "..".
+    ///
+    /// The name can come from a file — `packageName` in a `.keys.json`, the
+    /// title in a KDM — and becomes a path under the keystore; "../../x" used
+    /// to put the key file wherever it said (security review 2026-12-01, L4).
+    /// A real package folder name passes through unchanged, so the sibling
+    /// `<package>.dcpdig` is still found where it always was.
+    public static func safePackageName(_ name: String) -> String {
+        let printable = String(String.UnicodeScalarView(
+            name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+        let last = (printable as NSString).lastPathComponent
+        return ExportResult.isSafeFilename(last) ? last : "Untitled"
+    }
+
+    /// What tells this title's keys apart from another title of the same
+    /// name: the CPL id when the bundle covers one composition, else a short
+    /// digest of its key ids.
+    var identityTag: String {
+        let cpls = Set(keys.map { Self.normalizeUUID($0.cplID) })
+        if cpls.count == 1, let only = cpls.first, UUID(uuidString: only) != nil { return only }
+        let ids = keys.map { Self.normalizeUUID($0.keyID) }.sorted().joined(separator: ",")
+        return SHA256.hash(data: Data(ids.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The keystore's file name for this bundle: `<package>_<CPL id>.dcpdig`.
+    ///
+    /// Indexed by package name alone, a key file received for one title
+    /// replaced the keystore copy of any other title that happened to share
+    /// its name — and that copy may be the last one of a master's keys
+    /// (security review 2026-12-01, DCP-M3).
+    public var keystoreFilename: String {
+        "\(Self.safePackageName(packageName))_\(identityTag).dcpdig"
+    }
+
+    /// The package name behind a file name this bundle was stored under: a
+    /// digest records no package name, so `<package>_<CPL id>.dcpdig` (and
+    /// `…-2.dcpdig`, and a copy moved aside beside a package) reads back as
+    /// `<package>`, as `<package>.dcpdig` always did. A stem that does not end
+    /// in one of this bundle's own ids is returned unchanged.
+    static func packageName(fromStoredStem stem: String, of bundle: DCPKeyBundle) -> String {
+        let tags = Set([bundle.identityTag] + bundle.keys.map { normalizeUUID($0.cplID) })
+        for tag in tags {
+            guard let range = stem.range(of: "_" + tag, options: [.backwards, .caseInsensitive]) else { continue }
+            let rest = stem[range.upperBound...]
+            let counter = rest.first == "-" && rest.count > 1 && rest.dropFirst().allSatisfy(\.isNumber)
+            let name = String(stem[..<range.lowerBound])
+            if (rest.isEmpty || counter), !name.isEmpty { return name }
+        }
+        return stem
+    }
+
+    /// Every keystore file that may hold `packageName`'s keys, in any of the
+    /// names the keystore has used.
+    public static func storedFiles(forPackage packageName: String) -> [URL] {
+        let safe = safePackageName(packageName)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: keystoreDirectory.path)) ?? []
+        return names.filter {
+            $0 == digestFilename(for: safe) || $0 == filename(for: safe)
+                || ($0.hasPrefix(safe + "_") && $0.hasSuffix(".dcpdig"))
+        }.sorted().map { keystoreDirectory.appendingPathComponent($0) }
+    }
+
+    // MARK: Never replacing another title's keys
+
+    /// Keys by normalised key id.
+    private var keyTable: [String: String] {
+        var table: [String: String] = [:]
+        for key in keys { table[Self.normalizeUUID(key.keyID)] = key.keyHex.lowercased() }
+        return table
+    }
+
+    /// Whether every key in `other` is in this bundle, with the same value.
+    func covers(_ other: DCPKeyBundle) -> Bool {
+        let mine = keyTable
+        return other.keyTable.allSatisfy { mine[$0.key] == $0.value }
+    }
+
+    /// Whether the two bundles give one key id two different values.
+    func conflicts(with other: DCPKeyBundle) -> Bool {
+        let mine = keyTable
+        return other.keyTable.contains { id, hex in mine[id].map { $0 != hex } ?? false }
+    }
+
+    /// This bundle plus `other`'s keys that it lacks.
+    func merging(_ other: DCPKeyBundle) -> DCPKeyBundle {
+        var merged = self
+        let mine = Set(keyTable.keys)
+        merged.keys += other.keys.filter { !mine.contains(Self.normalizeUUID($0.keyID)) }
+        return merged
+    }
+
+    /// Writes `data` as `directory/name`, first moving aside a file already
+    /// there that holds keys this bundle does not — so the conventional
+    /// `<package>.dcpdig` beside a package is this package's, and the one it
+    /// would have replaced survives under a name of its own.
+    private func writeKeepingOthers(_ data: Data, named name: String, in directory: URL) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            let existing = try? Self.loadAny(from: url)
+            if existing.map({ !covers($0) }) ?? true {
+                let stem = (name as NSString).deletingPathExtension
+                let ext = (name as NSString).pathExtension
+                let tag = existing?.identityTag ?? "previous"
+                var aside = directory.appendingPathComponent("\(stem)_\(tag).\(ext)")
+                var n = 1
+                while fm.fileExists(atPath: aside.path) {
+                    n += 1
+                    aside = directory.appendingPathComponent("\(stem)_\(tag)-\(n).\(ext)")
+                }
+                try fm.moveItem(at: url, to: aside)
+            }
+        }
+        try PrivateFiles.write(data, to: url)
+        return url
+    }
+
+    /// Stores this bundle in the keystore under `keystoreFilename`, never
+    /// destroying keys already there: a file under that name whose keys agree
+    /// with these is merged into; one that disagrees about a key, or cannot be
+    /// read, is left alone and this bundle takes the next free name.
+    private func storeInKeystore() throws -> URL {
+        let directory = Self.keystoreDirectory
+        try PrivateFiles.ensureDirectory(directory)
+        let stem = (keystoreFilename as NSString).deletingPathExtension
+        var n = 1
+        while true {
+            let name = n == 1 ? keystoreFilename : "\(stem)-\(n).dcpdig"
+            let url = directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                try PrivateFiles.write(Data(dcpDigXML().utf8), to: url)
+                return url
+            }
+            if let existing = try? Self.loadAny(from: url), !conflicts(with: existing) {
+                try PrivateFiles.write(Data(merging(existing).dcpDigXML().utf8), to: url)
+                return url
+            }
+            n += 1
+        }
+    }
+
+    // MARK: - Writing the digest
+    //
+    // The key file is XML rather than our own JSON, in the shape the industry
+    // already passes around: Composition → Reel → asset, each asset carrying
+    // its KeyId and its AES key.
+    //
+    // It is written in OUR namespace, under our own root element, and specified
+    // at the URI below — a documented, open format we control. The obvious
+    // alternative was to emit Fraunhofer's namespace so easyDCP would open the
+    // file directly; that was considered and rejected. Their URI resolves to
+    // nothing, the format has no published specification, and building our key
+    // failsafe on an undocumented identifier belonging to someone else is a
+    // dependency with no way to check our work against.
+    //
+    // The cost is real and should not be discovered later: a reader that
+    // matches on Fraunhofer's namespace will NOT open this file. The structure
+    // is deliberately identical, so adding support is a namespace string, but
+    // nobody else has done it yet.
+    //
+    // Reading stays permissive in both directions — `fromDCPDig` matches on
+    // local names, so it opens Fraunhofer digests, ours, and anything else that
+    // adopts the shape. Strict about what we write, liberal about what we read.
+
+    /// The namespace this app's key digests are written in. Versioned in the
+    /// URI so a future revision can change the schema without ambiguity.
+    public static let digestNamespace = "https://alpha-sub.com/ns/dcp-digest/1"
+
+    private static func xmlEscaped(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for ch in s {
+            switch ch {
+            case "&":  out += "&amp;"
+            case "<":  out += "&lt;"
+            case ">":  out += "&gt;"
+            case "\"": out += "&quot;"
+            case "'":  out += "&apos;"
+            default:   out.append(ch)
+            }
+        }
+        return out
+    }
+
+    /// A stable reel id for a bundle that recorded none.
+    ///
+    /// Derived from the CPL id and the reel's position rather than generated,
+    /// so writing the same bundle twice produces the same document — a digest
+    /// you cannot diff is a digest you cannot check.
+    private static func syntheticReelID(cplID: String, index: Int) -> String {
+        let seed = Data("\(cplID)|reel|\(index)".utf8)
+        var bytes = Array(SHA256.hash(data: seed).prefix(16))
+        // Stamp version 5 / RFC 4122 variant so it is a well-formed UUID
+        // rather than sixteen bytes wearing a UUID's punctuation.
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        let uuid = [hex.prefix(8),
+                    hex.dropFirst(8).prefix(4),
+                    hex.dropFirst(12).prefix(4),
+                    hex.dropFirst(16).prefix(4),
+                    hex.dropFirst(20).prefix(12)].joined(separator: "-")
+        return "urn:uuid:\(uuid)"
+    }
+
+    private static func urn(_ s: String) -> String {
+        let bare = s.replacingOccurrences(of: "urn:uuid:", with: "").lowercased()
+        return "urn:uuid:\(bare)"
+    }
+
+    /// This bundle as a DCP digest document.
+    ///
+    /// Grouping is Composition → Reel → asset, which our flat key list only
+    /// carries when the keys were recorded with their reel. A bundle that has
+    /// no reel ids — anything written before `reelID` existed, or parsed from a
+    /// digest that omitted them — still produces a valid document: its assets
+    /// go into one synthetic reel per CPL. The keys are what matter, and a
+    /// digest that says "these four keys belong to this CPL" unlocks the
+    /// package exactly as well as one that also says which reel they sat on.
+    /// Which dialect of the digest to emit.
+    ///
+    /// The two differ in exactly three lines — root element, namespace, and the
+    /// version number — because the rest was deliberately built to the same
+    /// shape. Everything below the root is unprefixed, so the child elements
+    /// are byte-identical either way.
+    public enum DigestFlavour: Sendable {
+        /// Our own documented format. What every automatic write uses.
+        case native
+        /// Fraunhofer's namespace, for handing a key file to easyDCP.
+        ///
+        /// Never written automatically — only by an explicit "export a copy
+        /// for easyDCP" action, so the canonical artefact beside a package is
+        /// always the one whose specification we publish. A tool reading a
+        /// file wants to know what it is; asserting someone else's namespace
+        /// is how interoperability works (every LibreOffice-written .docx
+        /// asserts Microsoft's), but it should be a thing the operator asked
+        /// for, not a thing that happened to them.
+        case easyDCPCompatible
+
+        var rootElement: String {
+            switch self {
+            case .native:            return "DCPKeyDigest"
+            case .easyDCPCompatible: return "FHG_DCP_DIGEST"
+            }
+        }
+        var namespace: String {
+            switch self {
+            case .native:            return DCPKeyBundle.digestNamespace
+            case .easyDCPCompatible: return "http://www.fhg.de/2009/04/02/dcpdig"
+            }
+        }
+        /// Every Fraunhofer digest observed in the wild says 2, and how easyDCP
+        /// treats a 1 is not something we know. Ours is its own format at its
+        /// own version and says 1.
+        var version: String {
+            switch self {
+            case .native:            return "1"
+            case .easyDCPCompatible: return "2"
+            }
+        }
+    }
+
+    public func dcpDigXML(flavour: DigestFlavour = .native) -> String {
+        // Assets appear in CPL order within a reel; readers key off the element
+        // name, but a digest that lists sound before picture reads as careless.
+        let order = ["MDIK": 0, "MDAK": 1, "MDSK": 2]
+
+        var lines: [String] = []
+        lines.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        lines.append("<\(flavour.rootElement) xmlns=\"\(flavour.namespace)\">")
+        lines.append("    <Version>\(flavour.version)</Version>")
+        lines.append("    <Conformity>\((isInterop ?? false) ? "INTEROP" : "SMPTE")</Conformity>")
+        lines.append("    <InteropMode>\((isInterop ?? false) ? "true" : "false")</InteropMode>")
+        lines.append("    <CompositionList>")
+
+        // Stable order: first appearance, so a re-write of the same bundle is
+        // byte-identical and a diff of two digests means something.
+        var cplOrder: [String] = []
+        var byCPL: [String: [Key]] = [:]
+        for key in keys {
+            let id = Self.urn(key.cplID)
+            if byCPL[id] == nil { cplOrder.append(id) }
+            byCPL[id, default: []].append(key)
+        }
+
+        for cplID in cplOrder {
+            let cplKeys = byCPL[cplID] ?? []
+            let name = cplKeys.compactMap(\.cplName).first ?? contentTitle
+            lines.append("        <Composition>")
+            lines.append("            <Id>\(cplID)</Id>")
+            lines.append("            <AnnotationText>\(Self.xmlEscaped(name))</AnnotationText>")
+            lines.append("            <ContentTitleText>\(Self.xmlEscaped(name))</ContentTitleText>")
+            lines.append("            <ReelList>")
+
+            // A reel carries AT MOST ONE MainPicture, MainSound and
+            // MainSubtitle — that is the shape of the format, and a reader
+            // takes the first of each and ignores the rest. So grouping is not
+            // just "by reel id": a bucket that already holds a picture cannot
+            // take a second one, or the second key is written into a document
+            // that no reader will ever give back. (Found by the round-trip
+            // test: six keys in, three out.)
+            //
+            // Keys that carry a reel id land in that reel, which is the normal
+            // case. Keys that do not — anything written before reel ids were
+            // recorded — are dealt into as many synthetic reels as it takes,
+            // one asset of each kind per reel. That is also what the package
+            // actually looked like.
+            var reelOrder: [String] = []
+            var byReel: [String: [Key]] = [:]
+            var kindsInReel: [String: Set<String>] = [:]
+            var syntheticCount = 0
+
+            for key in cplKeys {
+                var id: String
+                if let recorded = key.reelID.map(Self.urn),
+                   kindsInReel[recorded]?.contains(key.keyType) != true {
+                    id = recorded
+                } else if let recorded = key.reelID.map(Self.urn) {
+                    // Two assets of one kind on the same recorded reel: not
+                    // something a real CPL produces, but the keys must survive.
+                    syntheticCount += 1
+                    id = Self.syntheticReelID(cplID: cplID, index: syntheticCount)
+                    _ = recorded
+                } else {
+                    // Spill into the first synthetic reel with room for it.
+                    var index = 0
+                    repeat {
+                        index += 1
+                        id = Self.syntheticReelID(cplID: cplID, index: index)
+                    } while kindsInReel[id]?.contains(key.keyType) == true
+                    syntheticCount = max(syntheticCount, index)
+                }
+                if byReel[id] == nil { reelOrder.append(id) }
+                byReel[id, default: []].append(key)
+                kindsInReel[id, default: []].insert(key.keyType)
+            }
+
+            for reelID in reelOrder {
+                lines.append("                <Reel>")
+                lines.append("                    <Id>\(reelID)</Id>")
+                let assets = (byReel[reelID] ?? []).sorted {
+                    (order[$0.keyType] ?? 9) < (order[$1.keyType] ?? 9)
+                }
+                for asset in assets {
+                    let element = Self.digestElement(forKeyType: asset.keyType)
+                    lines.append("                    <\(element)>")
+                    lines.append("                        <Id>\(Self.urn(asset.assetID))</Id>")
+                    if let text = asset.annotationText, !text.isEmpty {
+                        lines.append("                        <AnnotationText>\(Self.xmlEscaped(text))</AnnotationText>")
+                    }
+                    lines.append("                        <KeyId>\(Self.urn(asset.keyID))</KeyId>")
+                    lines.append("                        <Key>\(asset.keyHex.lowercased())</Key>")
+                    lines.append("                    </\(element)>")
+                }
+                lines.append("                </Reel>")
+            }
+            lines.append("            </ReelList>")
+            lines.append("        </Composition>")
+        }
+        lines.append("    </CompositionList>")
+        lines.append("</\(flavour.rootElement)>")
+        // Trailing newline for the same reason the CPL and PKL get one.
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Where an encrypted export leaves its key file.
+    ///
+    /// Beside the package is the default and what every version so far did.
+    /// A vault folder exists because a key file beside the DCP travels with the
+    /// DCP — onto the drive that goes to the lab — and some houses keep keys
+    /// somewhere the delivery copy cannot reach. Both is the belt-and-braces
+    /// case, and it is common enough to be a setting rather than a habit.
+    public struct DigestDestinations: Sendable, Equatable {
+        /// Write `<package>.dcpdig` next to the package folder.
+        public var besidePackage: Bool
+        /// Also write it into this folder, when set.
+        public var folder: URL?
+        /// Write a second copy in Fraunhofer's namespace, for easyDCP, beside
+        /// each of the above as `<package>-easyDCP.dcpdig`.
+        public var alsoEasyDCPCompatible: Bool
+
+        public init(besidePackage: Bool = true,
+                    folder: URL? = nil,
+                    alsoEasyDCPCompatible: Bool = false) {
+            self.besidePackage = besidePackage
+            self.folder = folder
+            self.alsoEasyDCPCompatible = alsoEasyDCPCompatible
+        }
+
+        public static let `default` = DigestDestinations()
+    }
+
+    /// Filename of the easyDCP-flavoured copy, which must not collide with the
+    /// native one — two files asserting different namespaces under one name is
+    /// how the wrong one gets handed to a lab.
+    public static func easyDCPDigestFilename(for packageName: String) -> String {
+        safePackageName(packageName) + "-easyDCP.dcpdig"
+    }
+
+    /// Writes the bundle to the chosen destinations AND into the keystore, as a
+    /// `.dcpdig` digest — the format easyDCP and the rest of the industry
+    /// already read, so an encrypted package we wrote can be opened elsewhere
+    /// without a conversion step.
+    @discardableResult
+    public func write(besides packageURL: URL,
+                      destinations: DigestDestinations = .default) throws -> [URL] {
+        let data = Data(dcpDigXML().utf8)
+        let easyData = destinations.alsoEasyDCPCompatible
+            ? Data(dcpDigXML(flavour: .easyDCPCompatible).utf8) : nil
+        var written: [URL] = []
+
+        /// One directory's worth of copies. Sibling, not inside: a key file
+        /// must never ship inside the DCP folder. Every copy is 0600 — it
+        /// unlocks the package, wherever it sits.
+        func writeInto(_ directory: URL) throws {
+            written.append(try writeKeepingOthers(data, named: Self.digestFilename(for: packageName),
+                                                  in: directory))
+            if let easyData {
+                written.append(try writeKeepingOthers(
+                    easyData, named: Self.easyDCPDigestFilename(for: packageName), in: directory))
+            }
+        }
+
+        // 1. Beside the package.
+        if destinations.besidePackage {
+            try writeInto(packageURL.deletingLastPathComponent())
+        }
+
+        // 2. The operator's vault folder.
+        if let folder = destinations.folder {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try writeInto(folder)
+        }
+
+        // 3. Durable keystore copy — ALWAYS, whatever the destinations say.
+        //    It is the failsafe that makes a lost key file survivable, and an
+        //    operator who unticks "beside the package" is choosing where the
+        //    delivery copy goes, not asking to be left with none.
+        written.append(try storeInKeystore())
+        return written
+    }
+
+    public static func load(from url: URL) throws -> DCPKeyBundle {
+        var bundle = try JSONDecoder().decode(DCPKeyBundle.self, from: Data(contentsOf: url))
+        bundle.packageName = safePackageName(bundle.packageName)
+        return bundle
+    }
+
+    /// Writes the bundle to the keystore only (no sibling copy) — used when
+    /// keys are loaded manually at import time, so later opens of the same
+    /// package resolve automatically.
+    @discardableResult
+    ///
+    /// Under `keystoreFilename`, merged with or beside what is already there,
+    /// never over another title's keys — see `storeInKeystore()`.
+    public func saveToKeystore() throws -> URL {
+        try storeInKeystore()
+    }
+
+    // MARK: - Content-key resolution (for decrypting essence at playback)
+
+    private static func normalizeUUID(_ s: String) -> String {
+        s.replacingOccurrences(of: "urn:uuid:", with: "").lowercased()
+    }
+
+    private static func hexToData(_ hex: String) -> Data? {
+        let s = hex.hasPrefix("0x") ? String(hex.dropFirst(2)) : hex
+        guard s.count % 2 == 0 else { return nil }
+        var d = Data(capacity: s.count / 2)
+        var i = s.startIndex
+        while i < s.endIndex {
+            let j = s.index(i, offsetBy: 2)
+            guard let b = UInt8(s[i..<j], radix: 16) else { return nil }
+            d.append(b); i = j
+        }
+        return d
+    }
+
+    /// The 16-byte AES content key whose KeyId matches `keyID` (accepts a bare
+    /// or `urn:uuid:`-prefixed uuid, case-insensitive). This is what the CPL
+    /// references on an encrypted asset.
+    public func aesKey(forKeyID keyID: String) -> Data? {
+        let target = Self.normalizeUUID(keyID)
+        return keys.first { Self.normalizeUUID($0.keyID) == target }
+            .flatMap { Self.hexToData($0.keyHex) }
+    }
+
+    /// The 16-byte AES content key for the asset with `assetID` and the given
+    /// key type ("MDIK" picture, "MDAK" sound, "MDSK" subtitle).
+    public func aesKey(forAssetID assetID: String, keyType: String) -> Data? {
+        let target = Self.normalizeUUID(assetID)
+        return keys.first { Self.normalizeUUID($0.assetID) == target && $0.keyType == keyType }
+            .flatMap { Self.hexToData($0.keyHex) }
+    }
+
+    /// The first key of a given type (MDIK/MDAK/MDSK) — DCPs have one picture and
+    /// one sound key, so this resolves the picture/sound key without a keyID.
+    public func firstAESKey(keyType: String) -> Data? {
+        keys.first { $0.keyType == keyType }.flatMap { Self.hexToData($0.keyHex) }
+    }
+
+    /// All bundles in the keystore (for a "manage keys / issue KDM" list).
+    ///
+    /// Both spellings: new bundles are written as `.dcpdig`, and every keystore
+    /// that predates that change is full of `.keys.json`. Dropping the old ones
+    /// would lock packages that this machine encrypted itself — `loadAny` picks
+    /// the parser by content, so neither needs special handling here.
+    public static func allStored() -> [DCPKeyBundle] {
+        guard let names = try? FileManager.default.contentsOfDirectory(
+            atPath: keystoreDirectory.path) else { return [] }
+        return names
+            .filter { $0.hasSuffix(".keys.json") || $0.hasSuffix(".dcpdig") }
+            .compactMap { try? loadAny(from: keystoreDirectory.appendingPathComponent($0)) }
+    }
+
+    // MARK: - EasyDCP .dcpdig import
+
+    public enum DigestError: LocalizedError {
+        case unreadable, noKeys
+        public var errorDescription: String? {
+            switch self {
+            case .unreadable:
+                return String(localized: "That file isn't a readable DCP digest (.dcpdig / .keys.json).")
+            case .noKeys:
+                return String(localized: "No content keys were found in that digest.")
+            }
+        }
+    }
+
+    /// Loads either our native `.keys.json` OR an EasyDCP/Fraunhofer `.dcpdig`
+    /// XML digest, picking the parser by content (works regardless of extension).
+    public static func loadAny(from url: URL) throws -> DCPKeyBundle {
+        let data = try Data(contentsOf: url)
+        if let text = String(data: data, encoding: .utf8),
+           text.contains("DCPKeyDigest") || text.contains("FHG_DCP_DIGEST")
+            || text.contains("<dcpdig") || text.contains("dcp-digest") {
+            let stem = url.deletingPathExtension().lastPathComponent
+            var bundle = try fromDCPDig(data: data, fallbackName: stem)
+            bundle.packageName = packageName(fromStoredStem: stem, of: bundle)
+            return bundle
+        }
+        var bundle = try JSONDecoder().decode(DCPKeyBundle.self, from: data)
+        bundle.packageName = safePackageName(bundle.packageName)
+        return bundle
+    }
+
+    /// Parses a Fraunhofer/EasyDCP `.dcpdig` (namespace
+    /// `http://www.fhg.de/2009/04/02/dcpdig`): CompositionList → Reel →
+    /// MainPicture/MainSound/MainSubtitle, each with Id / KeyId / Key. Maps to
+    /// our bundle with 430-1 key types (MDIK picture / MDAK sound / MDSK subtitle).
+    public static func fromDCPDig(data: Data, fallbackName: String) throws -> DCPKeyBundle {
+        guard let doc = try? UntrustedXML.document(data: data) else { throw DigestError.unreadable }
+
+        func text(_ node: XMLNode, _ local: String) -> String? {
+            (try? node.nodes(forXPath: ".//*[local-name()='\(local)']"))?.first?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func uuid(_ s: String?) -> UUID? {
+            guard var v = s else { return nil }
+            if v.lowercased().hasPrefix("urn:uuid:") { v = String(v.dropFirst(9)) }
+            return UUID(uuidString: v)
+        }
+        let assetKinds = ["MainPicture": "MDIK", "MainSound": "MDAK", "MainSubtitle": "MDSK"]
+
+        /// A child element's own text, NOT a descendant's.
+        ///
+        /// `text()` searches with `.//`, which from a Reel node finds the first
+        /// matching element anywhere beneath it — so a Reel's own Id read as
+        /// its MainPicture's Id, and every asset in the reel would be recorded
+        /// against the wrong reel. Fine for the leaf lookups below, wrong here.
+        func childText(_ node: XMLNode, _ local: String) -> String? {
+            (try? node.nodes(forXPath: "./*[local-name()='\(local)']"))?.first?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        var keys: [Key] = []
+        var title = fallbackName
+        var interop: Bool?
+        if let mode = (try? doc.nodes(forXPath: "//*[local-name()='InteropMode']"))?
+            .first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            interop = (mode.lowercased() == "true")
+        }
+        let comps = (try? doc.nodes(forXPath: "//*[local-name()='Composition']")) ?? []
+        for comp in comps {
+            guard let cplID = uuid(childText(comp, "Id")) else { continue }
+            let cplName = childText(comp, "ContentTitleText")
+                ?? childText(comp, "AnnotationText")
+            if let t = cplName, !t.isEmpty { title = t }
+            for reel in (try? comp.nodes(forXPath: ".//*[local-name()='Reel']")) ?? [] {
+                let reelID = uuid(childText(reel, "Id"))
+                for (tag, type) in assetKinds {
+                    guard let asset = (try? reel.nodes(forXPath: ".//*[local-name()='\(tag)']"))?.first
+                    else { continue }
+                    guard let assetID = uuid(text(asset, "Id")),
+                          let keyID = uuid(text(asset, "KeyId")),
+                          let hex = text(asset, "Key"), hex.count == 32 else { continue }
+                    keys.append(Key(keyType: type, keyID: keyID, keyHex: hex.lowercased(),
+                                    cplID: cplID, assetID: assetID,
+                                    reelID: reelID,
+                                    annotationText: childText(asset, "AnnotationText"),
+                                    cplName: cplName))
+                }
+            }
+        }
+        guard !keys.isEmpty else { throw DigestError.noKeys }
+        return DCPKeyBundle(packageName: safePackageName(fallbackName), contentTitle: title,
+                            createdISO8601: "", keys: keys, isInterop: interop)
+    }
+}

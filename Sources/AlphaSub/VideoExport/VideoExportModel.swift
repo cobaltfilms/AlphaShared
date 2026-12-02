@@ -1,0 +1,712 @@
+import AVFoundation
+import Foundation
+import SwiftUI
+import AlphaSubCore
+import AlphaSubUI
+import AlphaSubDCPRead
+import AlphaSubDCPWrite
+import AlphaSubDCPPlayback
+import AlphaSubRender
+import AlphaSubDCPExport
+import AlphaSubColor
+
+// MARK: - Export window state + job queue
+
+/// State for the Export Video window: preset choice, per-job options, and a
+/// serial queue driving `VideoExportEngine`. Whatever is open is snapshotted
+/// into each job at enqueue time as a `VideoExportInput`, which is the only
+/// thing here that ever knew what an application's document looked like —
+/// and the reason both AlphaSUB and AlphaDCP can drive this one model.
+@MainActor
+public final class VideoExportModel: ObservableObject {
+
+    public init() {}
+
+    // Selection. Default to the broadcast workhorse, not the first catalog
+    // entry (4444 XQ) — the heaviest flavor is a poor first-run default.
+    @Published public var selectedPresetID: String = "prores-422hq"
+    @Published public var searchText = ""
+    public let userStore = AlphaSubRender.UserPresetStore.shared
+
+    public var allPresets: [ExportPreset] { PresetCatalog.builtIn + userStore.presets }
+
+    // Per-job options (reset to the preset's defaults when selection changes)
+    @Published public var subtitleMode: SubtitleMode = .burnIn
+    @Published public var burnInTrackIndex: Int = 0
+    @Published public var sidecarTrackIndices: Set<Int> = []
+    @Published public var panOffset: Double = 0
+    /// Manual video bitrate in Mbps (H.264/HEVC only). Seeded from the
+    /// preset; 0 = use the codec default.
+    @Published public var bitrateMbps: Double = 0
+    /// Output colour space override. nil follows the preset, which for a
+    /// non-DCP source means "leave the source alone". Only the DCP path
+    /// actually converts; for everything else this changes nothing, which is
+    /// why the picker is only shown for a DCP.
+    @Published public var colorSpaceOverride: ColorSpace?
+    /// MKV: stream-copy the source video (true) or re-encode it (false).
+    @Published public var copyVideo = true
+    @Published public var bitcEnabled = false
+    @Published public var bitcPosition: BITCOptions.Position = .top
+    @Published public var watermarkEnabled = false
+    @Published public var watermarkText = ""
+    @Published public var watermarkOpacity = 0.25
+    @Published public var watermarkVertical: WatermarkOptions.VerticalPlacement = .middle
+    @Published public var watermarkHorizontal: WatermarkOptions.HorizontalPlacement = .center
+    /// Queue-only mode: jobs wait until the user starts the queue.
+    @Published public var queuePaused = false
+
+    /// Which composition to export from a multi-CPL package. nil follows the
+    /// package's first, which is what every export did before the choice
+    /// existed — so a single-CPL job behaves exactly as it always has.
+    @Published public var selectedCompositionUUID: UUID?
+
+    /// A frame of the source, for the burn-in preview to draw the marks over.
+    /// nil when the source has no playable picture — a DCP's is decoded from
+    /// JPEG2000 at export time and never lives in a file — in which case the
+    /// preview falls back to a card.
+    @Published public private(set) var previewBackdrop: CGImage?
+    private var previewBackdropURL: URL?
+
+    /// Pulls one frame, a little way in so it is not a black head. Cheap, done
+    /// once per source, and failure is not worth reporting: the preview simply
+    /// keeps the card.
+    public func loadPreviewBackdrop(from url: URL?) async {
+        guard previewBackdropURL != url else { return }
+        previewBackdropURL = url
+        previewBackdrop = nil
+        guard let url else { return }
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              track != nil else { return }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 960)
+        let duration = (try? await asset.load(.duration)) ?? .zero
+        let at = duration.seconds > 4 ? CMTime(seconds: 2, preferredTimescale: 600) : .zero
+        guard let image = try? await generator.image(at: at).image else { return }
+        guard previewBackdropURL == url else { return }   // source changed meanwhile
+        previewBackdrop = image
+    }
+
+    // Queue
+    @Published public private(set) var jobs: [QueuedJob] = []
+    private var runner: Task<Void, Never>?
+
+    public struct QueuedJob: Identifiable {
+        public enum State {
+            case waiting
+            case running(ExportProgress)
+            case done(URL)
+            case failed(String)
+            case cancelled
+
+            public var isWaiting: Bool { if case .waiting = self { return true } else { return false } }
+        }
+        public let id: UUID
+        public var presetName: String
+        public var outputURL: URL
+        /// One-line technical summary shown in the queue (codec · raster ·
+        /// bitrate · subtitle mode), computed at enqueue time.
+        public var detail: String
+        public var state: State = .waiting
+        /// The actual work — video encode or DCP authoring. Reports progress and
+        /// returns the produced output URL(s). Keeps the serial runner generic.
+        public let run: @Sendable (@escaping @Sendable (ExportProgress) -> Void) async throws -> [URL]
+        /// Optional post-success hook on the main actor (e.g. DCP auto-QC).
+        public var onFinish: (@MainActor ([URL]) -> Void)?
+        /// DCP jobs only: the produced package folder, offered as "Open in a
+        /// new project" (a separate AlphaSub instance) once done. nil for
+        /// video-encode jobs.
+        public var dcpPackageURL: URL? = nil
+    }
+
+    public var selectedPreset: ExportPreset? {
+        allPresets.first { $0.id == selectedPresetID }
+    }
+
+    /// Duplicates the selected preset into My Presets and selects the copy.
+    public func duplicateSelected() {
+        guard let preset = selectedPreset else { return }
+        objectWillChange.send()
+        let copy = userStore.duplicate(preset)
+        selectPreset(copy)
+    }
+
+    public func deleteUserPreset(id: String) {
+        objectWillChange.send()
+        userStore.delete(id: id)
+        if selectedPresetID == id, let first = PresetCatalog.builtIn.first {
+            selectPreset(first)
+        }
+    }
+
+    public func selectPreset(_ preset: ExportPreset) {
+        selectedPresetID = preset.id
+        subtitleMode = preset.subtitleDefault
+        panOffset = 0
+        bitcEnabled = preset.bitc
+        watermarkEnabled = preset.watermark
+        watermarkText = ""
+        if preset.watermark {
+            // The reference deliverables — Reference MOV and Reference MP4 —
+            // are the presets that carry a watermark, and bottom right is where
+            // one belongs on them: out of the frame's centre of interest, out
+            // of the way of the timecode window at top or bottom centre, and
+            // where a viewer's eye already goes for a burn-in. Centre-of-frame
+            // is for a screener nobody is meant to enjoy watching.
+            watermarkVertical = .bottom
+            watermarkHorizontal = .right
+        }
+        bitrateMbps = preset.video.bitrateMbps ?? 0
+        copyVideo = preset.copyVideo
+    }
+
+    /// The selected preset's codec takes a manual bitrate (H.264/HEVC).
+    public var supportsBitrateOverride: Bool {
+        switch selectedPreset?.video.codec {
+        case .h264, .h265: return true
+        default: return selectedPreset?.container == .mkv && !copyVideo
+        }
+    }
+
+    /// True when the direct DCP decode path (Grok JPEG2000) will be used for
+    /// exports on this machine — drives the Source caption in the export
+    /// window. Apple Silicon + Grok available + a DCP composition is loaded.
+    public var usesDirectDCPDecode: Bool {
+        #if arch(arm64)
+        return GrokDecoder().isAvailable
+        #else
+        return false
+        #endif
+    }
+
+    /// Hides the vertical and square social presets. Set by a host that has no
+    /// use for them — AlphaDCP masters for cinema screens.
+    ///
+    /// A filter at the point of display, NOT a second catalogue. The bitrate,
+    /// GOP and faststart numbers in `PresetCatalog` are platform-research
+    /// artifacts and there must be exactly one copy of them; a fork would
+    /// drift the moment one side learned something the other did not. The
+    /// vertical types stay in the type system too, simply unused.
+    @Published public var excludesVerticalPresets = false
+
+    /// Rasters that only make sense on a phone.
+    private static let verticalAspects: Set<AspectVariant> = [.v9x16, .square1x1, .v4x5]
+
+    /// Presets grouped for the sidebar, honouring the search field.
+    public var groupedPresets: [(platform: PresetPlatform, presets: [ExportPreset])] {
+        var all: [ExportPreset]
+        if searchText.isEmpty {
+            all = allPresets
+        } else {
+            all = allPresets.filter {
+                $0.name.localizedCaseInsensitiveContains(searchText)
+                    || $0.platform.displayName.localizedCaseInsensitiveContains(searchText)
+            }
+        }
+        if excludesVerticalPresets {
+            all = all.filter { !Self.verticalAspects.contains($0.aspect) }
+        }
+        var order: [PresetPlatform] = []
+        var buckets: [PresetPlatform: [ExportPreset]] = [:]
+        for p in all {
+            if buckets[p.platform] == nil { order.append(p.platform) }
+            buckets[p.platform, default: []].append(p)
+        }
+        return order.map { ($0, buckets[$0] ?? []) }
+    }
+
+    // MARK: Enqueue
+
+    /// Builds a job from the current document state and queues it.
+    /// `startImmediately: false` stacks the job without running (batch mode);
+    /// the user starts the queue explicitly.
+    public func enqueue(input: VideoExportInput, outputURL: URL, startImmediately: Bool = true) {
+        if !startImmediately { queuePaused = true }
+        addJob(input: input, outputURL: outputURL)
+    }
+
+    private func addJob(input: VideoExportInput, outputURL: URL) {
+        guard let preset = selectedPreset else { return }
+        // DCP timelines: videoURL is the extracted audio WAV (the real-time
+        // Grok picture never lives in a playable file). Two export paths:
+        //
+        //   • Direct decode (arm64 + Grok): decode JPEG2000 frame-by-frame
+        //     through DCPFrameSource — the same engine real-time playback uses.
+        //     Multi-reel and encrypted packages work natively. No proxy.
+        //   • Proxy (Intel / no Grok): build a 720p H.264 proxy first, then
+        //     encode from it. Single-reel plaintext only; fails clearly otherwise.
+        // The operator's chosen CPL, not whichever the reader listed first.
+        let dcpComposition = input.composition(withUUID: selectedCompositionUUID)
+        let cachedProxy = dcpComposition.flatMap { DCPMediaExtractor.cachedProxyURL(for: $0) }
+        let wavURL = input.mediaURL
+        let proxyToBuild: DCPComposition? = (dcpComposition != nil && cachedProxy == nil)
+            ? dcpComposition : nil
+
+        // Direct-decode eligibility: Apple Silicon + Grok available + a DCP
+        // composition with at least one picture asset. The adapter is built
+        // inside the run closure (it's async) and falls back to the proxy
+        // path if construction fails (e.g. Grok binary disappeared).
+        let useDirectDCP = dcpComposition != nil
+            && Self.grokAndPictureAvailable(composition: dcpComposition)
+
+        // A DCP job supplies its own source from inside the run closure: direct
+        // decode extracts the audio WAV there, and the proxy path builds the
+        // file it will read. `VideoExportInput.isExportable` — and so the
+        // Export… and Add to Queue buttons — deliberately accept a composition
+        // that has neither yet, so demanding one HERE dropped the job on the
+        // floor: the save panel had already asked where to put the file, and
+        // then nothing was queued and nothing was said. A missing source is
+        // only really missing when no DCP path will produce one.
+        let dcpSuppliesSource = useDirectDCP || proxyToBuild != nil
+        guard let sourceURL = cachedProxy ?? wavURL
+                ?? (dcpSuppliesSource ? Self.pendingDCPSource : nil) else { return }
+
+        var effective = preset
+        effective.subtitleDefault = subtitleMode
+        if preset.container == .mkv {
+            effective.copyVideo = copyVideo
+            if !copyVideo {
+                // Re-encode MKV: H.264 at the chosen bitrate.
+                effective.video = .h264(bitrateMbps > 0 ? bitrateMbps : 10)
+            }
+        }
+        switch effective.video.codec {
+        case .h264, .h265:
+            if bitrateMbps > 0 { effective.video.bitrateMbps = bitrateMbps }
+        default:
+            break
+        }
+        if let colorSpaceOverride { effective.colorSpace = colorSpaceOverride }
+
+        var job = VideoExportJob(sourceURL: sourceURL, outputURL: outputURL, preset: effective)
+        let tracks = input.tracks
+
+        // Composition-driven subtitles: the reel editor's per-reel assignments
+        // drive the export. Merge every reel's authored track into one
+        // composition-timeline track and force burn-in (the reel editor is
+        // the source of truth; the panel's track picker is hidden).
+        if let comp = dcpComposition, comp.reels.contains(where: { $0.subtitle?.isAuthored == true }) {
+            effective.subtitleDefault = .burnIn
+            job.burnInTrack = Self.mergedReelBurnInTrack(composition: comp, tracks: tracks)
+        } else if case .burnIn = subtitleMode, tracks.indices.contains(burnInTrackIndex) {
+            job.burnInTrack = tracks[burnInTrackIndex]
+        }
+        if case .sidecar = subtitleMode {
+            let indices = sidecarTrackIndices.isEmpty ? [burnInTrackIndex] : Array(sidecarTrackIndices)
+            job.sidecarTracks = indices.sorted().compactMap { tracks.indices.contains($0) ? tracks[$0] : nil }
+        }
+        if case .soft(.cea608) = subtitleMode, tracks.indices.contains(burnInTrackIndex) {
+            job.captionTrack = tracks[burnInTrackIndex]
+        }
+        if case .soft(let kind) = subtitleMode, kind != .cea608 {
+            // MKV embeds every non-empty track by default (archival); other
+            // containers carry the selected track.
+            if effective.container == .mkv && sidecarTrackIndices.isEmpty {
+                job.softSubTracks = tracks.filter { !$0.subtitles.isEmpty }
+            } else {
+                let indices = sidecarTrackIndices.isEmpty ? [burnInTrackIndex] : Array(sidecarTrackIndices)
+                job.softSubTracks = indices.sorted().compactMap {
+                    tracks.indices.contains($0) ? tracks[$0] : nil
+                }
+            }
+        }
+        // The burn-in track's own appearance wins over the job-wide one: a DCP
+        // subtitle asset states how a projector draws it, and a reference file
+        // that ignores that is not a reference to anything.
+        job.appearance = input.appearance(forTrackID: job.burnInTrack?.id)
+        // A track that came out of a package is drawn the package's way, with
+        // the CPL's picture areas — the same inputs the player uses, so the
+        // reference file and the viewer cannot disagree.
+        job.dcpOverlayStyle = input.dcpOverlayStyle(forTrackID: job.burnInTrack?.id)
+            ?? Self.mergedTrackDCPStyle(composition: dcpComposition, input: input)
+        job.storedPictureSize = input.storedPictureSize
+        job.activePictureSize = input.activePictureSize
+        job.display = input.display
+        job.activeInsets = input.activeInsets
+        job.timecodeOffset = input.timecodeOffset
+        job.panOffset = panOffset
+        if bitcEnabled { job.bitc = BITCOptions(position: bitcPosition) }
+        if watermarkEnabled {
+            job.watermark = WatermarkOptions(
+                text: watermarkText.isEmpty ? WatermarkOptions().text : watermarkText,
+                opacity: watermarkOpacity,
+                vertical: watermarkVertical,
+                horizontal: watermarkHorizontal)
+        }
+
+        let sidecarFormat: FormatID?
+        if case .sidecar(let f) = effective.subtitleDefault { sidecarFormat = f } else { sidecarFormat = nil }
+        let platform = effective.platform
+        let composition = dcpComposition
+        let run: @Sendable (@escaping @Sendable (ExportProgress) -> Void) async throws -> [URL] = { [job] progress in
+            var job = job
+
+            // Direct decode (arm64 + Grok): build the adapter and set the job's
+            // DCP source. The audio WAV is needed for the sink; if it hasn't
+            // been extracted yet (the open flow may still be running), extract
+            // it first — same as the proxy path does for its audio.
+            if useDirectDCP, let comp = composition {
+                let prepLabel = String(localized: "Preparing DCP direct decode")
+                progress(ExportProgress(phase: .preparing, fraction: 0, fps: 0,
+                                        framesWritten: 0, totalFrames: 0, label: prepLabel))
+                do {
+                    let contentKeys = await Self.resolveContentKeys(for: comp)
+                    // Ensure the audio WAV is available for the encoder.
+                    if DCPMediaExtractor.cachedAudioURL(for: comp) == nil {
+                        let extractor = DCPMediaExtractor()
+                        extractor.contentKeys = contentKeys
+                        _ = try await Task.detached(priority: .userInitiated) {
+                            try extractor.extractAudio(composition: comp)
+                        }.value
+                    }
+                    // The preset picks the display space the DCP is decoded
+                    // into; unset keeps the historical Rec.709.
+                    let adapter = try await DCPExportSourceAdapter(
+                        composition: comp, contentKeys: contentKeys,
+                        colorSpace: effective.colorSpace ?? .rec709)
+                    job.dcpSource = adapter
+                    // Point sourceURL at the WAV so FFmpegPipeSink reads audio
+                    // from it (the native path opens its own reader).
+                    if let wav = adapter.audioURL ?? DCPMediaExtractor.cachedAudioURL(for: comp) {
+                        job.sourceURL = wav
+                    }
+                } catch {
+                    // Fall back to the proxy path if direct decode setup fails.
+                    job.dcpSource = nil
+                    if let proxyToBuild {
+                        let proxyLabel = String(localized: "Building DCP viewing proxy")
+                        progress(ExportProgress(phase: .preparing, fraction: 0, fps: 0,
+                                                framesWritten: 0, totalFrames: 0, label: proxyLabel))
+                        job.sourceURL = try await Task.detached(priority: .userInitiated) {
+                            if let cached = DCPMediaExtractor.cachedProxyURL(for: comp) { return cached }
+                            return try DCPMediaExtractor().generateProxy(composition: comp) { fraction in
+                                progress(ExportProgress(phase: .preparing, fraction: fraction, fps: 0,
+                                                        framesWritten: 0, totalFrames: 0, label: proxyLabel))
+                            }
+                        }.value
+                    }
+                }
+            } else if let comp = proxyToBuild {
+                let proxyLabel = String(localized: "Building DCP viewing proxy")
+                progress(ExportProgress(phase: .preparing, fraction: 0, fps: 0,
+                                        framesWritten: 0, totalFrames: 0, label: proxyLabel))
+                job.sourceURL = try await Task.detached(priority: .userInitiated) {
+                    // Another job may have built it while this one waited.
+                    if let cached = DCPMediaExtractor.cachedProxyURL(for: comp) { return cached }
+                    return try DCPMediaExtractor().generateProxy(composition: comp) { fraction in
+                        progress(ExportProgress(phase: .preparing, fraction: fraction, fps: 0,
+                                                framesWritten: 0, totalFrames: 0, label: proxyLabel))
+                    }
+                }.value
+            }
+            // The placeholder stands for "a DCP path will fill this in". If it
+            // survives to here, neither did — fail loudly rather than asking the
+            // engine to read a file that was never meant to exist.
+            if job.sourceURL == Self.pendingDCPSource && job.dcpSource == nil {
+                throw VideoExportError.sourceUnreadable(
+                    String(localized: "The DCP's audio could not be extracted and no viewing proxy could be built."))
+            }
+            let engine = VideoExportEngine()
+            try await engine.run(job) { progress($0) }
+            if let sidecarFormat {
+                try? SidecarEmitter.emit(tracks: job.sidecarTracks, format: sidecarFormat,
+                                          besides: job.outputURL, platform: platform)
+            }
+            return [job.outputURL]
+        }
+        jobs.append(QueuedJob(id: job.id, presetName: preset.name, outputURL: outputURL,
+                              detail: Self.jobDetail(for: effective, job: job), run: run))
+        if !queuePaused { pumpQueue() }
+    }
+
+    /// Stand-in `sourceURL` for a DCP job whose real source does not exist at
+    /// the moment it is queued. Replaced inside the run closure by the
+    /// extracted WAV or the freshly built proxy; the closure refuses to run if
+    /// neither materialised, so this URL is never opened.
+    static let pendingDCPSource = URL(fileURLWithPath: "/dev/null")
+
+    // MARK: - DCP direct-decode helpers
+
+    /// True when the direct decode path should be used: Apple Silicon with the
+    /// Grok decoder available, and the composition has at least one picture
+    /// asset on disk (or referenced — the reader opens the file).
+    private static func grokAndPictureAvailable(composition: DCPComposition?) -> Bool {
+        #if arch(arm64)
+        guard GrokDecoder().isAvailable, let comp = composition else { return false }
+        return comp.reels.contains { $0.picture?.filePath != nil }
+        #else
+        return false
+        #endif
+    }
+
+    /// Builds a single composition-timeline burn-in track by merging every
+    /// reel's authored subtitle assignment (project track slices, rebased
+    /// onto the composition timeline). Cues from different reels are
+    /// concatenated with their composition-timeline offsets preserved so the
+    /// burn-in overlay lines up with the DCP picture. Returns nil if no reel
+    /// has an authored subtitle.
+    ///
+    /// Internal rather than private: this decides which frame a burned-in
+    /// subtitle is over, and it has to give the same answer as the timeline.
+
+    /// The DCP look for a MERGED reel burn-in.
+    ///
+    /// `mergedReelBurnInTrack` builds a fresh Track to hold every reel's cues
+    /// on one timeline, and a fresh Track has a fresh id — so looking the style
+    /// up by the burn-in track's own id finds nothing, and a multi-reel DCP,
+    /// which is most of them, quietly fell back to the viewer's compositor.
+    /// Resolve it from the reels' own source tracks instead.
+    ///
+    /// The first reel that declares one wins. A package whose reels are styled
+    /// differently cannot be drawn with one style anyway, and the player has
+    /// the same limitation — agreeing with it is the point.
+    static func mergedTrackDCPStyle(composition: DCPComposition?,
+                                    input: VideoExportInput) -> DCPOverlayStyle? {
+        guard let composition else { return nil }
+        for reel in composition.reels {
+            guard let sub = reel.subtitle, sub.isAuthored,
+                  case .projectTrack(let id) = sub.subtitleSource,
+                  let style = input.dcpOverlayStyle(forTrackID: id) else { continue }
+            return style
+        }
+        return nil
+    }
+
+    static func mergedReelBurnInTrack(composition: DCPComposition,
+                                      tracks: [Track]) -> Track? {
+        let reelDurations = composition.reels.map(\.durationEditUnits)
+        var merged = Track(name: "Reel subtitles", subtitles: [])
+        merged.frameRate = FrameRate.closest(to: composition.editRate)
+        var offset = 0.0
+        for (reelIndex, reel) in composition.reels.enumerated() {
+            let reelDuration = reelDurations.indices.contains(reelIndex)
+                ? Double(reelDurations[reelIndex]) / composition.editRate : 0
+            defer { offset += reelDuration }
+            guard let sub = reel.subtitle, sub.isAuthored else { continue }
+            guard case .projectTrack(let id) = sub.subtitleSource,
+                  let track = tracks.first(where: { $0.id == id }) else { continue }
+            // Reel-local tracks are already in the reel's own time base —
+            // use them directly; composition-time tracks are sliced to the
+            // reel's window. Both are then rebased to composition time by
+            // adding the cumulative offset.
+            //
+            // `ReelTimebase` decides, because this burn-in has to agree with
+            // the timeline it was spotted against. Asking the `dcp_reel_local`
+            // metadata here instead meant a track handed over by AlphaDCP —
+            // which carried no stamp of its own, only a reel naming it — was
+            // sliced here while the timeline shifted it, so the burned-in
+            // subtitles did not match the ones on screen.
+            let sliced = ReelTimebase.isReelLocal(track, in: [composition])
+                ? DCPPackageWriter.ReelSubtitles(track: track)
+                : ReelMapper.sliceReel(track: track,
+                                       reelDurations: reelDurations,
+                                       editRate: composition.editRate,
+                                       reelIndex: reelIndex)
+            for cue in sliced.track.subtitles {
+                var c = cue
+                let fr = c.startTime.frameRate
+                let compStart = c.startTime.seconds + offset
+                let compEnd = c.endTime.seconds + offset
+                c.startTime = Timecode(totalFrames: Int64((compStart * fr.value).rounded()),
+                                        frameRate: fr)
+                c.endTime = Timecode(totalFrames: Int64((compEnd * fr.value).rounded()),
+                                     frameRate: fr)
+                merged.subtitles.append(c)
+            }
+        }
+        return merged.subtitles.isEmpty ? nil : merged
+    }
+
+    /// Re-resolves AES content keys for the composition at export time. The
+    /// keys are not persisted in the document (they're secret); the open flow
+    /// held them transiently. We re-discover from sibling `.keys.json` files
+    /// and the keystore, matching by KeyId — the same resolution the import
+    /// flow uses.
+    private static func resolveContentKeys(for composition: DCPComposition) async -> [UUID: Data] {
+        let neededKeyIDs = Set(composition.reels
+            .flatMap { [$0.picture, $0.sound, $0.subtitle] }
+            .compactMap { $0?.keyID })
+        guard !neededKeyIDs.isEmpty else { return [:] }
+        var bundles: [DCPKeyBundle] = []
+        if let pkgPath = composition.packagePath {
+            bundles += DCPPackageReader.discoverKeyBundles(near: URL(fileURLWithPath: pkgPath))
+        } else {
+            bundles += DCPKeyBundle.allStored()
+        }
+        var keys: [UUID: Data] = [:]
+        for kid in neededKeyIDs {
+            for bundle in bundles {
+                if let key = bundle.aesKey(forKeyID: kid.uuidString) {
+                    keys[kid] = key
+                    break
+                }
+            }
+        }
+        return keys
+    }
+
+    /// Enqueues a DCP authoring job so it runs on the same serial queue as
+    /// video exports. `write` performs the actual authoring (off the main
+    /// actor) and reports (label, fraction) progress; `title`/`detail` are
+    /// shown in the queue row; `onFinish` fires on the main actor with the
+    /// produced package URL(s) (used for auto-QC + reveal).
+    public func enqueueDCP(title: String, detail: String, outputURL: URL,
+                    write: @escaping @Sendable (@escaping @Sendable (String, Double) -> Void) throws -> [URL],
+                    onFinish: (@MainActor ([URL]) -> Void)? = nil) {
+        let id = UUID()
+        let run: @Sendable (@escaping @Sendable (ExportProgress) -> Void) async throws -> [URL] = { progress in
+            try await Task.detached(priority: .userInitiated) {
+                // Rewrap reports per FRAME (a feature = hundreds of thousands of
+                // callbacks); coalesce to ~10 Hz so the main actor isn't flooded.
+                let throttle = DCPProgressThrottle()
+                return try write { label, fraction in
+                    guard throttle.admit(label, fraction) else { return }
+                    progress(ExportProgress(phase: .encoding, fraction: fraction, fps: 0,
+                                            framesWritten: 0, totalFrames: 0, label: label))
+                }
+            }.value
+        }
+        var job = QueuedJob(id: id, presetName: title, outputURL: outputURL,
+                            detail: detail, run: run, onFinish: onFinish)
+        job.dcpPackageURL = outputURL
+        jobs.append(job)
+        if !queuePaused { pumpQueue() }
+    }
+
+    /// ~10 Hz coalescer for the per-frame DCP authoring progress callbacks.
+    private final class DCPProgressThrottle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastEmit = Date.distantPast
+        private var lastLabel = ""
+        func admit(_ label: String, _ fraction: Double) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            let now = Date()
+            if label != lastLabel || fraction >= 1 || now.timeIntervalSince(lastEmit) >= 0.1 {
+                lastLabel = label; lastEmit = now; return true
+            }
+            return false
+        }
+    }
+
+    private static func jobDetail(for preset: ExportPreset, job: VideoExportJob) -> String {
+        var parts: [String] = []
+        if preset.copyVideo {
+            parts.append(String(localized: "copy video"))
+        } else {
+            parts.append(preset.video.codec.shortName)
+            if let mbps = preset.video.bitrateMbps { parts.append("\(Int(mbps)) Mbps") }
+        }
+        if case .fixed(let w, let h) = preset.raster { parts.append("\(w)×\(h)") }
+        parts.append(preset.container.fileExtension.uppercased())
+        switch preset.subtitleDefault {
+        case .burnIn where job.burnInTrack != nil: parts.append(String(localized: "burn-in"))
+        case .soft(let kind): parts.append(String(localized: "embedded (\(kind.rawValue))"))
+        case .sidecar(let f): parts.append(String(localized: "sidecar \(f.rawValue.uppercased())"))
+        default: break
+        }
+        if job.bitc != nil { parts.append("BITC") }
+        if job.watermark != nil { parts.append(String(localized: "watermark")) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Reorders queue rows (drag in the queue panel). Only the waiting
+    /// order matters — the runner always picks the first waiting job.
+    public func moveJobs(fromOffsets: IndexSet, toOffset: Int) {
+        jobs.move(fromOffsets: fromOffsets, toOffset: toOffset)
+    }
+
+    /// True while a job is encoding.
+    public var isRunning: Bool { runner != nil }
+
+    public var hasWaitingJobs: Bool { jobs.contains { $0.state.isWaiting } }
+
+    public func startQueue() {
+        queuePaused = false
+        pumpQueue()
+    }
+
+    /// Stops picking up new jobs (the current job finishes).
+    public func pauseQueue() {
+        queuePaused = true
+    }
+
+    public func removeJob(_ id: UUID) {
+        if let idx = jobs.firstIndex(where: { $0.id == id }), jobs[idx].state.isWaiting {
+            jobs.remove(at: idx)
+        }
+    }
+
+    public func cancel(_ id: UUID) {
+        if let idx = jobs.firstIndex(where: { $0.id == id }) {
+            if case .waiting = jobs[idx].state {
+                jobs[idx].state = .cancelled
+            }
+        }
+        if runningJobID == id { runner?.cancel() }
+    }
+
+    public func clearFinished() {
+        jobs.removeAll {
+            switch $0.state {
+            case .done, .failed, .cancelled: return true
+            default: return false
+            }
+        }
+    }
+
+    // MARK: Serial runner
+
+    private var runningJobID: UUID?
+
+    private func pumpQueue() {
+        guard runner == nil, !queuePaused else { return }
+        guard let next = jobs.first(where: { $0.state.isWaiting }) else { return }
+        runningJobID = next.id
+        setState(next.id, .running(ExportProgress(phase: .preparing, fraction: 0, fps: 0,
+                                                  framesWritten: 0, totalFrames: 0)))
+        let jobID = next.id
+        let work = next.run
+        let onFinish = next.onFinish
+        let fallbackURL = next.outputURL
+        runner = Task { [weak self] in
+            // Without this, App Nap drops the whole app — and every encoder
+            // it spawns — to the background band on the efficiency cores as
+            // soon as the window is covered, which a long export always is.
+            // A user-initiated Task priority does not prevent it (AlphaDCP,
+            // 2026-10-04: every thread at priority 4, P-cores idle).
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .idleSystemSleepDisabled,
+                          .automaticTerminationDisabled, .suddenTerminationDisabled],
+                reason: "Exporting video")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            do {
+                let urls = try await work { progress in
+                    Task { @MainActor [weak self] in self?.setState(jobID, .running(progress)) }
+                }
+                await MainActor.run { [weak self] in
+                    self?.setState(jobID, .done(urls.first ?? fallbackURL))
+                    onFinish?(urls)
+                }
+            } catch VideoExportError.cancelled {
+                await MainActor.run { [weak self] in self?.setState(jobID, .cancelled) }
+            } catch is CancellationError {
+                await MainActor.run { [weak self] in self?.setState(jobID, .cancelled) }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.setState(jobID, .failed(error.localizedDescription))
+                }
+            }
+            await MainActor.run { [weak self] in
+                self?.runner = nil
+                self?.runningJobID = nil
+                self?.pumpQueue()
+            }
+        }
+    }
+
+    private func setState(_ id: UUID, _ state: QueuedJob.State) {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        jobs[idx].state = state
+    }
+}

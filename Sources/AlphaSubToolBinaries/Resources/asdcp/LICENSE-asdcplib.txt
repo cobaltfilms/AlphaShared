@@ -1,0 +1,4 @@
+asdcp-unwrap / asdcp-info are tools from asdcplib (CineCert), licensed under the
+BSD 3-Clause License. Bundled unmodified for ClairMeta deep DCP QC. Built WITHOUT
+XML; libcrypto (OpenSSL, Apache-2.0) embedded via @loader_path.
+Source: https://github.com/cinecert/asdcplib (commit 905d6047f67c8211c2d22f29fb0e2e44c142b59b)

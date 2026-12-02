@@ -1,0 +1,775 @@
+import Foundation
+import CryptoKit
+import AlphaSubCore
+
+// MARK: - DCP media extraction (audio + viewing proxy)
+//
+// An imported OV carries JPEG2000 picture and PCM audio in MXF — neither
+// playable by AVFoundation. For subtitling we offer two ffmpeg-powered
+// bridges, cached per composition:
+//
+//  • Audio WAV (fast, ~seconds): every reel's 429-3 PCM decoded to one
+//    stereo 48 kHz WAV — enough to spot against the waveform.
+//  • Viewing proxy (slow, JPEG2000 decode): 720p H.264 MP4 with audio —
+//    full playback in the player. Progress reported, cancellable.
+
+public final class DCPMediaExtractor {
+
+    public enum ExtractError: LocalizedError {
+        case ffmpegMissing
+        case noAsset(String)
+        case cancelled
+        case failed(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .ffmpegMissing:
+                return String(localized: "ffmpeg is required to read DCP media but wasn't found. Install the latest AlphaSUB release or install ffmpeg with Homebrew.")
+            case .noAsset(let kind):
+                return String(localized: "This DCP has no \(kind) asset on disk.")
+            case .cancelled:
+                return String(localized: "Extraction cancelled.")
+            case .failed(let m):
+                return String(localized: "DCP media extraction failed. \(m)")
+            }
+        }
+    }
+
+    private var process: Process?
+    private var cancelled = false
+    /// Test hook: run against a specific ffmpeg binary (e.g. the bundled
+    /// minimal build) instead of FFTool's resolution order.
+    public var ffmpegOverride: String?
+    /// Resolved AES-128 content keys for an encrypted package, keyed by the
+    /// CPL KeyId (from `DCPPackageReader.ImportResult.contentKeys`). Sound
+    /// MXFs whose asset carries a matching KeyId are decrypted with the
+    /// bundled asdcp-unwrap before ffmpeg sees them.
+    public var contentKeys: [UUID: Data] = [:]
+    /// Test hook: explicit asdcp-unwrap path.
+    public var asdcpUnwrapOverride: String?
+
+    public init() {}
+
+    private var resolvedFFmpeg: String? { ffmpegOverride ?? FFTool.ffmpeg }
+
+    private var resolvedAsdcpUnwrap: String? {
+        if let asdcpUnwrapOverride { return asdcpUnwrapOverride }
+        if let dir = DCPValidator.bundledAsdcpDirectory() {
+            return dir + "/asdcp-unwrap"
+        }
+        for candidate in ["/opt/homebrew/bin/asdcp-unwrap", "/usr/local/bin/asdcp-unwrap"]
+        where ExecutableArchitecture.canExecute(atPath: candidate) {
+            return candidate
+        }
+        return nil
+    }
+
+    // MARK: Cache
+
+    /// Owner-only (0700): it holds sound decrypted from encrypted packages.
+    /// Created that way, and an existing one repaired once per run.
+    public static func cacheDirectory(for composition: DCPComposition) -> URL {
+        let root = AppPaths.applicationSupportDirectory
+            .appendingPathComponent("DCPMedia", isDirectory: true)
+        try? PrivateFiles.ensureDirectory(root)
+        PrivateFiles.repairOnce(root)
+        return root.appendingPathComponent(composition.uuid.uuidString.lowercased(), isDirectory: true)
+    }
+
+    /// File name of the monitoring WAV for `monitor` and this composition's
+    /// current sound assets.
+    ///
+    /// Two things are keyed in, and both had to be. The monitor, because two
+    /// monitors produce two different WAVs and a cache keyed only on the
+    /// composition would hand back the previous mode's file and make the
+    /// setting look broken. And a digest of the reels' sound windows, because
+    /// the composition UUID does not change when an operator assigns a
+    /// different asset to a reel — the stale WAV was handed straight back, so
+    /// the picture was the new one and the sound was the old one, and saving
+    /// and re-opening the project did not help since the cache outlives it.
+    static func audioCacheFilename(for composition: DCPComposition,
+                                   monitor: DCPAudioMonitor) -> String {
+        let base = (monitor.cacheFilename as NSString).deletingPathExtension
+        return "\(base)-\(assetDigest(for: composition)).wav"
+    }
+
+    /// Short, stable digest of everything about this composition that changes
+    /// what the monitoring WAV should contain.
+    static func assetDigest(for composition: DCPComposition) -> String {
+        var text = String(format: "%.6f", composition.editRate)
+        for reel in composition.reels {
+            text += "|\(reel.durationEditUnits)"
+            if let sound = reel.sound {
+                text += ";\(sound.filePath ?? "-")"
+                text += ";\(sound.entryPoint);\(sound.duration)"
+                text += ";\(sound.keyID?.uuidString ?? "-")"
+            } else {
+                text += ";none"
+            }
+        }
+        let hash = SHA256.hash(data: Data(text.utf8))
+        return hash.prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The cached WAV for `monitor` and the composition's current assets, if
+    /// one has already been extracted.
+    public static func cachedAudioURL(for composition: DCPComposition,
+                                      monitor: DCPAudioMonitor = .default) -> URL? {
+        let url = cacheDirectory(for: composition)
+            .appendingPathComponent(audioCacheFilename(for: composition, monitor: monitor))
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Delete monitoring WAVs for this composition that no longer describe its
+    /// assets. Without this every asset swap leaves a feature-length WAV behind
+    /// in Application Support forever.
+    static func pruneStaleAudioCaches(for composition: DCPComposition) {
+        let dir = cacheDirectory(for: composition)
+        // Kept by digest rather than by an exhaustive list of monitor names:
+        // the monitor is a struct with a continuous gain, so there is no finite
+        // set of valid filenames — but every WAV that still describes these
+        // assets carries this digest, whichever monitor produced it.
+        let current = "-\(assetDigest(for: composition)).wav"
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        for name in names where name.hasPrefix("audio") && name.hasSuffix(".wav")
+            && !name.hasSuffix(current) {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
+    }
+
+    public static func cachedProxyURL(for composition: DCPComposition) -> URL? {
+        let url = cacheDirectory(for: composition).appendingPathComponent("proxy.mp4")
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// A COMPLETED progressive proxy (playlist closed with ENDLIST).
+    public static func cachedProgressiveProxyURL(for composition: DCPComposition) -> URL? {
+        let url = cacheDirectory(for: composition)
+            .appendingPathComponent("hls", isDirectory: true)
+            .appendingPathComponent("proxy.m3u8")
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              text.contains("#EXT-X-ENDLIST") else { return nil }
+        return url
+    }
+
+    /// Progressive viewing proxy: JPEG2000 decoded into a growing HLS
+    /// stream (fMP4 segments). `onPlayable` fires once enough is encoded to
+    /// start playback (~seconds) — AVPlayer follows the event playlist as it
+    /// grows, so the picture is on screen while encoding continues faster
+    /// than realtime in the background.
+    public func generateProgressiveProxy(composition: DCPComposition,
+                                         limitSeconds: Double? = nil,
+                                         onPlayable: @escaping (URL) -> Void,
+                                         progress: @escaping (Double) -> Void) throws -> URL {
+        guard let ffmpeg = resolvedFFmpeg else { throw ExtractError.ffmpegMissing }
+        guard composition.reels.count == 1 else {
+            throw ExtractError.failed(String(localized: "Multi-reel proxy generation is not supported yet — use Load DCP Audio for spotting."))
+        }
+        guard let picturePath = composition.reels[0].picture?.filePath else {
+            throw ExtractError.noAsset("picture")
+        }
+        if composition.reels[0].picture?.keyID != nil {
+            throw ExtractError.failed(String(localized: "The picture is encrypted — a viewing proxy can't be built (ffmpeg can't decrypt DCP essence). Real-time playback on Apple Silicon plays it directly."))
+        }
+        let (soundPath, tempSound) = try plaintextSoundPath(composition: composition)
+        defer { if let tempSound { try? FileManager.default.removeItem(at: tempSound) } }
+
+        let hlsDir = Self.cacheDirectory(for: composition)
+            .appendingPathComponent("hls", isDirectory: true)
+        try? FileManager.default.removeItem(at: hlsDir)
+        try FileManager.default.createDirectory(at: hlsDir, withIntermediateDirectories: true)
+        let playlistURL = hlsDir.appendingPathComponent("proxy.m3u8")
+
+        var args = ["-y", "-hide_banner", "-nostdin",
+                    "-i", picturePath]
+        if let soundPath { args += ["-i", soundPath] }
+        args += ["-map", "0:v:0"]
+        if let soundPath {
+            // Same layout trap as `extractAudio`: `-ac 2` cannot fold a
+            // 16-channel Bv2.1 bed, and the whole proxy fails with it.
+            args += ["-map", "1:a:0"]
+            args += DCPAudioMonitor.foldDownMatrix(channels: Self.channelCount(of: soundPath) ?? 0)
+                .map { ["-af", $0] } ?? ["-ac", "2"]
+            args += ["-c:a", "aac", "-b:a", "192k"]
+        }
+        args += ["-vf", "scale=-2:720",
+                 "-c:v", "h264_videotoolbox", "-b:v", "6M",
+                 "-f", "hls",
+                 "-hls_time", "4",
+                 "-hls_playlist_type", "event",
+                 "-hls_segment_type", "fmp4",
+                 "-hls_fmp4_init_filename", "init.mp4",
+                 "-hls_segment_filename", hlsDir.appendingPathComponent("seg_%04d.m4s").path,
+                 "-progress", "pipe:1", "-v", "error"]
+        if let limitSeconds { args += ["-t", String(limitSeconds)] }
+        args += [playlistURL.path]
+
+        var totalSeconds = Double(composition.reels[0].durationEditUnits) / composition.editRate
+        if let limitSeconds { totalSeconds = min(totalSeconds, limitSeconds) }
+        var buffer = Data()
+        var playableFired = false
+        try runStreaming(ffmpeg: ffmpeg, args: args) { chunk in
+            buffer.append(chunk)
+            while let range = buffer.range(of: Data("\n".utf8)) {
+                let line = String(data: buffer.subdata(in: buffer.startIndex..<range.lowerBound),
+                                  encoding: .utf8) ?? ""
+                buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+                if line.hasPrefix("out_time_us="), let us = Double(line.dropFirst("out_time_us=".count)) {
+                    if totalSeconds > 0 {
+                        progress(min(us / 1_000_000 / totalSeconds, 0.999))
+                    }
+                    // Two segments (~8 s) buffered → hand the playlist to the
+                    // player.
+                    if !playableFired, us >= 9_000_000,
+                       FileManager.default.fileExists(atPath: playlistURL.path) {
+                        playableFired = true
+                        onPlayable(playlistURL)
+                    }
+                }
+            }
+        }
+        progress(1)
+        return playlistURL
+    }
+
+    // MARK: Audio
+
+    /// Decodes every reel's sound MXF to one stereo 16-bit 48 kHz WAV,
+    /// through `monitor` — the operator's choice of downmix or soloed
+    /// channel. The result is cached under a name that includes that choice.
+    /// Multi-reel packages are concatenated as raw PCM (no concat filter
+    /// needed, so the minimal bundled ffmpeg suffices). Encrypted sound MXFs
+    /// (SMPTE 429-6) are decrypted to a temporary WAV with the bundled
+    /// asdcp-unwrap first — ffmpeg cannot read encrypted essence.
+    public func extractAudio(composition: DCPComposition,
+                             monitor: DCPAudioMonitor = .default) throws -> URL {
+        guard let url = try extractAudioCore(composition: composition, monitor: monitor) else {
+            throw ExtractError.failed("audio extraction produced no file")
+        }
+        return url
+    }
+
+    /// Every discrete channel of the composition's sound, as one WAV.
+    ///
+    /// NOT the monitoring WAV. Every `DCPAudioMonitor` mode yields exactly two
+    /// channels — it exists to fold a 5.1 or 16-channel package down to
+    /// something a desk can play — so the cached monitoring file cannot show
+    /// what the centre or the surrounds are doing. A per-channel waveform or
+    /// meter needs the channels kept apart, which is what this writes.
+    ///
+    /// Cached separately from the monitoring WAV, under its own filename, so
+    /// the two never overwrite each other.
+    /// `channelLimit` keeps only the first N channels of the package, in
+    /// package order. A Bv2.1 sound file is sixteen channels wide and only the
+    /// first six or eight are the mix — the rest are HI, VI-N and sync — so
+    /// extracting all of them to play a 5.1 costs eleven gigabytes to carry
+    /// ten channels nobody will hear.
+    public func extractDiscreteAudio(composition: DCPComposition,
+                                     channelLimit: Int? = nil) throws -> URL {
+        guard let url = try extractAudioCore(composition: composition, monitor: nil,
+                                             channelLimit: channelLimit) else {
+            throw ExtractError.failed("audio extraction produced no file")
+        }
+        return url
+    }
+
+    /// The cached discrete WAV, if one has already been extracted.
+    public static func cachedDiscreteAudioURL(for composition: DCPComposition,
+                                              channelLimit: Int? = nil) -> URL? {
+        let url = cacheDirectory(for: composition)
+            .appendingPathComponent(discreteAudioCacheFilename(for: composition,
+                                                               channelLimit: channelLimit))
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// The width is part of the NAME. Without it a six-channel extraction and
+    /// a sixteen-channel one share a file, and the second caller silently gets
+    /// the first one's width — the same class of fault as a monitoring cache
+    /// that ignores its mode.
+    static func discreteAudioCacheFilename(for composition: DCPComposition,
+                                           channelLimit: Int? = nil) -> String {
+        let digest = assetDigest(for: composition)
+        guard let channelLimit, channelLimit > 0 else {
+            return "audio-discrete-\(digest).wav"
+        }
+        return "audio-discrete-\(channelLimit)ch-\(digest).wav"
+    }
+
+    /// The ffmpeg `pan` spec that keeps the first `count` channels in order.
+    /// Named layouts where one exists, so the WAV carries a channel mask a
+    /// player can read rather than an unknown layout — see the 16-channel
+    /// Bv2.1 case, where an unknown layout is what breaks `-ac`.
+    static func channelSelectFilter(count: Int) -> String {
+        let layout: String
+        switch count {
+        case 1: layout = "mono"
+        case 2: layout = "stereo"
+        case 6: layout = "5.1"
+        case 8: layout = "7.1"
+        default: layout = "\(count)c"
+        }
+        let taps = (0..<count).map { "c\($0)=c\($0)" }.joined(separator: "|")
+        return "pan=\(layout)|\(taps)"
+    }
+
+    /// Every discrete channel of the composition's sound, pushed to `chunk` as
+    /// interleaved 16-bit frames, without ever writing a file.
+    ///
+    /// This exists because the file is the problem. Discrete 16-channel PCM is
+    /// 1.5 MB per second, so a two-hour feature is an ELEVEN GIGABYTE cache
+    /// file — and six channels is still four. A waveform or a loudness figure
+    /// needs the samples, not a copy of them kept on disk.
+    ///
+    /// `onFormat` is called once, before any audio, with the channel count and
+    /// sample rate the chunks will arrive at. `chunk` is called on the calling
+    /// thread with whole frames only; the buffer is valid for the call.
+    public func streamDiscreteAudio(
+        composition: DCPComposition,
+        onFormat: @escaping (_ channels: Int, _ sampleRate: Double, _ duration: Double) -> Void,
+        chunk: @escaping (UnsafeBufferPointer<Int16>, _ frames: Int, _ channels: Int) -> Void
+    ) throws {
+        var carry = Data()            // bytes left over from a chunk that split a frame
+        var frameBytes = 0
+        _ = try extractAudioCore(composition: composition, monitor: nil, onFormat: { channels, rate, duration in
+            frameBytes = channels * 2
+            onFormat(channels, rate, duration)
+        }, sink: { data in
+            guard frameBytes > 0 else { return }
+            // A pipe splits wherever it likes, including mid-frame. Emitting a
+            // partial frame would rotate every channel by one for the rest of
+            // the stream — the sound would still be there, in the wrong lanes.
+            var buffer = carry
+            buffer.append(data)
+            let whole = (buffer.count / frameBytes) * frameBytes
+            guard whole > 0 else { carry = buffer; return }
+            carry = buffer.subdata(in: whole..<buffer.count)
+            buffer.removeSubrange(whole..<buffer.count)
+            let channels = frameBytes / 2
+            buffer.withUnsafeBytes { raw in
+                let ints = raw.bindMemory(to: Int16.self)
+                chunk(ints, whole / frameBytes, channels)
+            }
+        })
+    }
+
+    /// - Parameter monitor: nil writes every source channel; a monitor folds to
+    ///   the two channels that mode produces.
+    /// - Parameter sink: where the PCM goes. nil writes the cached WAV and
+    ///   returns its URL; a sink receives the same bytes and no file is made.
+    @discardableResult
+    private func extractAudioCore(composition: DCPComposition,
+                                  monitor: DCPAudioMonitor?,
+                                  channelLimit: Int? = nil,
+                                  onFormat: ((Int, Double, Double) -> Void)? = nil,
+                                  sink: ((Data) -> Void)? = nil) throws -> URL? {
+        guard let ffmpeg = resolvedFFmpeg else { throw ExtractError.ffmpegMissing }
+        let soundSlots = composition.reels.compactMap { $0.sound }
+        let sounds = soundSlots.filter { $0.filePath != nil }
+        guard !sounds.isEmpty else {
+            // Two very different faults used to share one sentence, and the
+            // sentence described neither. A composition with no sound track is
+            // a broken (or picture-only) DCP; a composition whose sound track
+            // is *referenced but not shipped* is an ordinary Version File, and
+            // telling its owner the package "has no sound asset on disk" sends
+            // them looking for a fault that is not there.
+            if soundSlots.isEmpty {
+                throw ExtractError.failed(String(localized: "This composition has no sound track."))
+            }
+            throw ExtractError.failed(String(localized: "The sound track is not in this package — it is a Version File (VF), so its picture and sound come from the Original Version. Open the OV, or place it beside this package."))
+        }
+
+        let dir = Self.cacheDirectory(for: composition)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let wavURL = dir.appendingPathComponent(
+            monitor.map { Self.audioCacheFilename(for: composition, monitor: $0) }
+                ?? Self.discreteAudioCacheFilename(for: composition,
+                                                   channelLimit: channelLimit))
+        // Scratch name carries the slug too: two monitors extracting at once
+        // (the UI lets you switch mid-extraction) must not share one raw file.
+        let discreteSlug = channelLimit.map { "discrete-\($0)ch" } ?? "discrete"
+        let rawURL = dir.appendingPathComponent("audio-\(monitor?.cacheSlug ?? discreteSlug).raw")
+
+        // How many channels this pass writes. A monitor always yields two. A
+        // discrete pass writes what the source has — probed from the first reel
+        // that actually carries sound, because a picture-only reel has no
+        // channel count to offer and would otherwise decide the file's width.
+        let channels: Int
+        if monitor != nil {
+            channels = 2
+        } else {
+            let probed = sounds.compactMap { $0.filePath }.lazy.compactMap { Self.channelCount(of: $0) }.first
+            guard let probed, probed > 0 else {
+                throw ExtractError.failed(String(localized: "The number of audio channels in this package could not be determined."))
+            }
+            // A limit narrower than the package keeps the first N; one wider
+            // than it is not an error, because a room patched for eight
+            // outputs may legitimately be fed a six-channel package.
+            channels = min(probed, channelLimit ?? probed)
+        }
+        let bytesPerFrame = channels * 2   // 16-bit
+        // The scratch file exists only for the caching path. A streaming caller
+        // is avoiding exactly this file.
+        var rawHandle: FileHandle?
+        if sink == nil {
+            FileManager.default.createFile(atPath: rawURL.path, contents: nil)
+            rawHandle = try FileHandle(forWritingTo: rawURL)
+        }
+        defer { try? rawHandle?.close() }
+        defer { if sink == nil { try? FileManager.default.removeItem(at: rawURL) } }
+
+        /// One place the PCM leaves by, whichever mode this is.
+        func emit(_ data: Data) {
+            if let sink { sink(data) } else { rawHandle?.write(data) }
+        }
+
+        var tempDecrypted: [URL] = []
+        defer { tempDecrypted.forEach { try? FileManager.default.removeItem(at: $0) } }
+
+        // Reel by reel, each windowed and padded to the reel's own length —
+        // see DCPAudioTimeline for why the sound files' own lengths cannot be
+        // the timeline.
+        let plan = DCPAudioTimeline.plan(
+            reels: composition.reels.map {
+                (entryPoint: $0.sound?.entryPoint ?? 0,
+                 soundDuration: ($0.sound?.filePath == nil) ? nil : $0.sound?.duration,
+                 reelDuration: $0.durationEditUnits)
+            },
+            editRate: composition.editRate)
+
+        // Announced from the PLAN, not from the sound files. A DCP's sound
+        // assets do not agree with the reels they sit in — that is the whole
+        // reason DCPAudioTimeline exists — and a bucket grid laid out from the
+        // files' own lengths puts every later reel in the wrong place.
+        onFormat?(channels,
+                  Double(DCPAudioTimeline.sampleRate),
+                  Double(plan.reduce(0) { $0 + $1.sampleFrames }) / Double(DCPAudioTimeline.sampleRate))
+
+        /// Silence, in whole sample frames, written in blocks so a long
+        /// picture-only reel does not build a multi-megabyte Data first.
+        func writeSilence(frames: Int) {
+            var remaining = DCPAudioTimeline.byteCount(frames: frames, channels: channels)
+            let block = Data(count: min(remaining, 1 << 20))
+            while remaining > 0 {
+                let n = min(remaining, block.count)
+                emit(n == block.count ? block : block.prefix(n))
+                remaining -= n
+            }
+        }
+
+        for segment in plan {
+            if cancelled { throw ExtractError.cancelled }
+            let expected = DCPAudioTimeline.byteCount(frames: segment.sampleFrames, channels: channels)
+            guard expected > 0 else { continue }
+            guard !segment.isSilent, let sound = composition.reels[segment.reelIndex].sound,
+                  var path = sound.filePath else {
+                // A reel with no sound of its own still occupies its length on
+                // the timeline. Dropping it pulled every later reel earlier by
+                // that much — silence is the only thing that keeps the rest of
+                // the composition where the picture puts it.
+                writeSilence(frames: segment.sampleFrames)
+                continue
+            }
+            if let keyID = sound.keyID {
+                guard let key = contentKeys[keyID] else {
+                    throw ExtractError.failed(String(localized: "The sound track is encrypted and its content key is missing."))
+                }
+                let plainWAV = dir.appendingPathComponent("decrypt-\(sound.uuid.uuidString.lowercased()).wav")
+                try decryptSoundMXF(at: path, key: key, to: plainWAV)
+                tempDecrypted.append(plainWAV)
+                path = plainWAV.path
+            }
+            // WAV to the pipe, not raw s16le: the minimal bundled ffmpeg
+            // whitelists the wav muxer but not the raw-PCM ones ("Requested
+            // output format 's16le' is not known"). The RIFF header is
+            // stripped below so reels concatenate as raw PCM.
+            //
+            // `-ss` / `-t` (not a filter) apply the reel's window: both are
+            // core options, so the minimal build still has them.
+            var args = ["-y", "-hide_banner", "-nostdin", "-v", "error"]
+            if segment.startSeconds > 0 {
+                args += ["-ss", String(format: "%.6f", segment.startSeconds)]
+            }
+            args += ["-i", path, "-map", "0:a:0"]
+            // No monitor: no volume, and a pan only when the width is being
+            // narrowed — otherwise the channels stay exactly as they are.
+            if let monitor {
+                args += monitor.ffmpegArguments(sourceChannels: Self.channelCount(of: path))
+            } else if let probed = Self.channelCount(of: path), probed > channels {
+                args += ["-af", Self.channelSelectFilter(count: channels)]
+            }
+            args += ["-ar", "48000", "-t", String(format: "%.6f", segment.durationSeconds),
+                     "-f", "wav", "-c:a", "pcm_s16le", "pipe:1"]
+            var headerBuffer = Data()
+            var pastHeader = false
+            var written = 0
+            try runStreaming(ffmpeg: ffmpeg, args: args) { chunk in
+                var payload = chunk
+                if !pastHeader {
+                    headerBuffer.append(chunk)
+                    guard let dataStart = Self.riffDataOffset(in: headerBuffer) else { return }
+                    pastHeader = true
+                    payload = headerBuffer.subdata(in: dataStart..<headerBuffer.endIndex)
+                    headerBuffer.removeAll()
+                }
+                // Hard-limited to the reel: `-t` is honoured to the sample by
+                // ffmpeg in principle, but a rounding difference of a few
+                // samples per reel is exactly how a multi-reel feature drifts.
+                guard written < expected else { return }
+                if written + payload.count > expected {
+                    payload = payload.prefix(expected - written)
+                }
+                emit(payload)
+                written += payload.count
+            }
+            guard pastHeader else { throw ExtractError.failed("no PCM data in \(path)") }
+            // Short reel (a sound file that does not fill its reel, or one
+            // ffmpeg ended a few samples early): pad rather than let the next
+            // reel start early.
+            if written < expected {
+                writeSilence(frames: (expected - written) / bytesPerFrame)
+                let remainder = (expected - written) % bytesPerFrame
+                if remainder > 0 { emit(Data(count: remainder)) }
+            }
+        }
+        // Streaming caller: the samples have already gone, there is nothing to
+        // wrap in a header and no file to return.
+        if sink != nil { return nil }
+
+        try rawHandle?.close()
+        rawHandle = nil
+
+        let pcm = try Data(contentsOf: rawURL, options: .mappedIfSafe)
+        try writeWAV(pcm: pcm, channels: channels, sampleRate: 48_000, bitsPerSample: 16, to: wavURL)
+        Self.pruneStaleAudioCaches(for: composition)
+        return wavURL
+    }
+
+    /// How many channels the first audio stream of `path` carries, via
+    /// ffprobe. nil when ffprobe is missing or says nothing useful — the
+    /// monitor treats that as "not probed" and keeps the old behaviour.
+    ///
+    /// One extra process per reel, measured in milliseconds against an
+    /// extraction that reads gigabytes, and it is what lets the fold-down
+    /// address channels by index instead of asking ffmpeg to name a layout it
+    /// cannot name.
+    static func channelCount(of path: String) -> Int? {
+        guard let ffprobe = FFTool.ffprobe else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: ffprobe)
+        p.arguments = ["-v", "error",
+                       "-select_streams", "a:0",
+                       "-show_entries", "stream=channels",
+                       "-of", "default=nw=1:nk=1",
+                       path]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+        } catch {
+            return nil
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              let n = Int(text.split(separator: "\n").first.map(String.init) ?? ""),
+              n > 0 else { return nil }
+        return n
+    }
+
+    /// The reel-0 sound input ffmpeg can read: the MXF path as-is when
+    /// plaintext, or a freshly decrypted WAV when encrypted. `temp` is the
+    /// decrypted file the caller must delete when done (decrypted essence
+    /// must not persist on disk).
+    private func plaintextSoundPath(composition: DCPComposition) throws -> (path: String?, temp: URL?) {
+        guard let sound = composition.reels[0].sound, let path = sound.filePath else {
+            return (nil, nil)
+        }
+        guard let keyID = sound.keyID else { return (path, nil) }
+        guard let key = contentKeys[keyID] else {
+            throw ExtractError.failed(String(localized: "The sound track is encrypted and its content key is missing."))
+        }
+        let out = Self.cacheDirectory(for: composition)
+            .appendingPathComponent("decrypt-\(sound.uuid.uuidString.lowercased()).wav")
+        try FileManager.default.createDirectory(at: out.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try decryptSoundMXF(at: path, key: key, to: out)
+        PrivateFiles.restrict(out)
+        return (out.path, out)
+    }
+
+    /// Decrypts a SMPTE 429-6 encrypted sound MXF to a plaintext WAV using
+    /// the bundled asdcp-unwrap (2 s for a feature-length track — it's a
+    /// straight AES pass, no transcode).
+    private func decryptSoundMXF(at path: String, key: Data, to output: URL) throws {
+        guard let unwrap = resolvedAsdcpUnwrap else {
+            throw ExtractError.failed(String(localized: "The sound track is encrypted but the bundled asdcp-unwrap tool is missing."))
+        }
+        let keyHex = key.map { String(format: "%02x", $0) }.joined()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: unwrap)
+        proc.arguments = ["-k", keyHex, path, output.path]
+        // stdout unread goes nowhere; stderr is read to the end before the
+        // wait, so a tool that says more than the pipe holds cannot stop
+        // mid-write and hold this wait for ever — see MXFProbe.probe.
+        let err = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = err
+        process = proc
+        try proc.run()
+        let errorOutput = err.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        process = nil
+        if cancelled { throw ExtractError.cancelled }
+        guard proc.terminationStatus == 0,
+              FileManager.default.fileExists(atPath: output.path) else {
+            let tail = String(data: errorOutput, encoding: .utf8)?
+                .split(separator: "\n").suffix(3).joined(separator: "\n") ?? ""
+            throw ExtractError.failed(String(localized: "Decrypting the sound track failed. \(tail)"))
+        }
+    }
+
+    /// Offset of the first byte AFTER the RIFF `data` chunk header — i.e.
+    /// where raw PCM starts in a streamed WAV. nil until enough bytes have
+    /// arrived. Walks chunks properly (fmt /LIST/fact… vary by writer).
+    static func riffDataOffset(in data: Data) -> Data.Index? {
+        guard data.count >= 12,
+              data.prefix(4) == Data("RIFF".utf8),
+              data.subdata(in: 8..<12) == Data("WAVE".utf8) else {
+            // Not (yet) a RIFF header; wait for more bytes if short.
+            return data.count >= 12 ? data.startIndex : nil
+        }
+        var offset = 12
+        while offset + 8 <= data.count {
+            let chunkID = data.subdata(in: offset..<(offset + 4))
+            let sizeBytes = data.subdata(in: (offset + 4)..<(offset + 8))
+            let chunkSize = sizeBytes.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+            if chunkID == Data("data".utf8) {
+                return data.index(data.startIndex, offsetBy: offset + 8)
+            }
+            // Chunks are word-aligned.
+            offset += 8 + Int(chunkSize) + (Int(chunkSize) % 2)
+        }
+        return nil
+    }
+
+    private func writeWAV(pcm: Data, channels: Int, sampleRate: Int,
+                          bitsPerSample: Int, to url: URL) throws {
+        var header = Data()
+        func append32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
+        func append16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
+        let byteRate = sampleRate * channels * bitsPerSample / 8
+        header.append(contentsOf: Array("RIFF".utf8)); append32(UInt32(36 + pcm.count))
+        header.append(contentsOf: Array("WAVE".utf8))
+        header.append(contentsOf: Array("fmt ".utf8)); append32(16)
+        append16(1); append16(UInt16(channels)); append32(UInt32(sampleRate))
+        append32(UInt32(byteRate)); append16(UInt16(channels * bitsPerSample / 8))
+        append16(UInt16(bitsPerSample))
+        header.append(contentsOf: Array("data".utf8)); append32(UInt32(pcm.count))
+        try header.write(to: url)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        handle.write(pcm)
+        try handle.close()
+    }
+
+    // MARK: Viewing proxy
+
+    /// Decodes the picture (JPEG2000) into a 720p H.264 proxy with audio.
+    /// Single-reel v1; multi-reel packages get the audio-only path for now.
+    public func generateProxy(composition: DCPComposition,
+                              limitSeconds: Double? = nil,
+                              progress: @escaping (Double) -> Void) throws -> URL {
+        guard let ffmpeg = resolvedFFmpeg else { throw ExtractError.ffmpegMissing }
+        guard composition.reels.count == 1 else {
+            throw ExtractError.failed(String(localized: "Multi-reel proxy generation is not supported yet — use Load DCP Audio for spotting."))
+        }
+        guard let picturePath = composition.reels[0].picture?.filePath else {
+            throw ExtractError.noAsset("picture")
+        }
+        if composition.reels[0].picture?.keyID != nil {
+            throw ExtractError.failed(String(localized: "The picture is encrypted — a viewing proxy can't be built (ffmpeg can't decrypt DCP essence). Real-time playback on Apple Silicon plays it directly."))
+        }
+        let (soundPath, tempSound) = try plaintextSoundPath(composition: composition)
+        defer { if let tempSound { try? FileManager.default.removeItem(at: tempSound) } }
+
+        let dir = Self.cacheDirectory(for: composition)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let proxyURL = dir.appendingPathComponent("proxy.mp4")
+
+        var args = ["-y", "-hide_banner", "-nostdin",
+                    "-i", picturePath]
+        if let soundPath { args += ["-i", soundPath] }
+        args += ["-map", "0:v:0"]
+        if let soundPath {
+            // Same layout trap as `extractAudio`: `-ac 2` cannot fold a
+            // 16-channel Bv2.1 bed, and the whole proxy fails with it.
+            args += ["-map", "1:a:0"]
+            args += DCPAudioMonitor.foldDownMatrix(channels: Self.channelCount(of: soundPath) ?? 0)
+                .map { ["-af", $0] } ?? ["-ac", "2"]
+            args += ["-c:a", "aac", "-b:a", "192k"]
+        }
+        args += ["-vf", "scale=-2:720",
+                 "-c:v", "h264_videotoolbox", "-b:v", "6M",
+                 "-movflags", "+faststart",
+                 "-progress", "pipe:1", "-v", "error"]
+        if let limitSeconds { args += ["-t", String(limitSeconds)] }
+        args += [proxyURL.path]
+
+        var totalSeconds = Double(composition.reels[0].durationEditUnits) / composition.editRate
+        if let limitSeconds { totalSeconds = min(totalSeconds, limitSeconds) }
+        var buffer = Data()
+        try runStreaming(ffmpeg: ffmpeg, args: args) { chunk in
+            buffer.append(chunk)
+            // -progress emits key=value lines; out_time_us tracks position.
+            while let range = buffer.range(of: Data("\n".utf8)) {
+                let line = String(data: buffer.subdata(in: buffer.startIndex..<range.lowerBound),
+                                  encoding: .utf8) ?? ""
+                buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+                if line.hasPrefix("out_time_us="), let us = Double(line.dropFirst("out_time_us=".count)),
+                   totalSeconds > 0 {
+                    progress(min(us / 1_000_000 / totalSeconds, 0.999))
+                }
+            }
+        }
+        progress(1)
+        return proxyURL
+    }
+
+    // MARK: Process plumbing
+
+    public func cancel() {
+        cancelled = true
+        if let process, process.isRunning { process.terminate() }
+    }
+
+    private func runStreaming(ffmpeg: String, args: [String],
+                              onStdout: @escaping (Data) -> Void) throws {
+        if cancelled { throw ExtractError.cancelled }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: ffmpeg)
+        proc.arguments = args
+        let out = Pipe()
+        let err = Pipe()
+        proc.standardOutput = out
+        proc.standardError = err
+        out.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if !chunk.isEmpty { onStdout(chunk) }
+        }
+        process = proc
+        try proc.run()
+        let stderrData = err.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        out.fileHandleForReading.readabilityHandler = nil
+        if let rest = try? out.fileHandleForReading.readToEnd() { onStdout(rest) }
+        process = nil
+        if cancelled { throw ExtractError.cancelled }
+        guard proc.terminationStatus == 0 else {
+            let tail = String(data: stderrData, encoding: .utf8)?
+                .split(separator: "\n").suffix(4).joined(separator: "\n") ?? ""
+            throw ExtractError.failed(tail)
+        }
+    }
+}

@@ -1,0 +1,12 @@
+ffmpeg 7.1.6 — LGPL v2.1+ build for AlphaShared (AlphaSUB, AlphaDCP)
+Source: https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz (unmodified)
+SHA-256: d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f
+Verified: the tarball's signature (.asc) checked with the FFmpeg release
+signing key <ffmpeg-devel@ffmpeg.org>, fingerprint
+FCF9 86EA 15E6 E293 A564  4F10 B432 2F04 D676 58D8; scripts/build-ffmpeg-lgpl.sh
+pins this SHA-256 and refuses any other tarball.
+Configured with: --disable-gpl --disable-nonfree (no GPL or nonfree
+components are compiled in; see LICENSE.LGPL for terms). Full
+configuration: `ffmpeg -buildconf`.
+Architectures: x86_64 arm64
+Built: 2026-12-02T14:28:56Z on macOS 27.2.1, Apple clang version 21.0.0 (clang-2100.4.1.1)
