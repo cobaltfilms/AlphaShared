@@ -801,10 +801,6 @@ public struct DCPKeyBundle: Codable, Sendable {
         /// Which one is right is settled against the essence when the
         /// package is opened (`DCPContentKeyResolver`).
         public let conflictingKeyIDs: Set<UUID>
-        /// Key ids whose value in this file a package's essence rejected this
-        /// session — the file to delete — or accepted.
-        public let keysProvenWrong: Set<UUID>
-        public let keysProvenRight: Set<UUID>
         /// For a refused file: how many KeyId/key pairs could still be read
         /// out of it. They are used only where a package's essence confirms
         /// them (`DCPContentKeyResolver.keystoreSources()`).
@@ -850,19 +846,9 @@ public struct DCPKeyBundle: Codable, Sendable {
                 valid.reduce(into: Set<UUID>()) { $0.formUnion(mine.conflictingKeyIDs(with: $1)) }
             } ?? []
             let salvaged = entry.bundle == nil ? salvagedKeys(from: entry.url) : []
-            let candidates = entry.bundle.map(DCPContentKeyResolver.candidates(in:)) ?? salvaged
-            var wrong: Set<UUID> = [], right: Set<UUID> = []
-            for candidate in candidates {
-                switch DCPContentKeyResolver.Verdicts.verdict(keyID: candidate.keyID, value: candidate.value) {
-                case true?: right.insert(candidate.keyID)
-                case false?: wrong.insert(candidate.keyID)
-                case nil: break
-                }
-            }
             let attributes = try? FileManager.default.attributesOfItem(atPath: entry.url.path)
             return StoredFile(url: entry.url, bundle: entry.bundle, refusal: entry.refusal,
                               conflictingKeyIDs: conflicts,
-                              keysProvenWrong: wrong, keysProvenRight: right,
                               salvagedKeyCount: salvaged.count,
                               modified: attributes?[.modificationDate] as? Date)
         }

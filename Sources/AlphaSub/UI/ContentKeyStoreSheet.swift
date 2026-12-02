@@ -44,11 +44,10 @@ public struct ContentKeyStoreSheet: View {
         /// a package's essence confirms them.
         let refusal: String?
         let salvagedKeys: Int
-        /// How many of its keys another stored file contradicts and no
-        /// package has yet shown this file right about.
+        /// How many of its keys another stored file contradicts. Stated, not
+        /// judged: which value opens a package is that package's business,
+        /// and a package is no authority on a key file (review of M-1).
         let conflicts: Int
-        /// How many of its keys a package showed to be wrong this session.
-        let provenWrong: Int
     }
 
     @State private var entries: [Entry] = []
@@ -132,13 +131,8 @@ public struct ContentKeyStoreSheet: View {
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                     }
-                    if entry.provenWrong > 0 {
-                        Text("Opening the package showed \(String(entry.provenWrong)) of these keys to be wrong. This file can be deleted.")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else if entry.conflicts > 0 {
-                        Text("Another stored key file gives \(String(entry.conflicts)) of these keys a different value. Opening the package shows which file is wrong.")
+                    if entry.conflicts > 0 {
+                        Text("Another stored key file gives \(String(entry.conflicts)) of these keys a different value. When a package uses them, only the value that opens its track files is used.")
                             .font(.caption)
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
@@ -196,8 +190,7 @@ public struct ContentKeyStoreSheet: View {
                   modified: file.modified,
                   refusal: file.refusal,
                   salvagedKeys: file.salvagedKeyCount,
-                  conflicts: file.conflictingKeyIDs.subtracting(file.keysProvenRight).count,
-                  provenWrong: file.keysProvenWrong.count)
+                  conflicts: file.conflictingKeyIDs.count)
         }
     }
 

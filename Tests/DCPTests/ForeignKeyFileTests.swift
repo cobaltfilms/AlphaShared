@@ -30,7 +30,6 @@ final class ForeignKeyFileTests: XCTestCase {
         store = dir.appendingPathComponent("DCPKeys")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         DCPKeyBundle.keystoreDirectoryOverride = store
-        DCPContentKeyResolver.Verdicts.reset()
         registerAllFormats()
     }
 
@@ -496,45 +495,124 @@ final class ForeignKeyFileTests: XCTestCase {
         where url.pathExtension.lowercased() == "mxf" { try FileManager.default.removeItem(at: url) }
     }
 
-    /// L-1. The essence names the file with the wrong key: the reader returns
-    /// it, and the store list marks it (and the genuine copy) for the rest of
-    /// the session.
-    func testTheEssenceNamesTheFileHoldingTheWrongKey() throws {
+    /// Every key file the store lists, as the sheet shows it — to compare
+    /// before and after reading a package.
+    private func storeListing() -> [String] {
+        DCPKeyBundle.keystoreContents().map {
+            "\($0.url.lastPathComponent)|\($0.refusal ?? "")|\($0.conflictingKeyIDs.count)|\($0.salvagedKeyCount)"
+        }
+    }
+
+    /// L-1, as revised in round 2. When key files disagree and one value
+    /// opens the package's track file, the read says which file's value did
+    /// not — for this package, with no advice — and the store list is
+    /// unchanged (it states the disagreement, never which side is right).
+    func testARealDisagreementNamesTheValueThatDidNotOpenThisPackage() throws {
         let (package, genuine) = try writeEncryptedPackage()
         let foreignFile = try contradicting(genuine).saveToKeystore()
+        let before = storeListing()
         let read = try DCPPackageReader.read(packageURL: package)
-        XCTAssertEqual(read.keyFilesWithWrongKeys.map(\.lastPathComponent), [foreignFile.lastPathComponent])
-        let kids = Set(genuine.keys.compactMap { DCPKeyBundle.canonicalUUID($0.keyID) })
-        for file in DCPKeyBundle.keystoreContents() {
-            if file.url.lastPathComponent == foreignFile.lastPathComponent {
-                XCTAssertEqual(file.keysProvenWrong, kids)
-            } else {
-                XCTAssertEqual(file.keysProvenRight, kids, file.url.lastPathComponent)
-                XCTAssertTrue(file.keysProvenWrong.isEmpty)
+        XCTAssertEqual(read.keyFilesNotOpeningThisPackage.map(\.lastPathComponent), [foreignFile.lastPathComponent])
+        let disagreement = try XCTUnwrap(read.keyDisagreements.first)
+        XCTAssertEqual(read.keyDisagreements.count, genuine.keys.count)
+        XCTAssertFalse(disagreement.opening.isEmpty)
+        XCTAssertFalse(disagreement.opening.contains { $0.lastPathComponent == foreignFile.lastPathComponent })
+        XCTAssertEqual(storeListing(), before)
+        XCTAssertTrue(DCPKeyBundle.keystoreContents().allSatisfy { $0.conflictingKeyIDs.count == genuine.keys.count },
+                      "both stored files carry the same, neutral conflict note")
+    }
+
+    /// The error a reader raises when nothing opens a package: names the
+    /// package, blames no file, advises nothing.
+    private func assertNothingOpens(_ package: URL, count: Int, sparing files: [URL],
+                                    file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try DCPPackageReader.read(packageURL: package), file: file, line: line) { error in
+            guard case DCPPackageReader.ReadError.keysDoNotOpenPackage(let n, let name) = error else {
+                return XCTFail("expected keysDoNotOpenPackage, got \(error)", file: file, line: line)
+            }
+            XCTAssertEqual(n, count, file: file, line: line)
+            XCTAssertTrue(name.contains(package.lastPathComponent) && name.contains("CPL urn:uuid:"), name,
+                          file: file, line: line)
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains("nothing was changed"), message, file: file, line: line)
+            XCTAssertFalse(message.lowercased().contains("delete"), message, file: file, line: line)
+            for spared in files {
+                XCTAssertFalse(message.contains(spared.lastPathComponent), message, file: file, line: line)
             }
         }
     }
 
     /// L-1. A lone value is tested too when the essence can answer: a foreign
-    /// key left after the genuine file was deleted is not used. With no
-    /// essence to ask, a lone value is used as it always was.
-    func testALoneWrongValueIsNotUsedWhenThePackageCanTell() throws {
+    /// key left after the genuine file was deleted is not used — and the
+    /// file is not blamed. With no essence to ask, a lone value is used as
+    /// it always was.
+    func testALoneValueThatDoesNotOpenThePackageIsNotUsedAndNotBlamed() throws {
         let (package, genuine) = try writeEncryptedPackage()
         try removeGenuineCopies(beside: package)
         let foreignFile = try contradicting(genuine).saveToKeystore()
-        XCTAssertThrowsError(try DCPPackageReader.read(packageURL: package)) { error in
-            guard case DCPPackageReader.ReadError.wrongKeys(let count, let files) = error else {
-                return XCTFail("expected wrongKeys, got \(error)")
-            }
-            XCTAssertEqual(count, genuine.keys.count)
-            XCTAssertEqual(files.map(\.lastPathComponent), [foreignFile.lastPathComponent])
-        }
+        assertNothingOpens(package, count: genuine.keys.count, sparing: [foreignFile])
         let kid = UUID()
         let lone = DCPContentKeyResolver.resolve(needed: [kid], bundles: [DCPKeyBundle(
             packageName: "x", contentTitle: "", createdISO8601: "",
             keys: [.init(keyID: kid, keyHex: foreignHex, cplID: UUID(), assetID: UUID())])])
         XCTAssertEqual(lone.keys[kid], Self.hexData(foreignHex))
         XCTAssertEqual(lone.essenceUnavailable, [kid])
+    }
+
+    /// Round 2, N-1. The package handed to the operator is not
+    /// authenticated. A crafted one whose CPL reuses a title's public KeyId,
+    /// with essence under another key, must not turn the app against the
+    /// title's genuine key file — with or without the attacker's own key
+    /// beside it — nor change how the store looks.
+    func testACraftedPackageCannotTurnTheAppAgainstAGenuineKeyFile() throws {
+        let (crafted, craftedKeys) = try writeEncryptedPackage()
+        let attackerFile = try XCTUnwrap(try FileManager.default
+            .contentsOfDirectory(at: crafted.deletingLastPathComponent(), includingPropertiesForKeys: nil)
+            .first { $0.pathExtension == "dcpdig" })
+        try? FileManager.default.removeItem(at: store)
+        var genuine = craftedKeys                       // the same public KeyIds and CPL id…
+        genuine.packageName = "GenuineMaster_FTR-1_F_EN-XX_OV"
+        genuine.contentTitle = "GenuineMaster"
+        genuine.keys = craftedKeys.keys.map { var k = $0; k.keyHex = genuineHex; return k }   // …the master's key
+        let genuineFile = try genuine.saveToKeystore()
+        let before = storeListing()
+
+        // (a) No key shipped with it.
+        let aside = dir.appendingPathComponent("aside.bin")
+        try FileManager.default.moveItem(at: attackerFile, to: aside)
+        assertNothingOpens(crafted, count: craftedKeys.keys.count, sparing: [genuineFile])
+        XCTAssertEqual(storeListing(), before)
+
+        // (b) The attacker's key beside it: the crafted package opens with
+        // the attacker's key, the genuine file is only said not to open THIS
+        // package, and the store looks exactly as before.
+        try FileManager.default.moveItem(at: aside, to: attackerFile)
+        let read = try DCPPackageReader.read(packageURL: crafted)
+        XCTAssertEqual(read.keyFilesNotOpeningThisPackage.map(\.lastPathComponent), [genuineFile.lastPathComponent])
+        XCTAssertEqual(storeListing(), before)
+        XCTAssertTrue(DCPKeyBundle.keystoreContents().allSatisfy { $0.conflictingKeyIDs.isEmpty && $0.refusal == nil })
+    }
+
+    /// Round 2, N-4. No attacker: the genuine package and its keys, and one
+    /// flipped bit in the encrypted check value of a track file (a bad
+    /// copy). Nothing opens, no key file is blamed, nothing changes.
+    func testAFlippedBitInATrackFileBlamesNoKeyFile() throws {
+        let (package, genuine) = try writeEncryptedPackage()
+        XCTAssertNoThrow(try DCPPackageReader.read(packageURL: package))
+        let keyFiles = try FileManager.default.contentsOfDirectory(at: package.deletingLastPathComponent(),
+                                                                   includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "dcpdig" } + DCPKeyBundle.keystoreContents().map(\.url)
+        XCTAssertEqual(keyFiles.count, 2, "beside the package and in the store")
+        let before = storeListing()
+        let mxf = try XCTUnwrap(try FileManager.default.contentsOfDirectory(at: package, includingPropertiesForKeys: nil)
+            .first { $0.pathExtension.lowercased() == "mxf" })
+        var bytes = try Data(contentsOf: mxf)
+        let head = try XCTUnwrap(DCPEssenceDecryptor.firstEncryptedTripletHead(in: mxf))
+        let at = try XCTUnwrap(bytes.range(of: head.prefix(100))).lowerBound + 90
+        bytes[at] ^= 0x01
+        try bytes.write(to: mxf)
+        assertNothingOpens(package, count: genuine.keys.count, sparing: keyFiles)
+        XCTAssertEqual(storeListing(), before)
     }
 
     /// A one-triplet stand-in for a track file, its check value encrypted

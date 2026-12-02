@@ -23,9 +23,12 @@ public enum DCPPackageReader {
         /// its first `DCPEssenceDecryptor.defaultScanLimit` KLV items).
         /// `files` are the key files involved.
         case conflictingKeys(count: Int, files: [URL])
-        /// Every value at hand for `count` content keys was tested against the
-        /// package and none opens it. `files` hold those wrong values.
-        case wrongKeys(count: Int, files: [URL])
+        /// Every value at hand for `count` content keys was tested against
+        /// this package and none opens it. `package` names it (folder, CPL
+        /// ids). No key file is blamed: the package is not authenticated — a
+        /// crafted one, or one damaged bit in a track file, fails a genuine
+        /// key just the same — so nothing is changed and nothing is advised.
+        case keysDoNotOpenPackage(count: Int, package: String)
         case badXML(String)
 
         static func names(_ files: [URL]) -> String {
@@ -42,12 +45,22 @@ public enum DCPPackageReader {
                 return String(localized: "This DCP is encrypted and no content keys were found. Load its key file (.keys.json or an EasyDCP .dcpdig digest) to unlock it.")
             case .conflictingKeys(let count, let files):
                 return String(localized: "Key files disagree about \(String(count)) of this DCP's content keys, and the package could not settle it: its track files are missing, unreadable, or show no encrypted frame within their first 20,000 KLV items. Key files involved: \(Self.names(files)).")
-            case .wrongKeys(let count, let files):
-                return String(localized: "The key files found for \(String(count)) of this DCP's content keys hold values that do not open it, so they were not used. Delete them: \(Self.names(files)).")
+            case .keysDoNotOpenPackage(let count, let package):
+                return String(localized: "None of the key values found for \(String(count)) of this DCP's content keys opens it (\(package)). The package or its keys do not match — nothing was changed.")
             case .badXML(let m):
                 return String(localized: "The DCP metadata could not be parsed: \(m)")
             }
         }
+    }
+
+    /// One KeyId of a package the key files disagreed about, settled by the
+    /// package's own track file.
+    public struct KeyDisagreement: Sendable, Equatable {
+        public var keyID: UUID
+        /// Files whose value opened this package's track file.
+        public var opening: [URL]
+        /// Files whose value did not.
+        public var notOpening: [URL]
     }
 
     public struct ImportResult {
@@ -64,10 +77,18 @@ public enum DCPPackageReader {
         /// composition is Codable and persists into the project document;
         /// content keys must never be serialized there.
         public var contentKeys: [UUID: Data] = [:]
-        /// Key files (beside the package or in the keystore) whose value for
-        /// one of this package's KeyIds the essence showed to be wrong. The
-        /// right key was used; these are the files to offer for deletion.
-        public var keyFilesWithWrongKeys: [URL] = []
+        /// Where key files disagreed about one of this package's KeyIds and
+        /// one value opened its track file: which files held that value and
+        /// which held a value that did not. A fact about THIS package only —
+        /// it is not authenticated, so this is never a reason to delete a
+        /// file; show it beside the package's name and CPL id, if at all.
+        public var keyDisagreements: [KeyDisagreement] = []
+
+        /// Key files whose value did not open this package where another
+        /// value did (from `keyDisagreements`).
+        public var keyFilesNotOpeningThisPackage: [URL] {
+            Array(Set(keyDisagreements.flatMap(\.notOpening))).sorted { $0.path < $1.path }
+        }
 
         /// The key for a specific asset (nil for plaintext assets).
         public func contentKey(for asset: DCPAssetRef?) -> Data? {
@@ -126,7 +147,7 @@ public enum DCPPackageReader {
             .flatMap { [$0.picture, $0.sound, $0.subtitle] }
             .compactMap { $0?.keyID })
         var contentKeys: [UUID: Data] = [:]
-        var wrongKeyFiles: [URL] = []
+        var disagreements: [KeyDisagreement] = []
         if !neededKeyIDs.isEmpty {
             var sources = keyBundle.map { [DCPContentKeyResolver.Source(bundle: $0)] } ?? []
             sources += discoverKeySources(near: root)
@@ -135,12 +156,17 @@ public enum DCPPackageReader {
                 throw ReadError.conflictingKeys(count: resolution.conflicts.count,
                                                 files: resolution.filesInConflict.sorted { $0.path < $1.path })
             }
-            guard resolution.wrong.isEmpty else {
-                throw ReadError.wrongKeys(count: resolution.wrong.count,
-                                          files: resolution.filesWithWrongKeys.sorted { $0.path < $1.path })
+            guard resolution.noValueOpens.isEmpty else {
+                let cpls = compositions.map { "CPL urn:uuid:\($0.uuid.uuidString.lowercased())" }
+                throw ReadError.keysDoNotOpenPackage(count: resolution.noValueOpens.count,
+                                                     package: ([root.lastPathComponent] + cpls).joined(separator: ", "))
             }
             contentKeys = resolution.keys
-            wrongKeyFiles = resolution.filesWithWrongKeys.sorted { $0.path < $1.path }
+            disagreements = resolution.disagreements
+                .map { KeyDisagreement(keyID: $0.key,
+                                       opening: $0.value.opening.sorted { $0.path < $1.path },
+                                       notOpening: $0.value.notOpening.sorted { $0.path < $1.path }) }
+                .sorted { $0.keyID.uuidString < $1.keyID.uuidString }
             guard contentKeys.count == neededKeyIDs.count else { throw ReadError.encrypted }
         }
 
@@ -174,7 +200,7 @@ public enum DCPPackageReader {
         composition = compositions[0]
         return ImportResult(composition: composition, compositions: compositions,
                             tracks: tracks, contentKeys: contentKeys,
-                            keyFilesWithWrongKeys: wrongKeyFiles)
+                            keyDisagreements: disagreements)
     }
 
     /// Key bundles that plausibly cover this package: sibling `.keys.json` /
@@ -186,8 +212,8 @@ public enum DCPPackageReader {
 
     /// The same key files as `discoverKeyBundles`, each with its URL, plus
     /// the keys salvaged from keystore files the reader refuses (used only
-    /// where the essence confirms them) — what `DCPContentKeyResolver` needs
-    /// to name the file holding a wrong key.
+    /// where the essence confirms them) — so a resolution can say which file's
+    /// value opened this package and which did not.
     public static func discoverKeySources(near root: URL) -> [DCPContentKeyResolver.Source] {
         siblingKeyBundles(near: root).map { DCPContentKeyResolver.Source(bundle: $0.bundle, url: $0.url) }
             + DCPContentKeyResolver.keystoreSources()

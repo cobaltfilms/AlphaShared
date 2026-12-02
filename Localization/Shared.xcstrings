@@ -22645,6 +22645,86 @@
         }
       }
     },
+    "Another stored key file gives %@ of these keys a different value. When a package uses them, only the value that opens its track files is used.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un autre fichier de clés enregistré donne une valeur différente à %1$@ de ces clés. Quand un paquet les utilise, seule la valeur qui ouvre ses fichiers de piste est utilisée."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine andere gespeicherte Schlüsseldatei gibt %1$@ dieser Schlüssel einen anderen Wert. Verwendet ein Paket sie, wird nur der Wert benutzt, der seine Spurdateien öffnet."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Een ander opgeslagen sleutelbestand geeft %1$@ van deze sleutels een andere waarde. Gebruikt een pakket ze, dan wordt alleen de waarde gebruikt die de trackbestanden opent."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otro archivo de claves guardado da un valor distinto a %1$@ de estas claves. Cuando un paquete las usa, solo se usa el valor que abre sus archivos de pista."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Outro ficheiro de chaves guardado dá um valor diferente a %1$@ destas chaves. Quando um pacote as usa, só é usado o valor que abre os seus ficheiros de pista."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un altro file di chiavi memorizzato assegna un valore diverso a %1$@ di queste chiavi. Quando un pacchetto le usa, viene usato solo il valore che apre i suoi file di traccia."
+          }
+        }
+      }
+    },
+    "None of the key values found for %@ of this DCP's content keys opens it (%@). The package or its keys do not match — nothing was changed.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aucune des valeurs de clé trouvées pour %1$@ clé(s) de contenu de ce DCP ne l'ouvre (%2$@). Le paquet ou ses clés ne correspondent pas — rien n'a été modifié."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keiner der für %1$@ Inhaltsschlüssel dieses DCP gefundenen Schlüsselwerte öffnet es (%2$@). Paket und Schlüssel passen nicht zusammen — es wurde nichts geändert."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geen van de sleutelwaarden die voor %1$@ contentsleutel(s) van deze DCP zijn gevonden, opent hem (%2$@). Het pakket en de sleutels passen niet bij elkaar — er is niets gewijzigd."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ninguno de los valores de clave encontrados para %1$@ clave(s) de contenido de este DCP lo abre (%2$@). El paquete o sus claves no coinciden: no se ha modificado nada."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nenhum dos valores de chave encontrados para %1$@ chave(s) de conteúdo deste DCP o abre (%2$@). O pacote ou as suas chaves não correspondem — nada foi alterado."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nessuno dei valori di chiave trovati per %1$@ chiave/i di contenuto di questo DCP lo apre (%2$@). Il pacchetto o le sue chiavi non corrispondono — non è stato modificato nulla."
+          }
+        }
+      }
+    },
     "Its keys are used only where a package's own essence confirms them.": {
       "localizations": {
         "fr": {
@@ -22725,86 +22805,6 @@
         }
       }
     },
-    "Opening the package showed %@ of these keys to be wrong. This file can be deleted.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "L'ouverture du paquet a montré que %1$@ de ces clés sont fausses. Ce fichier peut être supprimé."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Beim Öffnen des Pakets haben sich %1$@ dieser Schlüssel als falsch erwiesen. Diese Datei kann gelöscht werden."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bij het openen van het pakket bleken %1$@ van deze sleutels onjuist. Dit bestand kan worden verwijderd."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Al abrir el paquete, %1$@ de estas claves resultaron incorrectas. Este archivo se puede eliminar."
-          }
-        },
-        "pt": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ao abrir o pacote, %1$@ destas chaves revelaram-se erradas. Este ficheiro pode ser eliminado."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All'apertura del pacchetto %1$@ di queste chiavi sono risultate errate. Questo file può essere eliminato."
-          }
-        }
-      }
-    },
-    "Another stored key file gives %@ of these keys a different value. Opening the package shows which file is wrong.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Un autre fichier de clés enregistré donne une valeur différente à %1$@ de ces clés. L'ouverture du paquet montre quel fichier est faux."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Eine andere gespeicherte Schlüsseldatei gibt %1$@ dieser Schlüssel einen anderen Wert. Beim Öffnen des Pakets zeigt sich, welche Datei falsch ist."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Een ander opgeslagen sleutelbestand geeft %1$@ van deze sleutels een andere waarde. Bij het openen van het pakket blijkt welk bestand onjuist is."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Otro archivo de claves guardado da un valor distinto a %1$@ de estas claves. Al abrir el paquete se ve qué archivo es incorrecto."
-          }
-        },
-        "pt": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Outro ficheiro de chaves guardado dá um valor diferente a %1$@ destas chaves. Ao abrir o pacote vê-se qual ficheiro está errado."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Un altro file di chiavi memorizzato assegna un valore diverso a %1$@ di queste chiavi. All'apertura del pacchetto si vede quale file è errato."
-          }
-        }
-      }
-    },
     "Key files disagree about %@ of this DCP's content keys, and the package could not settle it: its track files are missing, unreadable, or show no encrypted frame within their first 20,000 KLV items. Key files involved: %@.": {
       "localizations": {
         "fr": {
@@ -22841,46 +22841,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Alcuni file di chiavi non concordano su %1$@ chiave/i di contenuto di questo DCP, e il pacchetto non ha permesso di deciderlo: i suoi file di traccia mancano, sono illeggibili o non mostrano alcun fotogramma cifrato nei primi 20.000 elementi KLV. File di chiavi coinvolti: %2$@."
-          }
-        }
-      }
-    },
-    "The key files found for %@ of this DCP's content keys hold values that do not open it, so they were not used. Delete them: %@.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les fichiers de clés trouvés pour %1$@ clé(s) de contenu de ce DCP contiennent des valeurs qui ne l'ouvrent pas ; elles n'ont pas été utilisées. Supprimez-les : %2$@."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Die für %1$@ Inhaltsschlüssel dieses DCP gefundenen Schlüsseldateien enthalten Werte, die es nicht öffnen; sie wurden nicht verwendet. Löschen Sie sie: %2$@."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "De sleutelbestanden die voor %1$@ contentsleutel(s) van deze DCP zijn gevonden, bevatten waarden die hem niet openen; ze zijn niet gebruikt. Verwijder ze: %2$@."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Los archivos de claves encontrados para %1$@ clave(s) de contenido de este DCP contienen valores que no lo abren, así que no se han usado. Elimínelos: %2$@."
-          }
-        },
-        "pt": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Os ficheiros de chaves encontrados para %1$@ chave(s) de conteúdo deste DCP contêm valores que não o abrem, por isso não foram usados. Elimine-os: %2$@."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "I file di chiavi trovati per %1$@ chiave/i di contenuto di questo DCP contengono valori che non lo aprono, quindi non sono stati usati. Li elimini: %2$@."
           }
         }
       }

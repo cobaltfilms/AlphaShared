@@ -15,11 +15,21 @@ import AlphaSubDCPPlayback
 // Now every value at hand is tested against the package itself whenever the
 // package can answer: AS-DCP encrypts a known check value ahead of every
 // frame, and only the right key decrypts it. That holds for a lone value too —
-// a foreign key left after the genuine file was deleted is not used if the
-// essence says it is wrong. When the essence cannot answer (track file
+// a foreign key left after the genuine file was deleted is not used if it
+// does not open the package. When the essence cannot answer (track file
 // missing, unreadable, or no encrypted triplet within its first
 // `DCPEssenceDecryptor.defaultScanLimit` KLV items), one value is used as
 // before and several are reported as a conflict — never picked by order.
+//
+// What the essence can and cannot say (review of M-1, round 2): a package is
+// not authenticated, so "this value does not open this package" is a fact
+// about that package only. A crafted package reusing a title's public KeyId
+// with essence under another key makes the genuine value fail; so does one
+// flipped bit in a track file. Nothing here therefore calls a key file wrong
+// in general or advises deleting it, and nothing is remembered across reads:
+// a file is named as not opening a package only when ANOTHER value opened the
+// same track file, and only in that read's result, beside the package it is
+// about.
 
 public enum DCPContentKeyResolver {
 
@@ -37,7 +47,8 @@ public enum DCPContentKeyResolver {
     public struct Source: Sendable {
         public var candidates: [Candidate]
         /// The key file, when there is one — named back to the caller when
-        /// the essence shows its value wrong or it takes part in a conflict.
+        /// its value does not open a package another value opens, or when it
+        /// takes part in a conflict — in that read's result only.
         public var url: URL?
         /// False for keys salvaged from a file the reader refuses (one
         /// poisoned before the fix): they are used only where the essence
@@ -57,6 +68,15 @@ public enum DCPContentKeyResolver {
         }
     }
 
+    /// Which key files' values opened a package's track file for one KeyId,
+    /// and which did not — while the other did. Says nothing about the files
+    /// for any other package.
+    public struct Disagreement: Sendable, Equatable {
+        public var opening: Set<URL> = []
+        public var notOpening: Set<URL> = []
+        public init() {}
+    }
+
     public struct Resolution: Sendable, Equatable {
         /// One AES key per KeyId that could be settled.
         public var keys: [UUID: Data] = [:]
@@ -64,8 +84,9 @@ public enum DCPContentKeyResolver {
         /// settle. They have no entry in `keys`.
         public var conflicts: Set<UUID> = []
         /// KeyIds whose every value at hand was tested against the essence
-        /// and failed. They have no entry in `keys`.
-        public var wrong: Set<UUID> = []
+        /// and none opened it: the package or its keys do not match. No file
+        /// is blamed. They have no entry in `keys`.
+        public var noValueOpens: Set<UUID> = []
         /// KeyIds the key files disagreed about that the essence settled.
         public var settledByEssence: Set<UUID> = []
         /// KeyIds no key file holds.
@@ -73,9 +94,10 @@ public enum DCPContentKeyResolver {
         /// KeyIds whose essence could not answer — no track file, unreadable,
         /// or no encrypted triplet within the scan limit.
         public var essenceUnavailable: Set<UUID> = []
-        /// Key files holding a value the essence showed to be wrong: the files
-        /// to delete.
-        public var filesWithWrongKeys: Set<URL> = []
+        /// For KeyIds the key files disagreed about where one value opened the
+        /// package's track file: the files holding that value and the files
+        /// holding a value that did not. About this package only.
+        public var disagreements: [UUID: Disagreement] = [:]
         /// Key files taking part in a conflict left unsettled.
         public var filesInConflict: Set<URL> = []
 
@@ -120,7 +142,6 @@ public enum DCPContentKeyResolver {
                 guard let h = head(url),
                       let answer = DCPEssenceDecryptor.checkValueMatches(tripletHead: h, key: value)
                 else { continue }
-                Verdicts.record(keyID: kid, value: value, opens: answer)
                 return answer
             }
             return nil
@@ -135,12 +156,17 @@ public enum DCPContentKeyResolver {
             }
             let verdicts = values.map { test(kid, $0.data) }
             let opening = values.indices.filter { verdicts[$0] == true }
-            for i in values.indices where verdicts[i] == false {
-                result.filesWithWrongKeys.formUnion(values[i].files)
-            }
             if opening.count == 1 {
                 result.keys[kid] = values[opening[0]].data
-                if values.count > 1 { result.settledByEssence.insert(kid) }
+                if values.count > 1 {
+                    result.settledByEssence.insert(kid)
+                    var disagreement = Disagreement()
+                    disagreement.opening = values[opening[0]].files
+                    for i in values.indices where verdicts[i] == false {
+                        disagreement.notOpening.formUnion(values[i].files)
+                    }
+                    result.disagreements[kid] = disagreement
+                }
                 continue
             }
             if opening.count > 1 {
@@ -150,7 +176,7 @@ public enum DCPContentKeyResolver {
             }
             let untested = values.indices.filter { verdicts[$0] == nil }
             if untested.isEmpty {
-                result.wrong.insert(kid)
+                result.noValueOpens.insert(kid)
                 continue
             }
             // The essence could not answer: one trusted value is used as it
@@ -227,34 +253,6 @@ public enum DCPContentKeyResolver {
                   let value = DCPKeyBundle.hexToData(key.keyHex.trimmingCharacters(in: .whitespacesAndNewlines)),
                   value.count == 16 else { return nil }
             return Candidate(keyID: kid, value: value)
-        }
-    }
-
-    // MARK: What the essence said, this session
-
-    /// The essence's verdicts on (KeyId, value) pairs, kept for the rest of
-    /// the session so the key store list can say which file the package
-    /// showed to be wrong. In memory only: nothing about keys is persisted.
-    public enum Verdicts {
-        private static let lock = NSLock()
-        nonisolated(unsafe) private static var opens: [UUID: [Data: Bool]] = [:]
-
-        static func record(keyID: UUID, value: Data, opens answer: Bool) {
-            lock.lock(); defer { lock.unlock() }
-            opens[keyID, default: [:]][value] = answer
-        }
-
-        /// true when the value opened its package, false when it did not, nil
-        /// when it has not been tested this session.
-        public static func verdict(keyID: UUID, value: Data) -> Bool? {
-            lock.lock(); defer { lock.unlock() }
-            return opens[keyID]?[value]
-        }
-
-        /// Forgets every verdict (tests).
-        public static func reset() {
-            lock.lock(); defer { lock.unlock() }
-            opens = [:]
         }
     }
 }
