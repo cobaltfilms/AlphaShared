@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <vector>
 #include <list>
+#include <exception>
+#include <new>
 
 using namespace ASDCP;
 
@@ -320,6 +322,28 @@ static bool attach_mca_labels(MXF::OP1aHeader &header, const char *mcaConfig,
     return copy_out_xml(xml, xmlOut, xmlCap, errOut, errCap);
 }
 
+// A C++ exception must not cross into Swift: one that escapes an
+// `extern "C"` function ends the app in std::terminate. asdcplib, the
+// standard library and the allocations here can all throw — std::bad_alloc
+// for a size a crafted file states — so every entry point below runs its body
+// through this, and a throw becomes the entry point's ordinary failure with
+// errOut filled (security review 2026-12-02, L-1). On the 64-bit Objective-C
+// runtime `catch (...)` also catches an NSException.
+template <typename Body>
+static int guarded(char *errOut, int errCap, int failure, Body &&body) noexcept
+{
+    try {
+        return body();
+    } catch (const std::bad_alloc &) {
+        if (errOut && errCap > 0) snprintf(errOut, (size_t)errCap, "out of memory");
+    } catch (const std::exception &e) {
+        if (errOut && errCap > 0) snprintf(errOut, (size_t)errCap, "internal error: %s", e.what());
+    } catch (...) {
+        if (errOut && errCap > 0) snprintf(errOut, (size_t)errCap, "internal error");
+    }
+    return failure;
+}
+
 static void fill_error(char *errOut, int errCap, const char *what, const Kumu::Result_t &r)
 {
     if (errOut && errCap > 0) {
@@ -460,7 +484,9 @@ static bool setup_decrypt(ReaderT &reader, const char *sourceKeyHex,
 }
 
 extern "C"
-int asdcpb_random_key_hex(char *keyHexOut, int cap) {
+int asdcpb_random_key_hex(char *keyHexOut, int cap)
+{
+    return guarded(nullptr, 0, 1, [&]() -> int {
     if (!keyHexOut || cap < 33) return 1;
     byte_t key[16];
     Kumu::FortunaRNG rng;
@@ -468,12 +494,14 @@ int asdcpb_random_key_hex(char *keyHexOut, int cap) {
     for (int i = 0; i < 16; ++i) snprintf(keyHexOut + i*2, 3, "%02x", key[i]);
     keyHexOut[32] = 0;
     return 0;
+    });
 }
 
 int asdcpb_read_timed_text_namespace(const char *inPath,
                                      char *nsOut, int nsCap,
                                      char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath || !nsOut || nsCap < 1) return 1;
     Kumu::FileReaderFactory factory;
     TimedText::MXFReader reader(factory);
@@ -484,12 +512,14 @@ int asdcpb_read_timed_text_namespace(const char *inPath,
     if (ASDCP_FAILURE(result)) { fill_error(errOut, errCap, "FillTimedTextDescriptor", result); return 1; }
     snprintf(nsOut, (size_t)nsCap, "%s", desc.NamespaceName.c_str());
     return 0;
+    });
 }
 
 int asdcpb_read_mxf_asset_uuid(const char *inPath,
                                char *uuidOut, int uuidCap,
                                char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath || !uuidOut || uuidCap < 37) return 1;
     Kumu::FileReaderFactory factory;
     // Any essence type will do; TimedText covers subtitle MXFs.
@@ -527,12 +557,14 @@ int asdcpb_read_mxf_asset_uuid(const char *inPath,
         snprintf(uuidOut, (size_t)uuidCap, "%s", hex.c_str());
     }
     return 0;
+    });
 }
 
 int asdcpb_read_timed_text(const char *inPath,
                            char *xmlOut, int xmlCap,
                            char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath || !xmlOut || xmlCap < 1) return 1;
     Kumu::FileReaderFactory factory;
     TimedText::MXFReader reader(factory);
@@ -548,6 +580,7 @@ int asdcpb_read_timed_text(const char *inPath,
     if (ASDCP_FAILURE(result)) { fill_error(errOut, errCap, "ReadTimedTextResource", result); return 1; }
     snprintf(xmlOut, (size_t)xmlCap, "%s", xml.c_str());
     return 0;
+    });
 }
 
 int asdcpb_extract_timed_text_resources(const char *inPath,
@@ -555,6 +588,7 @@ int asdcpb_extract_timed_text_resources(const char *inPath,
                                         const char *outDir,
                                         char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath || !uuidsCSV || !outDir) return 1;
     auto fail = [&](const std::string &msg) {
         if (errOut && errCap > 0) snprintf(errOut, (size_t)errCap, "%s", msg.c_str());
@@ -594,6 +628,7 @@ int asdcpb_extract_timed_text_resources(const char *inPath,
         if (written != buffer.Size()) return fail("short write " + path);
     }
     return 0;
+    });
 }
 
 int asdcpb_write_timed_text(const char *xmlUTF8,
@@ -604,6 +639,7 @@ int asdcpb_write_timed_text(const char *xmlUTF8,
                             const ASDCPBCrypto *crypto,
                             char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!xmlUTF8 || !outPath) return 1;
 
     TimedText::TimedTextDescriptor descriptor;
@@ -675,6 +711,7 @@ int asdcpb_write_timed_text(const char *xmlUTF8,
     delete enc; delete hmac;
     if (ASDCP_FAILURE(result)) { fill_error(errOut, errCap, "Finalize", result); return 1; }
     return 0;
+    });
 }
 
 // The ST 429-2 Annex A ChannelAssignment for a channel count, used only when
@@ -728,6 +765,7 @@ int asdcpb_write_pcm_silence(const char *outPath,
                              char *mcaXmlOut, int mcaXmlCap,
                              char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!outPath || channels < 1) return 1;
     // No source to relay from: a generated silent track is labelled only if
     // its width has a standard bed.
@@ -799,6 +837,7 @@ int asdcpb_write_pcm_silence(const char *outPath,
     delete enc; delete hmac;
     if (ASDCP_FAILURE(result)) { fill_error(errOut, errCap, "Finalize", result); return 1; }
     return 0;
+    });
 }
 
 // ChannelFormat only exists on the PCM descriptor; the picture path must
@@ -1181,6 +1220,7 @@ int asdcpb_probe_wav(const char *inPath,
                      int *formatTagOut, long long *framesOut,
                      char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath) return 1;
     WavSource w;
     unsigned int formatTag = 0;
@@ -1195,6 +1235,7 @@ int asdcpb_probe_wav(const char *inPath,
     if (formatTagOut)  *formatTagOut = (int)formatTag;
     if (framesOut)     *framesOut = w.frameCount;
     return 0;
+    });
 }
 
 int asdcpb_write_pcm_routed(const char *outPath,
@@ -1212,6 +1253,7 @@ int asdcpb_write_pcm_routed(const char *outPath,
                             ASDCPBProgress progress, void *progressCtx,
                             char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!outPath || !channels || channelCount < 1 || durationFrames < 1) {
         if (errOut && errCap > 0) snprintf(errOut, (size_t)errCap, "nothing to write");
         return 1;
@@ -1413,6 +1455,7 @@ int asdcpb_write_pcm_routed(const char *outPath,
     delete enc; delete hmac; cleanup();
     if (ASDCP_FAILURE(result)) { fill_error(errOut, errCap, "Finalize", result); return 1; }
     return 0;
+    });
 }
 
 // MARK: - Bounds on a PCM descriptor read from a file
@@ -1460,6 +1503,7 @@ int asdcpb_read_pcm_frame(const char *inPath,
                           unsigned char *out, int outCap, int *bytesOut,
                           char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath || !out || outCap < 1) return 1;
     Kumu::FileReaderFactory factory;
     PCM::MXFReader reader(factory);
@@ -1489,6 +1533,7 @@ int asdcpb_read_pcm_frame(const char *inPath,
     memcpy(out, frame.RoData(), frame.Size());
     if (bytesOut) *bytesOut = (int)frame.Size();
     return 0;
+    });
 }
 
 int asdcpb_probe_pcm(const char *inPath,
@@ -1496,6 +1541,7 @@ int asdcpb_probe_pcm(const char *inPath,
                      long long *samplesOut,
                      char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath) return 1;
     Kumu::FileReaderFactory factory;
     PCM::MXFReader reader(factory);
@@ -1515,12 +1561,14 @@ int asdcpb_probe_pcm(const char *inPath,
         *samplesOut = (long long)(seconds * d.AudioSamplingRate.Quotient());
     }
     return 0;
+    });
 }
 
 int asdcpb_read_mca_labels(const char *inPath,
                            char *xmlOut, int xmlCap,
                            char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath) return 1;
     if (xmlOut && xmlCap > 0) xmlOut[0] = 0;
 
@@ -1543,11 +1591,13 @@ int asdcpb_read_mca_labels(const char *inPath,
     }
     if (!any) return 2;                       // no labels to mirror, not an error
     return copy_out_xml(xml, xmlOut, xmlCap, errOut, errCap) ? 0 : 1;
+    });
 }
 
 int asdcpb_mca_mirror_of_populated_descriptors(char *xmlOut, int xmlCap,
                                                char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     const Dictionary *dict = &DefaultSMPTEDict();
     std::string xml;
 
@@ -1584,6 +1634,7 @@ int asdcpb_mca_mirror_of_populated_descriptors(char *xmlOut, int xmlCap,
     append_mca_element(xml, &ch, "AudioChannelLabelSubDescriptor");
 
     return copy_out_xml(xml, xmlOut, xmlCap, errOut, errCap) ? 0 : 1;
+    });
 }
 
 // MARK: - Widening a sound container to the RDD 52 Table 3 layout
@@ -1600,6 +1651,7 @@ int asdcpb_relay_pcm_channels(const char *inPath,
                               ASDCPBProgress progress, void *progressCtx,
                               char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath || !outPath || targetChannels < 1) return 1;
 
     Kumu::FileReaderFactory factory;
@@ -1747,6 +1799,7 @@ int asdcpb_relay_pcm_channels(const char *inPath,
     delete enc; delete hmac; delete dec; delete readHMAC;
     if (ASDCP_FAILURE(result)) { fill_error(errOut, errCap, "Finalize", result); return 1; }
     return 0;
+    });
 }
 
 int asdcpb_rewrap_mxf(const char *inPath,
@@ -1761,6 +1814,7 @@ int asdcpb_rewrap_mxf(const char *inPath,
                       ASDCPBProgress progress, void *progressCtx,
                       char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath || !outPath) return 1;
     byte_t uuid[Kumu::UUID_Length];
     if (!decode_uuid(newAssetUUID, uuid)) {
@@ -1843,6 +1897,7 @@ int asdcpb_rewrap_mxf(const char *inPath,
             snprintf(errOut, (size_t)errCap, "unsupported essence type %d for rewrap", (int)type);
         return 1;
     }
+    });
 }
 
 // MARK: - Authoring a picture track file from JPEG2000 codestreams
@@ -1945,6 +2000,7 @@ int asdcpb_write_jp2k(const char *manifestPath,
                       ASDCPBProgress progress, void *progressCtx,
                       char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!manifestPath || !outPath) return 1;
     if (info.editRateNum <= 0 || info.editRateDen <= 0) {
         if (errOut && errCap > 0) snprintf(errOut, (size_t)errCap, "bad edit rate");
@@ -2022,6 +2078,7 @@ int asdcpb_write_jp2k(const char *manifestPath,
     delete enc; delete hmac;
     if (ASDCP_FAILURE(result)) { fill_error(errOut, errCap, "Finalize", result); return 1; }
     return 0;
+    });
 }
 
 // MARK: - Immersive audio
@@ -2034,6 +2091,7 @@ int asdcpb_write_jp2k(const char *manifestPath,
 
 int asdcpb_essence_kind(const char *inPath, char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, ASDCPBEssenceUnknown, [&]() -> int {
     if (!inPath) return ASDCPBEssenceUnknown;
     Kumu::FileReaderFactory factory;
     EssenceType_t type = ESS_UNKNOWN;
@@ -2067,12 +2125,14 @@ int asdcpb_essence_kind(const char *inPath, char *errOut, int errCap)
     default:
         return ASDCPBEssenceUnknown;
     }
+    });
 }
 
 int asdcpb_probe_atmos(const char *inPath,
                        ASDCPBAtmosInfo *infoOut,
                        char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath || !infoOut) return 1;
     memset(infoOut, 0, sizeof(*infoOut));
     infoOut->maxChannelCount = -1;
@@ -2106,12 +2166,14 @@ int asdcpb_probe_atmos(const char *inPath,
     atmosID.EncodeHex(idBuffer, (ui32_t)sizeof(idBuffer));
     snprintf(infoOut->atmosID, sizeof(infoOut->atmosID), "%s", idBuffer);
     return 0;
+    });
 }
 
 int asdcpb_probe_iab(const char *inPath,
                      ASDCPBIABInfo *infoOut,
                      char *errOut, int errCap)
 {
+    return guarded(errOut, errCap, 1, [&]() -> int {
     if (!inPath || !infoOut) return 1;
     memset(infoOut, 0, sizeof(*infoOut));
 
@@ -2157,4 +2219,5 @@ int asdcpb_probe_iab(const char *inPath,
         }
     }
     return 0;
+    });
 }
