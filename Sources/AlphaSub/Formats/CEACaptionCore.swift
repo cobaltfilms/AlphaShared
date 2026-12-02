@@ -105,10 +105,15 @@ public enum CDP {
             var field = false
             if tc.frameRate.nominalFPS > 30 { field = frames % 2 == 1; frames /= 2 }
             b.append(0x71)
-            b.append(0xC0 | UInt8((c.h / 10) << 4) | UInt8(c.h % 10))
-            b.append(0x80 | UInt8((c.m / 10) << 4) | UInt8(c.m % 10))
-            b.append((field ? 0x80 : 0) | UInt8((c.s / 10) << 4) | UInt8(c.s % 10))
-            b.append((tc.frameRate.isDropFrame ? 0x80 : 0) | 0x40 | UInt8((frames / 10) << 4) | UInt8(frames % 10))
+            // The time is a cue's, which an imported file chose: 200 hours
+            // overflowed UInt8 and a negative time trapped the conversion
+            // (security review 2026-12-02, L-1). The field holds a 24-hour
+            // clock, so hours wrap like one.
+            func bcd(_ v: Int) -> UInt8 { let v = ((v % 100) + 100) % 100; return UInt8(v / 10) << 4 | UInt8(v % 10) }
+            b.append(0xC0 | bcd(((c.h % 24) + 24) % 24))
+            b.append(0x80 | bcd(c.m))
+            b.append((field ? 0x80 : 0) | bcd(c.s))
+            b.append((tc.frameRate.isDropFrame ? 0x80 : 0) | 0x40 | bcd(frames))
         }
         b.append(0x72)
         b.append(0xE0 | UInt8(triplets.count & 0x1F))

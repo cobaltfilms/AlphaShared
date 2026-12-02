@@ -21,9 +21,26 @@ public enum CEACaptionEncoder {
         public var triplets: [CCTriplet]
     }
 
-    public enum EncodeError: Error {
+    public enum EncodeError: LocalizedError {
         case unsupportedFrameRate(FrameRate)
+        /// The captions span more than `maxSpanHours`.
+        case spanTooLong(hours: Int)
+
+        public var errorDescription: String? {
+            switch self {
+            case .unsupportedFrameRate(let rate):
+                return String(localized: "Captions cannot be encoded at \(rate.label).")
+            case .spanTooLong(let hours):
+                return String(localized: "The captions span \(hours) hours; at most \(CEACaptionEncoder.maxSpanHours) can be encoded.")
+            }
+        }
     }
+
+    /// The longest stretch, first caption byte to last, encoded. One record
+    /// is built per frame in between, and a cue an imported file placed at
+    /// hour 99 999 999 999 asked for 16 petabytes (security review
+    /// 2026-12-02, L-1). A day is more than any programme.
+    public static let maxSpanHours = 24
 
     // MARK: Public
 
@@ -44,6 +61,10 @@ public enum CEACaptionEncoder {
 
         let frameNumbers = Set(pairs608.keys).union(pairs708.keys.map { $0 / k })
         guard let lo = frameNumbers.min(), let hi = frameNumbers.max() else { return [] }
+        let maxSpan = maxSpanHours * 3600 * rate.nominalFPS
+        guard hi - lo < maxSpan else {
+            throw EncodeError.spanTooLong(hours: (hi - lo) / (3600 * rate.nominalFPS))
+        }
         var out: [Frame] = []
         out.reserveCapacity(hi - lo + 1)
         for f in lo...hi {

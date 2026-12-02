@@ -66,8 +66,20 @@ public enum MXFCaptionCarriage {
             for k in 0..<n { length = length << 8 | Int(d[p + k]) }
             p += n
         }
-        guard length >= 0, p + length <= d.count else { return nil }
+        // `length <= d.count - p`, not `p + length <= d.count`: an eight-byte
+        // BER length of Int.max overflowed the sum (security review
+        // 2026-12-02, L-1).
+        guard length >= 0, length <= d.count - p else { return nil }
         return KLV(key: [UInt8](d[i..<(i + 16)]), start: i, valueStart: p, length: length)
+    }
+
+    /// An index segment's IndexStartPosition or IndexDuration (MXF Position
+    /// and Length, both Int64). Clamped to 0...2^40 — no file has a trillion
+    /// edit units — so that sums with entry numbers cannot overflow, which
+    /// `Int(UInt64)` and the sums did on a crafted value (L-1).
+    private static func indexPosition(_ v: [UInt8]) -> Int {
+        guard v.count >= 8 else { return 0 }
+        return Int(min(max(Int64(bitPattern: MP4Bytes.u64(v, 0)), 0), 1 << 40))
     }
 
     private static func ber4(_ n: Int) -> [UInt8] { [0x83, UInt8((n >> 16) & 0xFF), UInt8((n >> 8) & 0xFF), UInt8(n & 0xFF)] }
@@ -395,6 +407,9 @@ public enum MXFCaptionCarriage {
         let d = try Data(contentsOf: source, options: .alwaysMapped)
         let parts = try scan(d)
         guard parts.contains(where: { $0.pack.bodySID != 0 }) else { throw MXFError.malformed("no essence") }
+        // KAG fill is allocated up to one KAG long; a stated KAG of 2^32 was
+        // a 4 GB fill per partition (L-1). Real files use 1 to 4096.
+        guard parts.allSatisfy({ $0.pack.kag <= 1 << 20 }) else { throw MXFError.unsupported("a KAG over 1 MB") }
         let unitPositions = originalUnits(parts)
         guard !unitPositions.isEmpty else { throw MXFError.unsupported("no content packages") }
         // An index that counts more edit units than there are content packages means
@@ -403,8 +418,8 @@ public enum MXFCaptionCarriage {
         for p in parts {
             for k in p.klvs {
                 guard case .index = kind(k.key), let set = MXFSet(d, k), let n = set.prop(0x3F0D), n.count == 8 else { continue }
-                let startPosition = set.prop(0x3F0C).map { Int(MP4Bytes.u64($0, 0)) } ?? 0
-                indexedUnits = max(indexedUnits, startPosition + Int(MP4Bytes.u64(n, 0)))
+                let startPosition = set.prop(0x3F0C).map(indexPosition) ?? 0
+                indexedUnits = max(indexedUnits, startPosition + indexPosition(n))
             }
         }
         if indexedUnits > unitPositions.count { throw MXFError.unsupported("clip-wrapped essence") }
@@ -481,7 +496,9 @@ public enum MXFCaptionCarriage {
 
     private static func offset(_ u: UnitPosition, first: UnitPosition, _ c: IndexConvention) -> UInt64 {
         switch c {
-        case .fromFirstElement: return u.element - first.element
+        // Positions restart per BodySID, so a crafted second stream can sit
+        // before the first unit: the UInt64 difference trapped (L-1).
+        case .fromFirstElement: return u.element >= first.element ? u.element - first.element : 0
         case .fillStart: return u.fill
         case .elementAbsolute: return u.element
         }
@@ -518,8 +535,10 @@ public enum MXFCaptionCarriage {
             for k in p.klvs {
                 guard case .index = kind(k.key), let set = MXFSet(d, k), let array = set.prop(0x3F0A), array.count >= 8 else { continue }
                 let count = Int(MP4Bytes.u32(array, 0)), stride = Int(MP4Bytes.u32(array, 4))
-                let startPosition = set.prop(0x3F0C).map { Int(MP4Bytes.u64($0, 0)) } ?? 0
-                guard stride >= 11, array.count >= 8 + count * stride else { continue }
+                let startPosition = set.prop(0x3F0C).map(indexPosition) ?? 0
+                // count × stride can pass Int.max when both are near 2^32 (L-1).
+                let (bytes, overflow) = count.multipliedReportingOverflow(by: stride)
+                guard stride >= 11, !overflow, array.count - 8 >= bytes else { continue }
                 for e in 0..<count { entries.append((startPosition + e, MP4Bytes.u64(array, 8 + e * stride + 3))) }
             }
         }
@@ -728,7 +747,7 @@ public enum MXFCaptionCarriage {
             i += 4 + n
         }
         guard let first = units.first else { return raw }
-        let startPosition = props.first { $0.tag == 0x3F0C }.map { Int(MP4Bytes.u64($0.value, 0)) } ?? 0
+        let startPosition = props.first { $0.tag == 0x3F0C }.map { indexPosition($0.value) } ?? 0
         for k in props.indices {
             switch props[k].tag {
             case 0x3F05 where MP4Bytes.u32(props[k].value, 0) != 0:
@@ -741,7 +760,12 @@ public enum MXFCaptionCarriage {
                 var v = props[k].value
                 guard v.count >= 8 else { break }
                 let count = Int(MP4Bytes.u32(v, 0)), stride = Int(MP4Bytes.u32(v, 4))
-                for e in 0..<count where 8 + e * stride + 11 <= v.count {
+                // Only the entries present: looping to the stated count with
+                // a bounds `where` spun up to 2^32 times (L-1). An entry is
+                // never shorter than 11 bytes.
+                guard stride >= 11 else { break }
+                let present = v.count >= 19 ? (v.count - 19) / stride + 1 : 0
+                for e in 0..<min(count, present) {
                     let unit = startPosition + e
                     guard unit < units.count else { throw MXFError.malformed("index entry beyond the essence") }
                     let o = MP4Bytes.be64(offset(units[unit], first: first, convention))
