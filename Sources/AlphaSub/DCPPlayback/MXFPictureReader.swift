@@ -292,10 +292,13 @@ public final class MXFPictureReader {
         // 2. The index table. It lives in a partition with BodySID 0 — the
         //    footer for every DCP measured, but the header for writers that
         //    front-load it, so both are tried, nearest-the-end first.
-        let indexCandidates = partitions
-            .filter { $0.bodySID == 0 }
-            .map(\.offset)
+        //    Each distinct offset once, and at most four: every candidate is
+        //    a read of up to 64 MB, and a RIP of 87 000 entries all naming
+        //    the same partition re-read it 87 000 times (security review
+        //    2026-12-02, L-1). A real file has two at most.
+        let indexCandidates = Set(partitions.filter { $0.bodySID == 0 }.map(\.offset))
             .sorted(by: >)
+            .prefix(4)
         var streamOffsets: [UInt64] = []
         for candidate in indexCandidates {
             streamOffsets = (try? frameStreamOffsets(fromPartitionAt: candidate,

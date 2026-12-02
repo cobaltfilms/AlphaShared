@@ -99,6 +99,26 @@ final class CraftedPictureTrackTests: XCTestCase {
         XCTAssertThrowsError(try r.codestream(at: 0))
     }
 
+    /// A RandomIndexPack of 80 000 entries all naming the same BodySID-0
+    /// partition, whose index is unusable: each entry was a fresh read of up
+    /// to 64 MB.
+    func testRepeatedIndexCandidatesAreReadOnce() throws {
+        var f: [UInt8] = klv(partitionKey, [UInt8](repeating: 0, count: 16))
+        let body = f.count
+        f += klv(partitionKey, [UInt8](repeating: 0, count: 16))
+        f += klv(essenceKey, [0xFF, 0x4F, 0xFF, 0x51] + [UInt8](repeating: 0, count: 60))
+        let index = f.count
+        f += klv(partitionKey, [UInt8](repeating: 0, count: 16)) + klv(otherKey, [UInt8](repeating: 0, count: 512 << 10))
+        var pairs = be32(1) + be64(UInt64(body))
+        for _ in 0..<80_000 { pairs += be32(0) + be64(UInt64(index)) }
+        f += ripKey + ber4(pairs.count + 4) + pairs + be32(UInt32(16 + 4 + pairs.count + 4))
+        let r = try reader(f)
+        let started = Date()
+        XCTAssertEqual(try r.frameCount(), 1)
+        XCTAssertEqual(r.indexSource, .klvWalk)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
     // MARK: J2K
 
     /// SOC + SIZ with the given grid, offset and component count.
@@ -126,6 +146,9 @@ final class CraftedPictureTrackTests: XCTestCase {
     func testAFrameTooLargeToHoldIsNotDecoded() {
         let decoder = GrokDecoder(binaryOverride: "/nonexistent/grk_decompress")
         XCTAssertThrowsError(try decoder.decodeToPlanar(siz(width: 16_384, height: 16_384, components: 16)))
+        // The image path takes the same caps.
+        XCTAssertThrowsError(try decoder.decodeToCGImage(siz(width: 16_384, height: 16_384, components: 16)))
+        XCTAssertThrowsError(try decoder.decodeToCGImage(siz(width: 10, height: 10, xOffset: 20)))
     }
 
     /// The decoder's stdout is kept only up to the frame's size: a decoder

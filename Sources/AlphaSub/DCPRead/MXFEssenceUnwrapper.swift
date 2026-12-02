@@ -134,10 +134,17 @@ public enum MXFEssenceUnwrapper {
         try process.run()
         let errorTail = OutputTail(errors.fileHandleForReading, keeping: 64 << 10)
         var cancelled = false
+        var terminatedAt: Date?
         while exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut {
             if !cancelled, isCancelled() {
                 cancelled = true
+                terminatedAt = Date()
                 process.terminate()
+            }
+            // A tool that ignores SIGTERM is killed after a grace period.
+            if let since = terminatedAt, Date().timeIntervalSince(since) > killGraceSeconds {
+                kill(process.processIdentifier, SIGKILL)
+                terminatedAt = nil
             }
         }
         let errorOutput = errorTail.finish()
@@ -169,6 +176,9 @@ public enum MXFEssenceUnwrapper {
         }
         return results
     }
+
+    /// How long a cancelled tool has to exit after SIGTERM before SIGKILL.
+    static let killGraceSeconds: TimeInterval = 3
 
     /// Drains a pipe to EOF on its own thread, keeping only its last bytes.
     final class OutputTail: @unchecked Sendable {

@@ -44,6 +44,19 @@ final class UnwrapToolControlTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 20, "stopped, not waited for")
     }
 
+    /// A tool that ignores SIGTERM is killed once the grace period is over.
+    func testAToolIgnoringTerminateIsKilled() throws {
+        let stubborn = try tool("trap '' TERM\nexec /bin/sleep 60")
+        let started = Date()
+        var asked = 0
+        XCTAssertThrowsError(try MXFEssenceUnwrapper.unwrap(mxf: try mxf(), into: scratch.appendingPathComponent("out"),
+                                                            toolOverride: stubborn,
+                                                            isCancelled: { asked += 1; return asked > 1 })) { error in
+            guard case MXFEssenceUnwrapper.UnwrapError.cancelled = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), MXFEssenceUnwrapper.killGraceSeconds + 10)
+    }
+
     /// Four megabytes of stderr: only the tail is kept, and it is what the
     /// error shows.
     func testOnlyTheTailOfTheToolsErrorsIsKept() throws {

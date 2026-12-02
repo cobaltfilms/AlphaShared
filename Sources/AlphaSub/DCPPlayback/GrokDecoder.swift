@@ -246,6 +246,12 @@ public struct GrokDecoder: Sendable {
     /// Multithreaded with a single-threaded retry on crash-by-signal.
     public func decodeToCGImage(_ codestream: Data) throws -> CGImage {
         guard let grok = resolvedBinary else { throw DecodeError.grokMissing }
+        // The same geometry checks as the planar path: a few hundred bytes
+        // can describe a huge blank picture (L-1).
+        let info = try J2KCodestreamInfo(codestream: codestream)
+        guard info.planarByteCount <= Self.maxPlanarBytes else {
+            throw DecodeError.decodeFailed("a \(info.width)×\(info.height) frame is larger than this player decodes")
+        }
 
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("alphasub-dcp", isDirectory: true)
