@@ -40,8 +40,15 @@ struct MP4Box {
         return out + body
     }
 
+    /// The deepest container nesting accepted. A real file nests five
+    /// (moov/trak/mdia/minf/stbl); a crafted one nested `trak` thousands deep
+    /// and exhausted the stack, copying the remaining bytes at every level
+    /// (security review 2026-12-02, L-1).
+    static let maxDepth = 16
+
     /// Parses sibling boxes in `bytes`, descending into known containers.
-    static func parse(_ bytes: [UInt8]) throws -> [MP4Box] {
+    static func parse(_ bytes: [UInt8], depth: Int = 0) throws -> [MP4Box] {
+        guard depth < maxDepth else { throw MP4Error.malformed("boxes nested too deeply") }
         var out: [MP4Box] = []
         var i = 0
         while i + 8 <= bytes.count {
@@ -64,7 +71,7 @@ struct MP4Box {
             var box = MP4Box(type: type)
             if containers.contains(type) {
                 box.isContainer = true
-                box.children = try parse(body)
+                box.children = try parse(body, depth: depth + 1)
             } else {
                 box.payload = body
             }
@@ -133,7 +140,10 @@ struct MP4SampleTable {
         }
         if let h = mdia.child("hdlr"), h.payload.count >= 12 { handler = MP4Bytes.string(h.payload, 8) }
         if let m = mdia.child("mdhd") {
+            // Version 1 carries 64-bit times, so the timescale sits further in;
+            // an mdhd too short for its version was read past its end (L-1).
             let p = m.payload
+            guard p.count >= 16, p[0] != 1 || p.count >= 24 else { throw MP4Error.malformed("mdhd") }
             timescale = p[0] == 1 ? MP4Bytes.u32(p, 20) : MP4Bytes.u32(p, 12)
         }
         if let s = stbl.child("stsd")?.payload, s.count >= 16 {
@@ -161,9 +171,13 @@ struct MP4SampleTable {
             }
         }
         dts.reserveCapacity(sampleSizes.count)
+        // Every table's stated entry count is bounded by the entries present:
+        // looping to the stated count with a `where` on the bounds spun up to
+        // 2^32 times on a one-entry table (L-1).
+        func entries(_ p: [UInt8], size: Int) -> Int { min(Int(MP4Bytes.u32(p, 4)), (p.count - 8) / size) }
         if let t = stbl.child("stts")?.payload, t.count >= 8 {
             var time: Int64 = 0
-            for e in 0..<Int(MP4Bytes.u32(t, 4)) where 8 + 8 * e + 8 <= t.count {
+            for e in 0..<entries(t, size: 8) {
                 let n = Int(MP4Bytes.u32(t, 8 + 8 * e)), d = Int64(MP4Bytes.u32(t, 12 + 8 * e))
                 // Never more times than samples, however many an entry claims.
                 for _ in 0..<min(n, max(0, sampleSizes.count - dts.count)) { dts.append(time); time += d }
@@ -173,13 +187,15 @@ struct MP4SampleTable {
         cts = Array(repeating: 0, count: sampleSizes.count)
         if let c = stbl.child("ctts")?.payload, c.count >= 8 {
             var i = 0
-            for e in 0..<Int(MP4Bytes.u32(c, 4)) where 8 + 8 * e + 8 <= c.count {
+            for e in 0..<entries(c, size: 8) where i < cts.count {
                 let n = Int(MP4Bytes.u32(c, 8 + 8 * e)), off = Int64(Int32(bitPattern: MP4Bytes.u32(c, 12 + 8 * e)))
-                for _ in 0..<n where i < cts.count { cts[i] = off; i += 1 }
+                // Never more than the samples left: an entry claiming 2^32
+                // samples spun that many times each (37 hours for 1 MB, L-1).
+                for _ in 0..<min(n, cts.count - i) { cts[i] = off; i += 1 }
             }
         }
         if let c = stbl.child("stsc")?.payload, c.count >= 8 {
-            for e in 0..<Int(MP4Bytes.u32(c, 4)) where 8 + 12 * e + 12 <= c.count {
+            for e in 0..<entries(c, size: 12) {
                 stsc.append((Int(MP4Bytes.u32(c, 8 + 12 * e)), Int(MP4Bytes.u32(c, 12 + 12 * e))))
             }
         }
@@ -214,14 +230,20 @@ struct MP4File {
             let type = String(String.UnicodeScalarView(data[(data.startIndex + i + 4)..<(data.startIndex + i + 8)].map { Unicode.Scalar($0) }))
             if size == 1 {
                 guard i + 16 <= data.count else { throw MP4Error.malformed("box size") }
-                size = Int(be64(i + 8))
+                // Past Int.max this trapped, and a size of Int.max overflowed
+                // `i + size` (L-1): anything larger than what is left is
+                // malformed whatever its value.
+                let large = be64(i + 8)
+                guard large <= UInt64(data.count - i) else { throw MP4Error.malformed("box \(type)") }
+                size = Int(large)
             } else if size == 0 {
                 size = data.count - i
             }
-            guard size >= 8, i + size <= data.count else { throw MP4Error.malformed("box \(type)") }
+            guard size >= 8, size <= data.count - i else { throw MP4Error.malformed("box \(type)") }
             topLevel.append((type, i..<(i + size)))
             if type == "moov" {
                 let header = be32(i) == 1 ? 16 : 8
+                guard size >= header else { throw MP4Error.malformed("box moov") }
                 let body = [UInt8](data[(data.startIndex + i + header)..<(data.startIndex + i + size)])
                 var box = MP4Box(type: "moov", children: try MP4Box.parse(body))
                 box.isContainer = true
@@ -243,8 +265,12 @@ struct MP4File {
     private func be64(_ i: Int) -> UInt64 { UInt64(be32(i)) << 32 | UInt64(be32(i + 4)) }
 
     func bytes(_ offset: UInt64, _ length: Int) throws -> [UInt8] {
+        // A co64 offset past Int.max trapped in Int(_:), and one near it
+        // overflowed the sum (L-1).
+        guard offset <= UInt64(data.count), length >= 0, length <= data.count - Int(offset) else {
+            throw MP4Error.malformed("sample range")
+        }
         let start = Int(offset)
-        guard start >= 0, start + length <= data.count else { throw MP4Error.malformed("sample range") }
         return [UInt8](data[(data.startIndex + start)..<(data.startIndex + start + length)])
     }
 
