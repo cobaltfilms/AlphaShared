@@ -116,17 +116,32 @@ public enum MXFEssenceUnwrapper {
         process.arguments = arguments
 
         // Nothing reads the tool's stdout, so it goes nowhere rather than into
-        // a pipe that fills; stderr is read to the end before the wait. A
-        // tool that writes more than the pipe holds (512 bytes on a Mac short
-        // of kernel pipe memory) otherwise stops mid-write and the unwrap
-        // waits for it for ever — see MXFProbe.probe.
+        // a pipe that fills; stderr is drained on its own thread while the
+        // tool runs. A tool that writes more than the pipe holds (512 bytes
+        // on a Mac short of kernel pipe memory) otherwise stops mid-write and
+        // the unwrap waits for it for ever — see MXFProbe.probe.
+        //
+        // Only stderr's last 64 KB is kept (its last lines are all that is
+        // shown), and cancellation is polled while the tool runs: it used to
+        // be checked only once the tool had exited, so a tool stuck on a
+        // crafted file could not be stopped (security review 2026-12-02,
+        // L-1). There is no timeout — a feature reel takes minutes.
         let errors = Pipe()
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errors
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         try process.run()
-        let errorOutput = errors.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        if isCancelled() { throw UnwrapError.cancelled }
+        let errorTail = OutputTail(errors.fileHandleForReading, keeping: 64 << 10)
+        var cancelled = false
+        while exited.wait(timeout: .now() + .milliseconds(200)) == .timedOut {
+            if !cancelled, isCancelled() {
+                cancelled = true
+                process.terminate()
+            }
+        }
+        let errorOutput = errorTail.finish()
+        if cancelled || isCancelled() { throw UnwrapError.cancelled }
 
         let written = Set(contents(of: destination)).subtracting(before)
         guard process.terminationStatus == 0 else {
@@ -153,6 +168,30 @@ public enum MXFEssenceUnwrapper {
             results.append(url)
         }
         return results
+    }
+
+    /// Drains a pipe to EOF on its own thread, keeping only its last bytes.
+    final class OutputTail: @unchecked Sendable {
+        private var data = Data()
+        private let done = DispatchSemaphore(value: 0)
+
+        init(_ handle: FileHandle, keeping limit: Int) {
+            let thread = Thread { [self] in
+                while case let chunk = handle.availableData, !chunk.isEmpty {
+                    data.append(chunk)
+                    if data.count > 2 * limit { data = data.suffix(limit) }
+                }
+                if data.count > limit { data = data.suffix(limit) }
+                done.signal()
+            }
+            thread.start()
+        }
+
+        /// Waits for EOF and returns what was kept.
+        func finish() -> Data {
+            done.wait()
+            return data
+        }
     }
 
     private static func contents(of directory: URL) -> [URL] {
