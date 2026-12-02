@@ -61,6 +61,24 @@ public enum DCPEssenceDecryptor {
 
     /// Parses the triplet header (and, unless `headerOnly`, the ESV).
     public static func parseTriplet(_ value: Data, headerOnly: Bool = false) -> Triplet? {
+        guard let layout = tripletLayout(value) else { return nil }
+        let esv: Data
+        if headerOnly {
+            esv = Data()
+        } else {
+            guard value.distance(from: layout.esvStart, to: value.endIndex) >= layout.esvLength else {
+                return nil
+            }
+            esv = value.subdata(in: layout.esvStart..<value.index(layout.esvStart, offsetBy: layout.esvLength))
+        }
+        return Triplet(plaintextOffset: layout.plaintextOffset, sourceKey: layout.sourceKey,
+                       sourceLength: layout.sourceLength, esv: esv)
+    }
+
+    /// The triplet header fields and where the ESV starts in `value` (an
+    /// index of `value`) — the ESV itself may lie beyond a truncated peek.
+    private static func tripletLayout(_ value: Data)
+        -> (plaintextOffset: Int, sourceKey: Data, sourceLength: Int, esvStart: Data.Index, esvLength: Int)? {
         var o = value.startIndex
         let end = value.endIndex
         func ber() -> Int? {
@@ -94,14 +112,7 @@ public enum DCPEssenceDecryptor {
         guard let skLen = ber(), skLen == 16, let sk = bytes(16) else { return nil }
         guard let slLen = ber(), let sl = beUInt(slLen) else { return nil }
         guard let esvLen = ber() else { return nil }
-        let esv: Data
-        if headerOnly {
-            esv = Data()
-        } else {
-            guard let e = bytes(esvLen) else { return nil }
-            esv = e
-        }
-        return Triplet(plaintextOffset: po, sourceKey: sk, sourceLength: sl, esv: esv)
+        return (po, sk, sl, o, esvLen)
     }
 
     /// Decrypts a triplet's ESV with the 16-byte AES content key → the original
@@ -123,6 +134,82 @@ public enum DCPEssenceDecryptor {
     public static func decryptFrame(_ value: Data, key: Data) throws -> Data {
         guard let t = parseTriplet(value) else { throw DecryptError.malformedTriplet }
         return try decrypt(triplet: t, key: key)
+    }
+
+    // MARK: Which of two keys is the right one
+
+    /// Whether `key` is the content key of the encrypted track file at `url`:
+    /// true when it decrypts the file's first encrypted triplet to the
+    /// check value, false when it does not, nil when the file cannot answer
+    /// (unreadable, not an MXF, no encrypted triplet near its start).
+    ///
+    /// The check value is 16 known bytes encrypted under the content key
+    /// ahead of every frame, so a wrong key fails it except with
+    /// probability 2⁻¹²⁸. Reading one triplet's first 64 bytes is enough —
+    /// this is how two key files that disagree about a KeyId are settled
+    /// (security review 2026-12-02, M-1) instead of by which one a directory
+    /// listing happened to return first.
+    public static func keyOpens(fileAt url: URL, key: Data) -> Bool? {
+        guard let head = firstEncryptedTripletHead(in: url) else { return nil }
+        return checkValueMatches(tripletHead: head, key: key)
+    }
+
+    /// The first bytes of the first 429-6 encrypted triplet's value in the
+    /// MXF at `url` — header, IV and the encrypted check value. Walks the KLV
+    /// structure from the start and gives up after `maxKLVs` items.
+    public static func firstEncryptedTripletHead(in url: URL, maxKLVs: Int = 20_000) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var offset: UInt64 = 0
+        for _ in 0..<maxKLVs {
+            guard (try? handle.seek(toOffset: offset)) != nil,
+                  let raw = try? handle.read(upToCount: 25) else { return nil }
+            let head = [UInt8](raw)
+            guard head.count >= 17, Array(head[0..<4]) == [0x06, 0x0E, 0x2B, 0x34] else { return nil }
+            let first = head[16]
+            var length: UInt64 = 0
+            var berSize = 1
+            if first < 0x80 {
+                length = UInt64(first)
+            } else {
+                let n = Int(first & 0x7F)
+                guard n >= 1, n <= 8, head.count >= 17 + n else { return nil }
+                for i in 0..<n { length = (length << 8) | UInt64(head[17 + i]) }
+                berSize = 1 + n
+            }
+            let valueStart = offset + 16 + UInt64(berSize)
+            if isEncryptedTripletKey(head) {
+                guard (try? handle.seek(toOffset: valueStart)) != nil,
+                      let value = try? handle.read(upToCount: Int(min(length, 512))) else { return nil }
+                return Data(value)
+            }
+            let (next, overflow) = valueStart.addingReportingOverflow(length)
+            guard !overflow else { return nil }
+            offset = next
+        }
+        return nil
+    }
+
+    /// ST 429-6 encrypted triplet key (asdcplib's "CryptEssence"),
+    /// 06.0e.2b.34.02.04.01.__.0d.01.03.01.02.7e.__.__, compared without the
+    /// registry-version and trailing bytes.
+    private static func isEncryptedTripletKey(_ key: [UInt8]) -> Bool {
+        key.count >= 16
+            && key[4] == 0x02 && key[5] == 0x04 && key[6] == 0x01
+            && Array(key[8..<14]) == [0x0D, 0x01, 0x03, 0x01, 0x02, 0x7E]
+    }
+
+    /// Decrypts the first cipher block of a triplet with `key` and compares
+    /// it with the check value. nil when `head` is not a triplet long enough
+    /// to hold an IV and one block.
+    public static func checkValueMatches(tripletHead head: Data, key: Data) -> Bool? {
+        guard key.count == 16, let layout = tripletLayout(head),
+              layout.esvLength >= 32,
+              head.distance(from: layout.esvStart, to: head.endIndex) >= 32 else { return nil }
+        let iv = head.subdata(in: layout.esvStart..<head.index(layout.esvStart, offsetBy: 16))
+        let block = head.subdata(in: head.index(layout.esvStart, offsetBy: 16)..<head.index(layout.esvStart, offsetBy: 32))
+        guard let plain = try? aesCBCDecryptNoPadding(block, key: key, iv: iv) else { return nil }
+        return plain.prefix(16) == checkValue
     }
 
     // MARK: AES-128-CBC (no padding; asdcplib uses a custom zero-marker pad)

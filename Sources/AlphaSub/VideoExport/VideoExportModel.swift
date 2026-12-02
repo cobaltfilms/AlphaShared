@@ -522,7 +522,8 @@ public final class VideoExportModel: ObservableObject {
     /// keys are not persisted in the document (they're secret); the open flow
     /// held them transiently. We re-discover from sibling `.keys.json` files
     /// and the keystore, matching by KeyId — the same resolution the import
-    /// flow uses.
+    /// flow uses, conflicts included: a KeyId the key files disagree about
+    /// and the essence cannot settle gets no key rather than the first one.
     private static func resolveContentKeys(for composition: DCPComposition) async -> [UUID: Data] {
         let neededKeyIDs = Set(composition.reels
             .flatMap { [$0.picture, $0.sound, $0.subtitle] }
@@ -534,16 +535,7 @@ public final class VideoExportModel: ObservableObject {
         } else {
             bundles += DCPKeyBundle.allStored()
         }
-        var keys: [UUID: Data] = [:]
-        for kid in neededKeyIDs {
-            for bundle in bundles {
-                if let key = bundle.aesKey(forKeyID: kid.uuidString) {
-                    keys[kid] = key
-                    break
-                }
-            }
-        }
-        return keys
+        return DCPContentKeyResolver.resolve(for: [composition], bundles: bundles).keys
     }
 
     /// Enqueues a DCP authoring job so it runs on the same serial queue as

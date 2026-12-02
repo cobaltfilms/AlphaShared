@@ -42,6 +42,11 @@ public enum DCPKDMGenerator {
     /// composition), to the recipient certificate, valid across
     /// [notBefore, notAfter]. Writes each `<packageName>_KDM_<cpl>.xml` into
     /// `directory` and returns the written URLs.
+    ///
+    /// The bundle is validated first (`DCPKeyBundle.validated()`, which
+    /// throws `DigestError.invalidEntry`): a KDM is signed with the
+    /// operator's certificate, and nothing a key file says goes into one
+    /// unchecked (security review 2026-12-02, M-1).
     @discardableResult
     public static func generate(bundle: DCPKeyBundle,
                                 recipientCertificate: URL,
@@ -51,6 +56,7 @@ public enum DCPKDMGenerator {
                                 signer: DCPSigner,
                                 intoDirectory directory: URL) throws -> [URL] {
         guard !bundle.keys.isEmpty else { throw KDMError.noKeys }
+        let bundle = try bundle.validated()
         guard FileManager.default.fileExists(atPath: recipientCertificate.path) else {
             throw KDMError.badRecipientCertificate
         }
@@ -99,7 +105,7 @@ public enum DCPKDMGenerator {
     /// One recipient failing does not stop the others: a CERTS folder is a
     /// batch, and losing eleven screens because the twelfth has an unreadable
     /// certificate is not a service to anyone. Every outcome is returned.
-    public static func generateBatch(bundle: DCPKeyBundle,
+    public static func generateBatch(bundle unvalidated: DCPKeyBundle,
                                      targets: [DCPKDMTargets.Target],
                                      notBefore: Date,
                                      notAfter: Date,
@@ -107,10 +113,18 @@ public enum DCPKDMGenerator {
                                      signer: DCPSigner,
                                      intoDirectory directory: URL,
                                      progress: ((Int, Int) -> Void)? = nil) -> [BatchOutcome] {
-        guard !bundle.keys.isEmpty else {
+        guard !unvalidated.keys.isEmpty else {
             return targets.map {
                 BatchOutcome(target: $0, written: [],
                              failure: KDMError.noKeys.localizedDescription)
+            }
+        }
+        let bundle: DCPKeyBundle
+        do {
+            bundle = try unvalidated.validated()
+        } catch {
+            return targets.map {
+                BatchOutcome(target: $0, written: [], failure: error.localizedDescription)
             }
         }
         // One KDM per composition, so a multi-CPL package needs its CPLs told

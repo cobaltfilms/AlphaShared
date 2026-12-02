@@ -302,9 +302,9 @@ int asdcpb_sign_xml_ex(const char *xmlPath, const char *leafKeyPath,
 
 /// One content key destined for a KDM.
 typedef struct {
-    const char *keyType;    // "MDIK" / "MDAK" / "MDSK" — 4 ASCII chars
-    const char *keyIdUUID;  // urn:uuid or bare UUID of the key
-    const char *keyHex;     // 32 hex chars — the AES-128 content key
+    const char *keyType;    // "MDIK" / "MDAK" / "MDSK" (or MDEK, FMIK, FMAK); NULL = MDIK
+    const char *keyIdUUID;  // urn:uuid or bare UUID of the key, nothing after it
+    const char *keyHex;     // exactly 32 hex chars — the AES-128 content key
 } ASDCPBKDMKey;
 
 /// Generates a SMPTE 430-1 KDM (wrapped in a 430-3 ETM) that delivers the
@@ -340,6 +340,7 @@ int asdcpb_rsa_oaep_decrypt(const char *privKeyPath,
                             unsigned char *plainOut, int plainCap,
                             int *plainLenOut,
                             char *errOut, int errCap);
+
 
 
 // MARK: - Authoring a picture track file

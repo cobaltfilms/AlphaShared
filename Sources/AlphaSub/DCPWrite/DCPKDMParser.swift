@@ -175,9 +175,17 @@ public enum DCPKDMParser {
         // with the zero UUID. Every downstream resolution (`aesKey(forKeyID:)`,
         // the package reader's KeyId matching) works off the KeyId.
         let packageName = Self.keystoreSafeName(title, fallback: url.deletingPathExtension().lastPathComponent)
-        let bundle = DCPKeyBundle(packageName: packageName, contentTitle: title,
-                                  createdISO8601: issueDate, keys: keys)
-        return ParsedKDM(bundle: bundle, cplID: cplID, contentTitle: title,
+        // Checked like any other key file (security review 2026-12-02, M-1):
+        // the KeyIds and keys come out of fixed-size binary fields, but the
+        // key type is four bytes the sender chose.
+        let bundle: DCPKeyBundle
+        do {
+            bundle = try DCPKeyBundle(packageName: packageName, contentTitle: title,
+                                      createdISO8601: issueDate, keys: keys).validated()
+        } catch let DCPKeyBundle.DigestError.invalidEntry(_, problem) {
+            throw KDMError.malformed(problem.localizedDescription)
+        }
+        return ParsedKDM(bundle: bundle, cplID: cplID, contentTitle: bundle.contentTitle,
                          recipientSubjectName: recipient,
                          notValidBefore: notBefore, notValidAfter: notAfter)
     }
@@ -223,11 +231,11 @@ public enum DCPKDMParser {
         guard cplID == expectedCPL else {
             throw KDMError.malformed(String(localized: "a cipher block's CPL id doesn't match the KDM's CompositionPlaylistId"))
         }
-        let keyType = (String(data: block[52..<56], encoding: .utf8) ?? "")
-            .trimmingCharacters(in: .whitespaces)
+        // Checked against the 430-1 types by `validated()`, as from any file.
+        let keyType = String(decoding: block[52..<56], as: UTF8.self)
         let keyID = uuid(fromBytes: block[56..<72])
         let keyHex = block[122..<138].map { String(format: "%02x", $0) }.joined()
-        return DCPKeyBundle.Key(keyType: keyType.isEmpty ? "MDIK" : keyType,
+        return DCPKeyBundle.Key(keyType: keyType,
                                 keyID: keyID, keyHex: keyHex,
                                 cplID: expectedCPL,
                                 assetID: UUID(uuidString: "00000000-0000-0000-0000-000000000000")!)

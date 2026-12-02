@@ -17,6 +17,10 @@ public enum DCPPackageReader {
         case noAssetMap
         case noCPL
         case encrypted
+        /// Key files disagree about this many of the package's content keys,
+        /// and the package's own essence could not settle which value is
+        /// right (no file at hand, or none of the values opens it).
+        case conflictingKeys(Int)
         case badXML(String)
 
         public var errorDescription: String? {
@@ -27,6 +31,8 @@ public enum DCPPackageReader {
                 return String(localized: "No composition playlist (CPL) found in this DCP.")
             case .encrypted:
                 return String(localized: "This DCP is encrypted and no content keys were found. Load its key file (.keys.json or an EasyDCP .dcpdig digest) to unlock it.")
+            case .conflictingKeys(let count):
+                return String(localized: "Key files on this Mac disagree about \(count) of this DCP's content keys, and the package itself could not tell which value is right. Remove the key file that does not belong to this DCP, then open it again.")
             case .badXML(let m):
                 return String(localized: "The DCP metadata could not be parsed: \(m)")
             }
@@ -77,27 +83,6 @@ public enum DCPPackageReader {
         var composition = compositions[0]
         let pklHashes = parsePKLHashes(root: root, assetPaths: assetPaths)
 
-        // Encrypted package? Resolve every referenced KeyId to an AES key —
-        // from the caller's bundle, sibling key files, or the keystore.
-        let neededKeyIDs = Set(compositions
-            .flatMap(\.reels)
-            .flatMap { [$0.picture, $0.sound, $0.subtitle] }
-            .compactMap { $0?.keyID })
-        var contentKeys: [UUID: Data] = [:]
-        if !neededKeyIDs.isEmpty {
-            var bundles: [DCPKeyBundle] = keyBundle.map { [$0] } ?? []
-            bundles += discoverKeyBundles(near: root)
-            for kid in neededKeyIDs {
-                for bundle in bundles {
-                    if let key = bundle.aesKey(forKeyID: kid.uuidString) {
-                        contentKeys[kid] = key
-                        break
-                    }
-                }
-            }
-            guard contentKeys.count == neededKeyIDs.count else { throw ReadError.encrypted }
-        }
-
         // Resolve asset file paths (per composition — each CPL references its
         // own subtitle assets; picture/sound are usually shared).
         for c in compositions.indices {
@@ -117,6 +102,26 @@ public enum DCPPackageReader {
                 }
             }
         }
+        // Encrypted package? Resolve every referenced KeyId to an AES key —
+        // from the caller's bundle, sibling key files, or the keystore. After
+        // the paths above: where those disagree about a KeyId, the asset's
+        // own file decides, never which bundle was listed first.
+        let neededKeyIDs = Set(compositions
+            .flatMap(\.reels)
+            .flatMap { [$0.picture, $0.sound, $0.subtitle] }
+            .compactMap { $0?.keyID })
+        var contentKeys: [UUID: Data] = [:]
+        if !neededKeyIDs.isEmpty {
+            var bundles: [DCPKeyBundle] = keyBundle.map { [$0] } ?? []
+            bundles += discoverKeyBundles(near: root)
+            let resolution = DCPContentKeyResolver.resolve(for: compositions, bundles: bundles)
+            guard resolution.conflicts.isEmpty else {
+                throw ReadError.conflictingKeys(resolution.conflicts.count)
+            }
+            contentKeys = resolution.keys
+            guard contentKeys.count == neededKeyIDs.count else { throw ReadError.encrypted }
+        }
+
         // Colour signalling, read from the picture essence descriptor. The
         // CPL itself carries none, so the only place it exists is the MXF —
         // and probing every reel would mean one asdcp-info subprocess per

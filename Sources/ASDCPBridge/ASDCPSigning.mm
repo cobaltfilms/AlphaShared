@@ -24,6 +24,7 @@
 #include <vector>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <ctime>
 #include <cctype>
 #include <fcntl.h>
@@ -600,25 +601,78 @@ static int hexval(char c) {
     return -1;
 }
 
-// Parses "urn:uuid:xxxxxxxx-...." or a bare UUID (dashes optional) into 16 bytes.
+// Parses a UUID into 16 bytes: "urn:uuid:" (any case) or nothing, then
+// either the 8-4-4-4-12 form or 32 bare hex digits — and then the END of the
+// string.
+//
+// It used to stop after 32 hex digits and return true whatever followed, and
+// skip a dash anywhere. The KDM builder then wrote the caller's ORIGINAL
+// string into the document, so "urn:uuid:<id></KeyId><Injected/>…" passed
+// this check and its tail landed in a KDM signed by the operator (security
+// review 2026-12-02, M-1).
 static bool uuid_to_bytes(const char *s, unsigned char out[16]) {
     if (!s) return false;
     const char *p = s;
-    if (strncmp(p, "urn:uuid:", 9) == 0) p += 9;
+    if (strncasecmp(p, "urn:uuid:", 9) == 0) p += 9;
+    const size_t len = strlen(p);
+    const bool dashed = (len == 36);
+    if (!dashed && len != 32) return false;
     int n = 0;
-    while (*p && n < 32) {
-        if (*p == '-') { p++; continue; }
-        int hi = hexval(*p++); if (hi < 0) return false;
-        if (!*p) return false;
-        int lo = hexval(*p++); if (lo < 0) return false;
-        out[n/2] = (unsigned char)((hi << 4) | lo);
-        n += 2;
+    for (size_t i = 0; i < len;) {
+        if (dashed && (i == 8 || i == 13 || i == 18 || i == 23)) {
+            if (p[i] != '-') return false;
+            ++i;
+            continue;
+        }
+        // Every group has an even number of digits, so a pair never
+        // straddles a dash and p[i + 1] is inside the string.
+        int hi = hexval(p[i]), lo = hexval(p[i + 1]);
+        if (hi < 0 || lo < 0 || n >= 16) return false;
+        out[n++] = (unsigned char)((hi << 4) | lo);
+        i += 2;
     }
-    return n == 32;
+    return n == 16;
 }
 
+// "urn:uuid:" + lower-case 8-4-4-4-12, rebuilt from the bytes: what goes into
+// a document is never the string the caller passed.
+static std::string urn_from_bytes(const unsigned char b[16]) {
+    char buf[64];
+    snprintf(buf, sizeof(buf),
+        "urn:uuid:%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],
+        b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
+    return std::string(buf);
+}
+
+// The ST 430-1 key types. MDIK/MDAK/MDSK are what this package writes; a KDM
+// from elsewhere may also carry auxiliary-data (MDEK) and forensic-marking
+// (FMIK/FMAK) keys.
+static bool known_key_type(const char *kt) {
+    if (!kt) return false;
+    static const char *const known[] = {"MDIK", "MDAK", "MDSK", "MDEK", "FMIK", "FMAK"};
+    for (const char *k : known) if (strcmp(kt, k) == 0) return true;
+    return false;
+}
+
+// "2026-01-01T00:00:00+00:00" exactly: digits where digits go, the
+// separators where they go. The two strings are copied verbatim into the
+// cipher block and the document.
+static bool valid_validity(const char *s) {
+    if (!s || strlen(s) != 25) return false;
+    static const char shape[] = "dddd-dd-ddTdd:dd:dd*dd:dd";
+    for (int i = 0; i < 25; ++i) {
+        const char c = s[i], want = shape[i];
+        if (want == 'd') { if (c < '0' || c > '9') return false; }
+        else if (want == '*') { if (c != '+' && c != '-') return false; }
+        else if (c != want) return false;
+    }
+    return true;
+}
+
+// Exactly 2 × nbytes hex digits — no more, no fewer.
 static bool hex_to_bytes(const char *hex, unsigned char *out, size_t nbytes) {
-    if (!hex) return false;
+    if (!hex || strlen(hex) != nbytes * 2) return false;
     for (size_t i = 0; i < nbytes; ++i) {
         int hi = hexval(hex[i*2]); int lo = hexval(hex[i*2+1]);
         if (hi < 0 || lo < 0) return false;
@@ -739,7 +793,7 @@ int asdcpb_generate_kdm(const char *recipientCertPath,
         sig_error(errOut, errCap, "missing KDM parameter");
         return 1;
     }
-    if (strlen(notValidBefore) != 25 || strlen(notValidAfter) != 25) {
+    if (!valid_validity(notValidBefore) || !valid_validity(notValidAfter)) {
         sig_error(errOut, errCap, "validity dates must be 25-char ISO 8601");
         return 1;
     }
@@ -833,13 +887,18 @@ int asdcpb_generate_kdm(const char *recipientCertPath,
     for (int i = 0; i < keyCount; ++i) {
         const ASDCPBKDMKey &k = keys[i];
         unsigned char keyId[16], keyData[16];
-        if (!uuid_to_bytes(k.keyIdUUID, keyId) || !hex_to_bytes(k.keyHex, keyData, 16)) {
+        // Every field is checked whole and nothing the caller passed is
+        // written as given: the KeyId goes in rebuilt from its bytes, the key
+        // type only if it is one of the six 430-1 names.
+        const char *keyType = k.keyType ? k.keyType : "MDIK";
+        if (!uuid_to_bytes(k.keyIdUUID, keyId) || !hex_to_bytes(k.keyHex, keyData, 16)
+            || !known_key_type(keyType)) {
             X509_free(recip); X509_free(signerLeaf); EVP_PKEY_free(signerKey); EVP_PKEY_free(recipPub);
-            sig_error(errOut, errCap, "bad key id or key hex");
+            sig_error(errOut, errCap, "bad key id, key hex or key type");
             return 1;
         }
-        char kt[5] = {' ',' ',' ',' ',0};
-        for (int j = 0; j < 4 && k.keyType && k.keyType[j]; ++j) kt[j] = k.keyType[j];
+        char kt[5] = {0};
+        memcpy(kt, keyType, 4);
 
         unsigned char block[138];
         size_t off = 0;
@@ -868,11 +927,10 @@ int asdcpb_generate_kdm(const char *recipientCertPath,
         }
         cipherValues.push_back(base64(ct.data(), (int)outlen));
 
-        std::string keyIdUrn = k.keyIdUUID;
-        if (keyIdUrn.rfind("urn:uuid:", 0) != 0) keyIdUrn = "urn:uuid:" + keyIdUrn;
+        std::string keyIdUrn = urn_from_bytes(keyId);
         // Reference KDMs (Clipster) omit the KeyType@scope attribute.
         typedKeyListXML += std::string("<TypedKeyId><KeyType>")
-            + std::string(k.keyType ? k.keyType : "MDIK") + "</KeyType><KeyId>" + keyIdUrn
+            + std::string(kt) + "</KeyType><KeyId>" + keyIdUrn
             + "</KeyId></TypedKeyId>";
     }
 
@@ -894,8 +952,7 @@ int asdcpb_generate_kdm(const char *recipientCertPath,
     privXML += "</AuthenticatedPrivate>";
 
     // AuthenticatedPublic.
-    std::string cplUrn = (strncmp(cplId, "urn:uuid:", 9) == 0)
-        ? std::string(cplId) : "urn:uuid:" + std::string(cplId);
+    std::string cplUrn = urn_from_bytes(cplBytes);
     std::string pubXML =
         std::string("<AuthenticatedPublic Id=\"ID_AuthenticatedPublic\">")
         + "<MessageId>" + messageId + "</MessageId>"

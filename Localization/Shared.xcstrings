@@ -22285,6 +22285,246 @@
         }
       }
     },
+    "That key file was refused — entry %@: %@": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ce fichier de clés a été refusé — entrée %1$@ : %2$@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Schlüsseldatei wurde abgelehnt — Eintrag %1$@: %2$@"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dat sleutelbestand is geweigerd — item %1$@: %2$@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ese archivo de claves se ha rechazado — entrada %1$@: %2$@"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esse ficheiro de chaves foi recusado — entrada %1$@: %2$@"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quel file di chiavi è stato rifiutato — voce %1$@: %2$@"
+          }
+        }
+      }
+    },
+    "its %@ is not a UUID": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "son %1$@ n'est pas un UUID"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "seine %1$@ ist keine UUID"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "de %1$@ is geen UUID"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "su %1$@ no es un UUID"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "o seu %1$@ não é um UUID"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "il suo %1$@ non è un UUID"
+          }
+        }
+      }
+    },
+    "its content key is not 32 hexadecimal digits": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "sa clé de contenu ne fait pas 32 chiffres hexadécimaux"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "sein Inhaltsschlüssel besteht nicht aus 32 Hexadezimalziffern"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "de contentsleutel bestaat niet uit 32 hexadecimale cijfers"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "su clave de contenido no tiene 32 dígitos hexadecimales"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "a sua chave de conteúdo não tem 32 dígitos hexadecimais"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "la sua chiave di contenuto non è di 32 cifre esadecimali"
+          }
+        }
+      }
+    },
+    "its key type “%@” is not one of MDIK, MDAK, MDSK, MDEK, FMIK, FMAK": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "son type de clé « %1$@ » n'est ni MDIK, ni MDAK, ni MDSK, ni MDEK, ni FMIK, ni FMAK"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "sein Schlüsseltyp „%1$@“ ist keiner von MDIK, MDAK, MDSK, MDEK, FMIK, FMAK"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "het sleuteltype “%1$@” is geen van MDIK, MDAK, MDSK, MDEK, FMIK, FMAK"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "su tipo de clave «%1$@» no es ninguno de MDIK, MDAK, MDSK, MDEK, FMIK, FMAK"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "o seu tipo de chave «%1$@» não é nenhum de MDIK, MDAK, MDSK, MDEK, FMIK, FMAK"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "il suo tipo di chiave «%1$@» non è nessuno tra MDIK, MDAK, MDSK, MDEK, FMIK, FMAK"
+          }
+        }
+      }
+    },
+    "it gives key %@ a second, different value": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "il donne à la clé %1$@ une seconde valeur, différente"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "er gibt dem Schlüssel %1$@ einen zweiten, anderen Wert"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "het geeft sleutel %1$@ een tweede, andere waarde"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "da a la clave %1$@ un segundo valor distinto"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "dá à chave %1$@ um segundo valor, diferente"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "assegna alla chiave %1$@ un secondo valore, diverso"
+          }
+        }
+      }
+    },
+    "Key files on this Mac disagree about %lld of this DCP's content keys, and the package itself could not tell which value is right. Remove the key file that does not belong to this DCP, then open it again.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Des fichiers de clés de ce Mac se contredisent sur %1$lld clé(s) de contenu de ce DCP, et le paquet lui-même n'a pas permis de savoir quelle valeur est la bonne. Retirez le fichier de clés qui n'appartient pas à ce DCP, puis rouvrez-le."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schlüsseldateien auf diesem Mac widersprechen sich bei %1$lld Inhaltsschlüssel(n) dieses DCP, und das Paket selbst konnte nicht klären, welcher Wert stimmt. Entfernen Sie die Schlüsseldatei, die nicht zu diesem DCP gehört, und öffnen Sie es erneut."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sleutelbestanden op deze Mac spreken elkaar tegen over %1$lld contentsleutel(s) van deze DCP, en het pakket zelf kon niet uitwijzen welke waarde klopt. Verwijder het sleutelbestand dat niet bij deze DCP hoort en open hem opnieuw."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hay archivos de claves en este Mac que no coinciden en %1$lld clave(s) de contenido de este DCP, y el propio paquete no ha permitido saber qué valor es el correcto. Quite el archivo de claves que no pertenece a este DCP y vuelva a abrirlo."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Há ficheiros de chaves neste Mac que discordam sobre %1$lld chave(s) de conteúdo deste DCP, e o próprio pacote não permitiu saber qual é o valor certo. Retire o ficheiro de chaves que não pertence a este DCP e volte a abri-lo."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alcuni file di chiavi su questo Mac non concordano su %1$lld chiave/i di contenuto di questo DCP, e il pacchetto stesso non ha permesso di stabilire quale valore sia giusto. Rimuova il file di chiavi che non appartiene a questo DCP, poi lo riapra."
+          }
+        }
+      }
+    },
     "The routed audio source “%@” was not prepared for writing, so the package would have shipped silence in its place.": {
       "localizations": {
         "fr": {

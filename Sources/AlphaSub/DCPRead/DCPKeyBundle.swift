@@ -85,6 +85,112 @@ public struct DCPKeyBundle: Codable, Sendable {
         self.isInterop = isInterop
     }
 
+    // MARK: Validation
+    //
+    // A key file is a list of strings someone else wrote. Only `packageName`
+    // used to be cleaned: a KeyId with a trailing space was a different key
+    // to the conflict test and the same key to every reader, and a `keyHex`
+    // holding markup was written straight into the keystore digest and into
+    // KDMs signed by the operator (security review 2026-12-02, M-1). Every
+    // entry is now checked on load and before anything is written, and a
+    // file with one bad entry is refused whole — never merged.
+
+    /// The ST 430-1 key types. This package writes MDIK (picture), MDAK
+    /// (sound) and MDSK (subtitle); a KDM from elsewhere may also carry
+    /// auxiliary-data (MDEK) and forensic-marking (FMIK, FMAK) keys.
+    public static let keyTypes: Set<String> = ["MDIK", "MDAK", "MDSK", "MDEK", "FMIK", "FMAK"]
+
+    /// What is wrong with one entry of a refused key file.
+    public enum EntryProblem: Sendable, Equatable {
+        /// `field` (KeyId, CPL id, asset id, reel id) is not a UUID.
+        case notAUUID(field: String)
+        /// The key is not exactly 32 hexadecimal digits.
+        case notAnAESKey
+        /// The key type is none of `keyTypes`.
+        case unknownKeyType(String)
+        /// The file gives this KeyId a second, different key.
+        case twoValues(keyID: UUID)
+
+        public var localizedDescription: String {
+            switch self {
+            case .notAUUID(let field):
+                return String(localized: "its \(field) is not a UUID")
+            case .notAnAESKey:
+                return String(localized: "its content key is not 32 hexadecimal digits")
+            case .unknownKeyType(let type):
+                return String(localized: "its key type “\(type)” is not one of MDIK, MDAK, MDSK, MDEK, FMIK, FMAK")
+            case .twoValues(let keyID):
+                return String(localized: "it gives key \(keyID.uuidString.lowercased()) a second, different value")
+            }
+        }
+    }
+
+    /// The UUID in `text`, however it is spelled: surrounding white space,
+    /// `urn:uuid:` in any case or none, upper or lower case digits. nil for
+    /// anything else, trailing characters included.
+    public static func canonicalUUID(_ text: String) -> UUID? {
+        var v = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.lowercased().hasPrefix("urn:uuid:") { v = String(v.dropFirst(9)) }
+        guard v.count == 36 else { return nil }
+        return UUID(uuidString: v)
+    }
+
+    private static let hexDigits = CharacterSet(charactersIn: "0123456789abcdef")
+
+    /// `text` without the characters XML 1.0 cannot carry (most C0 controls,
+    /// U+FFFE, U+FFFF): written into a digest they made it unreadable, and an
+    /// unreadable keystore file is a title gone from the list.
+    static func xmlSafeText(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { scalar in
+            switch scalar.value {
+            case 0x9, 0xA, 0xD: return true
+            case 0x20...0xD7FF, 0xE000...0xFFFD, 0x10000...0x10FFFF: return true
+            default: return false
+            }
+        }))
+    }
+
+    /// This bundle with every entry checked and spelled one way: ids as
+    /// `urn:uuid:` + lower case, keys as 32 lower-case hex digits, key types
+    /// as one of `keyTypes`, free text without characters XML cannot hold.
+    /// Throws `DigestError.invalidEntry` for the first entry that is none of
+    /// those, `DigestError.noKeys` for a bundle without keys.
+    public func validated() throws -> DCPKeyBundle {
+        guard !keys.isEmpty else { throw DigestError.noKeys }
+        var out = self
+        out.packageName = Self.safePackageName(packageName)
+        out.contentTitle = Self.xmlSafeText(contentTitle)
+        out.createdISO8601 = Self.xmlSafeText(createdISO8601)
+        var valueByKeyID: [UUID: String] = [:]
+        for (index, key) in keys.enumerated() {
+            func refuse(_ problem: EntryProblem) -> DigestError {
+                .invalidEntry(index: index + 1, problem: problem)
+            }
+            let type = key.keyType.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.keyTypes.contains(type) else {
+                throw refuse(.unknownKeyType(String(Self.xmlSafeText(type).prefix(16))))
+            }
+            guard let keyID = Self.canonicalUUID(key.keyID) else { throw refuse(.notAUUID(field: "KeyId")) }
+            guard let cplID = Self.canonicalUUID(key.cplID) else { throw refuse(.notAUUID(field: "CPL id")) }
+            guard let assetID = Self.canonicalUUID(key.assetID) else { throw refuse(.notAUUID(field: "asset id")) }
+            var reelID: UUID?
+            if let text = key.reelID, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let id = Self.canonicalUUID(text) else { throw refuse(.notAUUID(field: "reel id")) }
+                reelID = id
+            }
+            let hex = key.keyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard hex.count == 32, hex.unicodeScalars.allSatisfy(Self.hexDigits.contains)
+            else { throw refuse(.notAnAESKey) }
+            if let seen = valueByKeyID[keyID], seen != hex { throw refuse(.twoValues(keyID: keyID)) }
+            valueByKeyID[keyID] = hex
+            out.keys[index] = Key(keyType: type, keyID: keyID, keyHex: hex,
+                                  cplID: cplID, assetID: assetID, reelID: reelID,
+                                  annotationText: key.annotationText.map(Self.xmlSafeText),
+                                  cplName: key.cplName.map(Self.xmlSafeText))
+        }
+        return out
+    }
+
     // MARK: Persistence
 
     /// Overridable store location, so tests never touch the real keystore.
@@ -180,10 +286,14 @@ public struct DCPKeyBundle: Codable, Sendable {
 
     // MARK: Never replacing another title's keys
 
-    /// Keys by normalised key id.
+    /// Keys by canonical key id: a trailing space, an upper-case digit or a
+    /// `URN:UUID:` prefix no longer makes the same key id a different one.
     private var keyTable: [String: String] {
         var table: [String: String] = [:]
-        for key in keys { table[Self.normalizeUUID(key.keyID)] = key.keyHex.lowercased() }
+        for key in keys {
+            table[Self.normalizeUUID(key.keyID)] = key.keyHex
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
         return table
     }
 
@@ -197,6 +307,29 @@ public struct DCPKeyBundle: Codable, Sendable {
     func conflicts(with other: DCPKeyBundle) -> Bool {
         let mine = keyTable
         return other.keyTable.contains { id, hex in mine[id].map { $0 != hex } ?? false }
+    }
+
+    /// The key ids this bundle and `other` give different values.
+    public func conflictingKeyIDs(with other: DCPKeyBundle) -> Set<UUID> {
+        let mine = keyTable
+        return Set(other.keyTable.compactMap { id, hex in
+            mine[id].flatMap { $0 != hex ? UUID(uuidString: id) : nil }
+        })
+    }
+
+    /// The key ids the keystore holds under more than one value — a title
+    /// whose keys a foreign key file contradicts. `DCPContentKeyResolver`
+    /// settles these against the essence when the package is at hand; a UI
+    /// listing the keystore can flag them.
+    public static func keystoreConflicts() -> Set<UUID> {
+        DCPContentKeyResolver.conflictingKeyIDs(in: allStored())
+    }
+
+    /// The key ids this bundle gives a value some keystore file disagrees
+    /// with. Worth asking before `saveToKeystore()`, to tell the operator
+    /// that the file they just loaded contradicts keys already on this Mac.
+    public func conflictsWithKeystore() -> Set<UUID> {
+        Self.allStored().reduce(into: Set<UUID>()) { $0.formUnion(conflictingKeyIDs(with: $1)) }
     }
 
     /// This bundle plus `other`'s keys that it lacks.
@@ -238,6 +371,11 @@ public struct DCPKeyBundle: Codable, Sendable {
     /// with these is merged into; one that disagrees about a key, or cannot be
     /// read, is left alone and this bundle takes the next free name.
     private func storeInKeystore() throws -> URL {
+        let bundle = try validated()
+        return try bundle.storeValidatedInKeystore()
+    }
+
+    private func storeValidatedInKeystore() throws -> URL {
         let directory = Self.keystoreDirectory
         try PrivateFiles.ensureDirectory(directory)
         let stem = (keystoreFilename as NSString).deletingPathExtension
@@ -284,10 +422,14 @@ public struct DCPKeyBundle: Codable, Sendable {
     /// URI so a future revision can change the schema without ambiguity.
     public static let digestNamespace = "https://alpha-sub.com/ns/dcp-digest/1"
 
-    private static func xmlEscaped(_ s: String) -> String {
+    /// Text for an element body or an attribute value: the five markup
+    /// characters escaped, characters XML cannot carry dropped. EVERY value
+    /// written into a digest goes through this, ids and keys included — a
+    /// bundle built in code is not validated until it is written.
+    static func xmlEscaped(_ s: String) -> String {
         var out = ""
         out.reserveCapacity(s.count)
-        for ch in s {
+        for ch in xmlSafeText(s) {
             switch ch {
             case "&":  out += "&amp;"
             case "<":  out += "&lt;"
@@ -322,8 +464,7 @@ public struct DCPKeyBundle: Codable, Sendable {
     }
 
     private static func urn(_ s: String) -> String {
-        let bare = s.replacingOccurrences(of: "urn:uuid:", with: "").lowercased()
-        return "urn:uuid:\(bare)"
+        "urn:uuid:\(normalizeUUID(s))"
     }
 
     /// This bundle as a DCP digest document.
@@ -405,7 +546,7 @@ public struct DCPKeyBundle: Codable, Sendable {
             let cplKeys = byCPL[cplID] ?? []
             let name = cplKeys.compactMap(\.cplName).first ?? contentTitle
             lines.append("        <Composition>")
-            lines.append("            <Id>\(cplID)</Id>")
+            lines.append("            <Id>\(Self.xmlEscaped(cplID))</Id>")
             lines.append("            <AnnotationText>\(Self.xmlEscaped(name))</AnnotationText>")
             lines.append("            <ContentTitleText>\(Self.xmlEscaped(name))</ContentTitleText>")
             lines.append("            <ReelList>")
@@ -455,19 +596,19 @@ public struct DCPKeyBundle: Codable, Sendable {
 
             for reelID in reelOrder {
                 lines.append("                <Reel>")
-                lines.append("                    <Id>\(reelID)</Id>")
+                lines.append("                    <Id>\(Self.xmlEscaped(reelID))</Id>")
                 let assets = (byReel[reelID] ?? []).sorted {
                     (order[$0.keyType] ?? 9) < (order[$1.keyType] ?? 9)
                 }
                 for asset in assets {
                     let element = Self.digestElement(forKeyType: asset.keyType)
                     lines.append("                    <\(element)>")
-                    lines.append("                        <Id>\(Self.urn(asset.assetID))</Id>")
+                    lines.append("                        <Id>\(Self.xmlEscaped(Self.urn(asset.assetID)))</Id>")
                     if let text = asset.annotationText, !text.isEmpty {
                         lines.append("                        <AnnotationText>\(Self.xmlEscaped(text))</AnnotationText>")
                     }
-                    lines.append("                        <KeyId>\(Self.urn(asset.keyID))</KeyId>")
-                    lines.append("                        <Key>\(asset.keyHex.lowercased())</Key>")
+                    lines.append("                        <KeyId>\(Self.xmlEscaped(Self.urn(asset.keyID)))</KeyId>")
+                    lines.append("                        <Key>\(Self.xmlEscaped(asset.keyHex.lowercased()))</Key>")
                     lines.append("                    </\(element)>")
                 }
                 lines.append("                </Reel>")
@@ -522,9 +663,10 @@ public struct DCPKeyBundle: Codable, Sendable {
     @discardableResult
     public func write(besides packageURL: URL,
                       destinations: DigestDestinations = .default) throws -> [URL] {
-        let data = Data(dcpDigXML().utf8)
+        let bundle = try validated()
+        let data = Data(bundle.dcpDigXML().utf8)
         let easyData = destinations.alsoEasyDCPCompatible
-            ? Data(dcpDigXML(flavour: .easyDCPCompatible).utf8) : nil
+            ? Data(bundle.dcpDigXML(flavour: .easyDCPCompatible).utf8) : nil
         var written: [URL] = []
 
         /// One directory's worth of copies. Sibling, not inside: a key file
@@ -554,14 +696,12 @@ public struct DCPKeyBundle: Codable, Sendable {
         //    It is the failsafe that makes a lost key file survivable, and an
         //    operator who unticks "beside the package" is choosing where the
         //    delivery copy goes, not asking to be left with none.
-        written.append(try storeInKeystore())
+        written.append(try bundle.storeValidatedInKeystore())
         return written
     }
 
     public static func load(from url: URL) throws -> DCPKeyBundle {
-        var bundle = try JSONDecoder().decode(DCPKeyBundle.self, from: Data(contentsOf: url))
-        bundle.packageName = safePackageName(bundle.packageName)
-        return bundle
+        try JSONDecoder().decode(DCPKeyBundle.self, from: Data(contentsOf: url)).validated()
     }
 
     /// Writes the bundle to the keystore only (no sibling copy) — used when
@@ -577,11 +717,15 @@ public struct DCPKeyBundle: Codable, Sendable {
 
     // MARK: - Content-key resolution (for decrypting essence at playback)
 
-    private static func normalizeUUID(_ s: String) -> String {
-        s.replacingOccurrences(of: "urn:uuid:", with: "").lowercased()
+    /// A key id as one string, whatever its spelling — the UUID in lower
+    /// case without `urn:uuid:`. Text that is not a UUID comes back trimmed
+    /// and lower-cased, so it can never equal a real one.
+    static func normalizeUUID(_ s: String) -> String {
+        if let uuid = canonicalUUID(s) { return uuid.uuidString.lowercased() }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private static func hexToData(_ hex: String) -> Data? {
+    static func hexToData(_ hex: String) -> Data? {
         let s = hex.hasPrefix("0x") ? String(hex.dropFirst(2)) : hex
         guard s.count % 2 == 0 else { return nil }
         var d = Data(capacity: s.count / 2)
@@ -597,6 +741,10 @@ public struct DCPKeyBundle: Codable, Sendable {
     /// The 16-byte AES content key whose KeyId matches `keyID` (accepts a bare
     /// or `urn:uuid:`-prefixed uuid, case-insensitive). This is what the CPL
     /// references on an encrypted asset.
+    ///
+    /// One bundle's answer. Several bundles may disagree about a key id —
+    /// resolve through `DCPContentKeyResolver`, never by taking the first
+    /// bundle that answers.
     public func aesKey(forKeyID keyID: String) -> Data? {
         let target = Self.normalizeUUID(keyID)
         return keys.first { Self.normalizeUUID($0.keyID) == target }
@@ -635,12 +783,18 @@ public struct DCPKeyBundle: Codable, Sendable {
 
     public enum DigestError: LocalizedError {
         case unreadable, noKeys
+        /// Entry `index` (1-based) is malformed; the whole file is refused.
+        case invalidEntry(index: Int, problem: EntryProblem)
         public var errorDescription: String? {
             switch self {
             case .unreadable:
                 return String(localized: "That file isn't a readable DCP digest (.dcpdig / .keys.json).")
             case .noKeys:
                 return String(localized: "No content keys were found in that digest.")
+            case .invalidEntry(let index, let problem):
+                // String(index), not index: an interpolated Int makes the
+                // runtime key "%lld", which the catalog extractor cannot see.
+                return String(localized: "That key file was refused — entry \(String(index)): \(problem.localizedDescription)")
             }
         }
     }
@@ -654,12 +808,10 @@ public struct DCPKeyBundle: Codable, Sendable {
             || text.contains("<dcpdig") || text.contains("dcp-digest") {
             let stem = url.deletingPathExtension().lastPathComponent
             var bundle = try fromDCPDig(data: data, fallbackName: stem)
-            bundle.packageName = packageName(fromStoredStem: stem, of: bundle)
+            bundle.packageName = safePackageName(packageName(fromStoredStem: stem, of: bundle))
             return bundle
         }
-        var bundle = try JSONDecoder().decode(DCPKeyBundle.self, from: data)
-        bundle.packageName = safePackageName(bundle.packageName)
-        return bundle
+        return try JSONDecoder().decode(DCPKeyBundle.self, from: data).validated()
     }
 
     /// Parses a Fraunhofer/EasyDCP `.dcpdig` (namespace
@@ -674,11 +826,10 @@ public struct DCPKeyBundle: Codable, Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         func uuid(_ s: String?) -> UUID? {
-            guard var v = s else { return nil }
-            if v.lowercased().hasPrefix("urn:uuid:") { v = String(v.dropFirst(9)) }
-            return UUID(uuidString: v)
+            s.flatMap(canonicalUUID)
         }
-        let assetKinds = ["MainPicture": "MDIK", "MainSound": "MDAK", "MainSubtitle": "MDSK"]
+        // In reel order, so entry numbers in a refusal point at the file.
+        let assetKinds = [("MainPicture", "MDIK"), ("MainSound", "MDAK"), ("MainSubtitle", "MDSK")]
 
         /// A child element's own text, NOT a descendant's.
         ///
@@ -692,6 +843,10 @@ public struct DCPKeyBundle: Codable, Sendable {
         }
 
         var keys: [Key] = []
+        var entry = 0
+        func refuse(_ problem: EntryProblem) -> DigestError {
+            .invalidEntry(index: max(entry, 1), problem: problem)
+        }
         var title = fallbackName
         var interop: Bool?
         if let mode = (try? doc.nodes(forXPath: "//*[local-name()='InteropMode']"))?
@@ -699,20 +854,33 @@ public struct DCPKeyBundle: Codable, Sendable {
             interop = (mode.lowercased() == "true")
         }
         let comps = (try? doc.nodes(forXPath: "//*[local-name()='Composition']")) ?? []
+        // An asset that carries neither KeyId nor Key is a plaintext asset
+        // listed for completeness and is skipped, as before. One that carries
+        // either must carry both, well formed, under a composition and reel
+        // whose ids are UUIDs — otherwise the file is refused, not trimmed to
+        // the entries that happened to parse.
         for comp in comps {
-            guard let cplID = uuid(childText(comp, "Id")) else { continue }
+            let cplID = uuid(childText(comp, "Id"))
             let cplName = childText(comp, "ContentTitleText")
                 ?? childText(comp, "AnnotationText")
             if let t = cplName, !t.isEmpty { title = t }
             for reel in (try? comp.nodes(forXPath: ".//*[local-name()='Reel']")) ?? [] {
-                let reelID = uuid(childText(reel, "Id"))
+                let reelText = childText(reel, "Id")
+                let reelID = uuid(reelText)
                 for (tag, type) in assetKinds {
                     guard let asset = (try? reel.nodes(forXPath: ".//*[local-name()='\(tag)']"))?.first
                     else { continue }
-                    guard let assetID = uuid(text(asset, "Id")),
-                          let keyID = uuid(text(asset, "KeyId")),
-                          let hex = text(asset, "Key"), hex.count == 32 else { continue }
-                    keys.append(Key(keyType: type, keyID: keyID, keyHex: hex.lowercased(),
+                    let keyText = text(asset, "KeyId"), hex = text(asset, "Key")
+                    if keyText == nil && hex == nil { continue }
+                    entry += 1
+                    guard let cplID else { throw refuse(.notAUUID(field: "CPL id")) }
+                    if let reelText, !reelText.isEmpty, reelID == nil {
+                        throw refuse(.notAUUID(field: "reel id"))
+                    }
+                    guard let assetID = uuid(text(asset, "Id")) else { throw refuse(.notAUUID(field: "asset id")) }
+                    guard let keyID = uuid(keyText) else { throw refuse(.notAUUID(field: "KeyId")) }
+                    guard let hex else { throw refuse(.notAnAESKey) }
+                    keys.append(Key(keyType: type, keyID: keyID, keyHex: hex,
                                     cplID: cplID, assetID: assetID,
                                     reelID: reelID,
                                     annotationText: childText(asset, "AnnotationText"),
@@ -721,7 +889,7 @@ public struct DCPKeyBundle: Codable, Sendable {
             }
         }
         guard !keys.isEmpty else { throw DigestError.noKeys }
-        return DCPKeyBundle(packageName: safePackageName(fallbackName), contentTitle: title,
-                            createdISO8601: "", keys: keys, isInterop: interop)
+        return try DCPKeyBundle(packageName: safePackageName(fallbackName), contentTitle: title,
+                                createdISO8601: "", keys: keys, isInterop: interop).validated()
     }
 }
