@@ -296,13 +296,15 @@ public struct WebVTTImporter: FormatImporter {
     private static func parseWebVTTTimecode(_ str: String, frameRate: FrameRate) -> Timecode? {
         let s = str.trimmingCharacters(in: .whitespaces)
 
-        let hhmmssmmm = #/^(\d{2,}):(\d{2}):(\d{2})[.,](\d{3})$/#
+        // [0-9], not \d: a Regex's \d matches every Unicode decimal digit,
+        // which Int(_:) does not parse; the hours group is unbounded and
+        // twenty digits are not an Int either. Each force unwrap here crashed
+        // the app on a few bytes of WebVTT (security review 2026-12-02, L-1).
+        let hhmmssmmm = #/^([0-9]{2,}):([0-9]{2}):([0-9]{2})[.,]([0-9]{3})$/#
         if #available(macOS 13.0, *) {
-            // The hours group is unbounded: twenty digits are not an Int, and
-            // the force unwrap crashed on them (L-1). Not a time, then.
             if let match = try? hhmmssmmm.wholeMatch(in: s) {
-                guard let h = Int(match.1) else { return nil }
-                let m = Int(match.2)!, sec = Int(match.3)!, ms = Int(match.4)!
+                guard let h = Int(match.1), let m = Int(match.2),
+                      let sec = Int(match.3), let ms = Int(match.4) else { return nil }
                 let total = Timecode.clockSeconds(h: h, m: m, s: sec) + Double(ms) / 1000.0
                 return Timecode.fromSeconds(total, frameRate: frameRate, rounding: .nearest)
             }
@@ -316,10 +318,10 @@ public struct WebVTTImporter: FormatImporter {
             }
         }
 
-        let mmmssmmm = #/^(\d{1,2}):(\d{2})[.,](\d{3})$/#
+        let mmmssmmm = #/^([0-9]{1,2}):([0-9]{2})[.,]([0-9]{3})$/#
         if #available(macOS 13.0, *) {
             if let match = try? mmmssmmm.wholeMatch(in: s) {
-                let m = Int(match.1)!, sec = Int(match.2)!, ms = Int(match.3)!
+                guard let m = Int(match.1), let sec = Int(match.2), let ms = Int(match.3) else { return nil }
                 let total = Double(m * 60 + sec) + Double(ms) / 1000.0
                 return Timecode.fromSeconds(total, frameRate: frameRate, rounding: .nearest)
             }

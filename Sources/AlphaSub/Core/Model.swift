@@ -219,19 +219,23 @@ public struct Timecode: Codable, Equatable, Comparable, Hashable {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Try HH:MM:SS:FF or HH:MM:SS;FF
-        let smptePattern = #/^(\d{1,2}):(\d{2}):(\d{2})[:;](\d{2})$/#  // requires Swift 5.7+ regex
+        // [0-9], not \d: a Regex's \d matches every Unicode decimal digit,
+        // which Int(_:) does not parse, and the force unwrap that followed
+        // crashed on "00:00:٠١,000" — a 34-byte SRT (security review
+        // 2026-12-02, L-1).
+        let smptePattern = #/^([0-9]{1,2}):([0-9]{2}):([0-9]{2})[:;]([0-9]{2})$/#  // requires Swift 5.7+ regex
         if #available(macOS 13.0, *) {
-            if let match = try? smptePattern.wholeMatch(in: trimmed) {
-                let h = Int(match.1)!, m = Int(match.2)!, s = Int(match.3)!, f = Int(match.4)!
+            if let match = try? smptePattern.wholeMatch(in: trimmed),
+               let h = Int(match.1), let m = Int(match.2), let s = Int(match.3), let f = Int(match.4) {
                 return Timecode(h: h, m: m, s: s, f: f, frameRate: frameRate)
             }
         }
 
         // Try HH:MM:SS,mmm (milliseconds)
-        let msPattern = #/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/#
+        let msPattern = #/^([0-9]{1,2}):([0-9]{2}):([0-9]{2})[,.]([0-9]{1,3})$/#
         if #available(macOS 13.0, *) {
-            if let match = try? msPattern.wholeMatch(in: trimmed) {
-                let h = Int(match.1)!, m = Int(match.2)!, s = Int(match.3)!, ms = Int(match.4)!
+            if let match = try? msPattern.wholeMatch(in: trimmed),
+               let h = Int(match.1), let m = Int(match.2), let s = Int(match.3), let ms = Int(match.4) {
                 let total = clockSeconds(h: h, m: m, s: s) + Double(ms) / 1000.0
                 // Millisecond stamps are authored frame boundaries rounded to
                 // whole milliseconds, so snap to the closest frame rather than

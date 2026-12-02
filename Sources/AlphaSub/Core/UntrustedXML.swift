@@ -36,6 +36,8 @@ public enum UntrustedXML {
         case unsupportedEncoding(String)
         /// Text that could not be decoded to check it.
         case undecodable
+        /// Elements nested deeper than `maxDepth`.
+        case nestedTooDeep
 
         public var errorDescription: String? {
             switch self {
@@ -47,6 +49,8 @@ public enum UntrustedXML {
                 return "The XML document uses an encoding that is not accepted (\(name))."
             case .undecodable:
                 return "The XML document's text could not be decoded."
+            case .nestedTooDeep:
+                return "The XML document nests its elements too deeply."
             }
         }
     }
@@ -125,6 +129,7 @@ public enum UntrustedXML {
         try checkDeclaredEncoding(of: data, detected: nil)
         if data.range(of: Data("<!ENTITY".utf8)) != nil { throw Refusal.entityDeclaration }
         try checkDoctypes(in: data)
+        try checkDepth(of: data)
     }
 
     /// The same check for text already decoded by the caller.
@@ -137,6 +142,84 @@ public enum UntrustedXML {
         try checkDeclaredEncoding(of: utf8, detected: detected)
         if utf8.range(of: Data("<!ENTITY".utf8)) != nil { throw Refusal.entityDeclaration }
         try checkDoctypes(in: utf8)
+        try checkDepth(of: utf8)
+    }
+
+    /// The deepest element nesting accepted. Every reader of a parsed
+    /// document walks it recursively — TTML's text collection, the DCP
+    /// importers' element search — and 100 000 nested elements overflowed the
+    /// stack (security review 2026-12-02, L-1). Real documents nest a few
+    /// dozen levels at most: a CPL about ten, an FCPXML with nested spines a
+    /// few dozen.
+    public static let maxDepth = 256
+
+    private enum Markup {
+        static let commentOpen = Array("<!--".utf8), commentClose = Array("-->".utf8)
+        static let cdataOpen = Array("<![CDATA[".utf8), cdataClose = Array("]]>".utf8)
+        static let piOpen = Array("<?".utf8), piClose = Array("?>".utf8)
+        static let declOpen = Array("<!".utf8), tagClose = Array(">".utf8)
+    }
+
+    /// Throws `nestedTooDeep` when elements nest past `limit`. One pass over
+    /// the bytes of an ASCII-transparent document: comments, CDATA,
+    /// processing instructions and declarations are skipped, quoted attribute
+    /// values may hold `>`, and `<x/>` opens nothing.
+    public static func checkDepth(of data: Data, limit: Int = maxDepth) throws {
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let b = raw.bindMemory(to: UInt8.self)
+            let n = b.count
+            let lt = UInt8(ascii: "<"), gt = UInt8(ascii: ">"), slash = UInt8(ascii: "/")
+            func starts(_ i: Int, _ t: [UInt8]) -> Bool {
+                guard i + t.count <= n else { return false }
+                for k in 0..<t.count where b[i + k] != t[k] { return false }
+                return true
+            }
+            /// Index just past the next `t` at or after `i`, or `n`.
+            func skip(from i: Int, past t: [UInt8]) -> Int {
+                var j = i
+                while j + t.count <= n {
+                    if b[j] == t[0], starts(j, t) { return j + t.count }
+                    j += 1
+                }
+                return n
+            }
+            var depth = 0
+            var i = 0
+            while i < n {
+                guard b[i] == lt else { i += 1; continue }
+                if starts(i, Markup.commentOpen) { i = skip(from: i + 4, past: Markup.commentClose); continue }
+                if starts(i, Markup.cdataOpen) { i = skip(from: i + 9, past: Markup.cdataClose); continue }
+                if starts(i, Markup.piOpen) { i = skip(from: i + 2, past: Markup.piClose); continue }
+                if starts(i, Markup.declOpen) { i = skip(from: i + 2, past: Markup.tagClose); continue }
+                if i + 1 < n, b[i + 1] == slash {
+                    depth = max(0, depth - 1)
+                    i = skip(from: i + 2, past: Markup.tagClose)
+                    continue
+                }
+                // A start tag: find its end outside quoted values.
+                var j = i + 1
+                var quote: UInt8 = 0
+                var previous: UInt8 = 0
+                while j < n {
+                    let c = b[j]
+                    if quote != 0 {
+                        if c == quote { quote = 0 }
+                    } else if c == UInt8(ascii: "\"") || c == UInt8(ascii: "'") {
+                        quote = c
+                    } else if c == gt {
+                        break
+                    } else if c != 0x20, c != 0x09, c != 0x0A, c != 0x0D {
+                        previous = c
+                    }
+                    j += 1
+                }
+                if previous != slash {
+                    depth += 1
+                    if depth > limit { throw Refusal.nestedTooDeep }
+                }
+                i = j + 1
+            }
+        }
     }
 
     /// Every `<!DOCTYPE` must be the bare form `<!DOCTYPE name>`.

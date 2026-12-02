@@ -134,8 +134,14 @@ public final class VideoProbe {
 
     private func extractTimecodeFromMetadata(_ asset: AVAsset, videoFrameRate: FrameRate?) async throws -> Timecode? {
         let metadataItems = try await asset.load(.metadata)
-        let tcPattern = try? NSRegularExpression(pattern: #"^(\d{2}):(\d{2}):(\d{2})[:;](\d{2})$"#)
-        let msPattern = try? NSRegularExpression(pattern: #"^(\d{2}):(\d{2}):(\d{2})[,.](\d{1,3})$"#)
+        // [0-9], not \d: ICU's \d matches every Unicode decimal digit, which
+        // Int(_:) does not parse, and a file's timecode metadata crashed the
+        // force unwraps that used to follow (security review 2026-12-02, L-1).
+        let tcPattern = try? NSRegularExpression(pattern: #"^([0-9]{2}):([0-9]{2}):([0-9]{2})[:;]([0-9]{2})$"#)
+        let msPattern = try? NSRegularExpression(pattern: #"^([0-9]{2}):([0-9]{2}):([0-9]{2})[,.]([0-9]{1,3})$"#)
+        func field(_ match: NSTextCheckingResult, _ i: Int, in text: String) -> Int? {
+            Range(match.range(at: i), in: text).flatMap { Int(text[$0]) }
+        }
         // Use the video track's frame rate when available so the frame count
         // derived from the metadata timecode matches the video. Falls back to
         // 25 fps only when the video track couldn't be probed.
@@ -150,19 +156,15 @@ public final class VideoProbe {
 
             if let match = tcPattern?.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
                match.numberOfRanges == 5 {
-                let h = Int(trimmed[Range(match.range(at: 1), in: trimmed)!])!
-                let m = Int(trimmed[Range(match.range(at: 2), in: trimmed)!])!
-                let s = Int(trimmed[Range(match.range(at: 3), in: trimmed)!])!
-                let f = Int(trimmed[Range(match.range(at: 4), in: trimmed)!])!
+                guard let h = field(match, 1, in: trimmed), let m = field(match, 2, in: trimmed),
+                      let s = field(match, 3, in: trimmed), let f = field(match, 4, in: trimmed) else { continue }
                 return Timecode(h: h, m: m, s: s, f: f, frameRate: frameRate)
             }
             if let match = msPattern?.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
                match.numberOfRanges == 5 {
-                let h = Int(trimmed[Range(match.range(at: 1), in: trimmed)!])!
-                let m = Int(trimmed[Range(match.range(at: 2), in: trimmed)!])!
-                let s = Int(trimmed[Range(match.range(at: 3), in: trimmed)!])!
-                let ms = Int(trimmed[Range(match.range(at: 4), in: trimmed)!])!
-                let totalSeconds = Double(h * 3600 + m * 60 + s) + Double(ms) / 1000.0
+                guard let h = field(match, 1, in: trimmed), let m = field(match, 2, in: trimmed),
+                      let s = field(match, 3, in: trimmed), let ms = field(match, 4, in: trimmed) else { continue }
+                let totalSeconds = Timecode.clockSeconds(h: h, m: m, s: s) + Double(ms) / 1000.0
                 return Timecode.fromSeconds(totalSeconds, frameRate: frameRate)
             }
         }
