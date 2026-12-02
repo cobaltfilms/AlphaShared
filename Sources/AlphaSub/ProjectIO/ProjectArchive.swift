@@ -98,39 +98,29 @@ public enum ProjectArchive {
 
     // MARK: Read
 
+    /// The most any one entry may inflate to, and the three together.
+    ///
+    /// The archive used to be unpacked whole with `ditto -x`, which inflates
+    /// every entry to whatever its stream produces — the sizes a zip states
+    /// are not checked, so a few kilobytes could fill the disk (security
+    /// review 2026-12-02, L-1). Now only the three known entries are read, in
+    /// memory, and inflation stops at these caps. A 1 GB spectrogram is about
+    /// twenty hours of audio; a project file is a few megabytes.
+    public static let maxEntryBytes = 1 << 30
+    public static let maxTotalBytes = 2 << 30
+
     public static func read(from url: URL) throws
         -> (document: SubtitleDocument, waveform: Waveform?, spectrogram: SpectrogramData?) {
-        let fm = FileManager.default
-        let outDir = fm.temporaryDirectory
-            .appendingPathComponent("alphasub-open-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: outDir) }
+        let entries = try ProjectZip.read([projectEntry, waveformEntry, spectrogramEntry], from: url,
+                                          maxEntryBytes: maxEntryBytes, maxTotalBytes: maxTotalBytes)
 
-        try runDitto(["-x", "-k", url.path, outDir.path],
-                     failure: "Could not read the project archive — it may be corrupt.")
-
-        let projectURL = outDir.appendingPathComponent(projectEntry)
-        guard fm.fileExists(atPath: projectURL.path) else {
+        guard let projectData = entries[projectEntry] else {
             throw ArchiveError.message(String(localized: "This doesn't look like an AlphaSUB project (no \(projectEntry))."))
         }
-        let document = try JSONDecoder().decode(SubtitleDocument.self,
-                                                from: Data(contentsOf: projectURL))
+        let document = try JSONDecoder().decode(SubtitleDocument.self, from: projectData)
 
-        var waveform: Waveform?
-        let waveformURL = outDir.appendingPathComponent(waveformEntry)
-        if fm.fileExists(atPath: waveformURL.path),
-           let data = try? Data(contentsOf: waveformURL),
-           let decoded = decodeWaveform(data) {
-            waveform = decoded
-        }
-
-        var spectrogram: SpectrogramData?
-        let spectrogramURL = outDir.appendingPathComponent(spectrogramEntry)
-        if fm.fileExists(atPath: spectrogramURL.path),
-           let data = try? Data(contentsOf: spectrogramURL) {
-            spectrogram = decodeSpectrogram(data)
-        }
-
+        let waveform = entries[waveformEntry].flatMap(decodeWaveform)
+        let spectrogram = entries[spectrogramEntry].flatMap(decodeSpectrogram)
         return (document, waveform, spectrogram)
     }
 
@@ -183,7 +173,7 @@ public enum ProjectArchive {
             _ = readU32() // version (only v1 today)
             let duration = Double(bitPattern: readU64())
             let count = Int(readU32())
-            guard data.count >= offset + count * MemoryLayout<Float>.size else { return nil }
+            guard count <= (data.count - offset) / MemoryLayout<Float>.size else { return nil }
             var samples = [Float](repeating: 0, count: count)
             for i in 0..<count {
                 samples[i] = raw.loadUnaligned(fromByteOffset: offset + i * 4, as: Float.self)
@@ -247,7 +237,10 @@ public enum ProjectArchive {
             let maxFrequency = readF64()
 
             let magCount = Int(readU32())
-            guard data.count >= offset + magCount else { return nil }
+            // Both grid counts are the file's, and their product overflowed
+            // in the image code for values near 2^32 (L-1): no such grid.
+            let (_, overflow) = frames.multipliedReportingOverflow(by: bins)
+            guard !overflow, magCount <= data.count - offset else { return nil }
             var magnitudes = [UInt8](repeating: 0, count: magCount)
             magnitudes.withUnsafeMutableBytes { dst in
                 dst.copyMemory(from: UnsafeRawBufferPointer(start: base + offset, count: magCount))
@@ -256,7 +249,7 @@ public enum ProjectArchive {
 
             guard data.count >= offset + 4 else { return nil }
             let voiceCount = Int(readU32())
-            guard data.count >= offset + voiceCount * 4 else { return nil }
+            guard voiceCount <= (data.count - offset) / 4 else { return nil }
             var voiceness = [Float](repeating: 0, count: voiceCount)
             for i in 0..<voiceCount {
                 voiceness[i] = raw.loadUnaligned(fromByteOffset: offset + i * 4, as: Float.self)

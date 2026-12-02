@@ -344,7 +344,9 @@ let package = Package(
         ),
         .testTarget(
             name: "AlphaSubWaveformTests",
-            dependencies: ["AlphaSubWaveform"],
+            // ProjectIO: the spectrogram a project archive carries is what
+            // the image code draws, so its crafted-archive tests live here.
+            dependencies: ["AlphaSubWaveform", "AlphaSubProjectIO"],
             path: "Tests/WaveformTests"
         ),
         .testTarget(

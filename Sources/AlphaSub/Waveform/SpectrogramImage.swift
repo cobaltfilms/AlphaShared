@@ -24,8 +24,7 @@ public enum SpectrogramImage {
     /// Build the full-resolution image. `intensity` (≥0) scales opacity.
     /// Returns nil if the data is empty or a bitmap context can't be created.
     public static func make(from data: SpectrogramData, intensity: Float = 1.0) -> CGImage? {
-        guard data.frames > 0, data.bins > 0,
-              data.magnitudes.count >= data.frames * data.bins else { return nil }
+        guard hasGrid(data) else { return nil }
         return colorize(magnitudes: data.magnitudes, width: data.frames, height: data.bins,
                         intensity: intensity)
     }
@@ -36,8 +35,7 @@ public enum SpectrogramImage {
     public static func makePyramid(
         from data: SpectrogramData, intensity: Float = 1.0, maxLevels: Int = 8
     ) -> SpectrogramImagePyramid? {
-        guard data.frames > 0, data.bins > 0,
-              data.magnitudes.count >= data.frames * data.bins else { return nil }
+        guard hasGrid(data) else { return nil }
         let bins = data.bins
         var levels: [CGImage] = []
         var mags = Array(data.magnitudes.prefix(data.frames * bins))
@@ -52,6 +50,15 @@ public enum SpectrogramImage {
             width = half
         }
         return levels.isEmpty ? nil : SpectrogramImagePyramid(levels: levels)
+    }
+
+    /// Whether `data` holds the `frames × bins` grid it claims. The counts
+    /// come from a project file, and their product overflowed — a trap —
+    /// for two values near 2^32 (security review 2026-12-02, L-1).
+    static func hasGrid(_ data: SpectrogramData) -> Bool {
+        guard data.frames > 0, data.bins > 0 else { return false }
+        let (cells, overflow) = data.frames.multipliedReportingOverflow(by: data.bins)
+        return !overflow && data.magnitudes.count >= cells
     }
 
     /// Box-filter pairs of adjacent columns (column-major `x * height + bin`);
