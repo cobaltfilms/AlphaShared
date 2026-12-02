@@ -20,24 +20,21 @@ public struct XLSXImporter: FormatImporter {
         let opts = options ?? ImportOptions()
         let frameRate = opts.targetFrameRate ?? .fps25
 
-        let entries = ZIPReader.read(data: data)
+        let entries = ZIPReader.read(data: data, only: ["xl/sharedStrings.xml", "xl/worksheets/sheet1.xml"])
         guard !entries.isEmpty else {
             throw FormatError.invalidData("Cannot open XLSX archive")
         }
 
         var sharedStrings: [String] = []
-        if let ssData = entries["xl/sharedStrings.xml"], let str = String(data: ssData, encoding: .utf8) {
-            sharedStrings = parseSharedStrings(str)
+        if let ssData = entries["xl/sharedStrings.xml"] {
+            sharedStrings = try parseSharedStrings(ssData)
         }
 
         guard let sheetData = entries["xl/worksheets/sheet1.xml"] else {
             throw FormatError.invalidData("No sheet1 found in XLSX")
         }
-        guard let sheetStr = String(data: sheetData, encoding: .utf8) else {
-            throw FormatError.invalidData("Cannot decode XLSX sheet")
-        }
 
-        let rows = parseSheetRows(sheetStr, sharedStrings: sharedStrings)
+        let rows = try parseSheetRows(sheetData, sharedStrings: sharedStrings)
         guard rows.count > 1 else {
             throw FormatError.invalidData("XLSX has no data rows")
         }
@@ -102,7 +99,7 @@ public struct XLSXImporter: FormatImporter {
                   let sec = Int(timeComps[2]),
                   let ms = Int(msPart.prefix(3))
             else { return nil }
-            return Timecode.fromSeconds(Double(h * 3600 + m * 60 + sec) + Double(ms) / 1000.0, frameRate: frameRate, rounding: .nearest)
+            return Timecode.fromSeconds(Timecode.clockSeconds(h: h, m: m, s: sec) + Double(ms) / 1000.0, frameRate: frameRate, rounding: .nearest)
         }
 
         if s.contains(":") {
@@ -117,7 +114,7 @@ public struct XLSXImporter: FormatImporter {
                 guard let h = Int(parts[0]), let m = Int(parts[1]),
                       let secFrac = Double(parts[2])
                 else { return nil }
-                return Timecode.fromSeconds(Double(h * 3600 + m * 60) + secFrac, frameRate: frameRate, rounding: .nearest)
+                return Timecode.fromSeconds(Timecode.clockSeconds(h: h, m: m, s: 0) + secFrac, frameRate: frameRate, rounding: .nearest)
             }
         }
 
@@ -174,51 +171,29 @@ public struct XLSXImporter: FormatImporter {
         return segments.isEmpty ? [TextSegment(text: trimmed, style: [])] : segments
     }
 
-    private static func parseSharedStrings(_ xml: String) -> [String] {
-        var strings: [String] = []
-        let pattern = "<t[^>]*>([^<]*)</t>"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return strings }
-        let range = NSRange(xml.startIndex..., in: xml)
-        for match in regex.matches(in: xml, options: [], range: range) {
-            if let textRange = Range(match.range(at: 1), in: xml) {
-                strings.append(String(xml[textRange]))
-            }
-        }
-        return strings
+    // Both parts are read with a streaming parser rather than patterns. The
+    // patterns read `t="s"` only when it came first among a cell's
+    // attributes — the app's own export writes it after `r` — took each rich
+    // text run for a string of its own, and left `&lt;i&gt;` escaped, so the
+    // importer never read back what the exporter wrote. Linear in the input
+    // whatever it holds; DTDs are refused first, as for every untrusted XML.
+
+    private static func parseSharedStrings(_ xml: Data) throws -> [String] {
+        let reader = SharedStringsReader()
+        try run(reader, on: xml)
+        return reader.strings
     }
 
-    private static func parseSheetRows(_ xml: String, sharedStrings: [String]) -> [[String]] {
-        let cellPattern = "<c r=\"([A-Z]+)(\\d+)\"[^>]*(?: t=\"([^\"]*)\")?[^>]*(?:>\\s*(?:<v>([^<]*)</v>)?)?"
-        guard let regex = try? NSRegularExpression(pattern: cellPattern) else { return [] }
-        let range = NSRange(xml.startIndex..., in: xml)
-        let matches = regex.matches(in: xml, options: [], range: range)
+    private static func parseSheetRows(_ xml: Data, sharedStrings: [String]) throws -> [[String]] {
+        let reader = SheetReader(sharedStrings: sharedStrings)
+        try run(reader, on: xml)
+        let cellsByRow = reader.cellsByRow
 
-        var cellsByRow: [Int: [(col: Int, value: String)]] = [:]
-        for match in matches {
-            guard let colRange = Range(match.range(at: 1), in: xml),
-                  let rowRange = Range(match.range(at: 2), in: xml),
-                  let row = Int(xml[rowRange]) else { continue }
-            let col = columnLetterToIndex(String(xml[colRange]))
-            let type = match.numberOfRanges > 3 && match.range(at: 3).location != NSNotFound
-                ? Range(match.range(at: 3), in: xml).map { String(xml[$0]) } ?? ""
-                : ""
-            let value = match.numberOfRanges > 4 && match.range(at: 4).location != NSNotFound
-                ? Range(match.range(at: 4), in: xml).map { String(xml[$0]) } ?? ""
-                : ""
-
-            let cellValue: String
-            if type == "s", let idx = Int(value), idx < sharedStrings.count {
-                cellValue = sharedStrings[idx]
-            } else {
-                cellValue = value
-            }
-            cellsByRow[row, default: []].append((col: col, value: cellValue))
-        }
-
-        guard !cellsByRow.isEmpty else { return [] }
-        let maxRow = cellsByRow.keys.max() ?? 1
+        // The rows that exist, in order. `1...maxRow` trapped on a sheet
+        // whose only row was A0 and walked a billion empty rows for one
+        // numbered 1 000 000 000 (L-1).
         var result: [[String]] = []
-        for row in 1...maxRow {
+        for row in cellsByRow.keys.sorted() {
             guard let cells = cellsByRow[row] else { continue }
             let maxCol = cells.map(\.col).max() ?? 0
             var rowArr = Array(repeating: "", count: maxCol + 1)
@@ -230,11 +205,119 @@ public struct XLSXImporter: FormatImporter {
         return result
     }
 
-    private static func columnLetterToIndex(_ letters: String) -> Int {
+    private static func run(_ delegate: XMLParserDelegate, on xml: Data) throws {
+        try UntrustedXML.check(xml)
+        let parser = XMLParser(data: xml)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = delegate
+        guard parser.parse() else {
+            throw FormatError.invalidData("Cannot read the XLSX sheet: \(parser.parserError?.localizedDescription ?? "malformed XML")")
+        }
+    }
+
+    /// `<si>` items in order; an item's text is all its `<t>` runs, except
+    /// the phonetic guides (`<rPh>`) Excel stores beside East Asian text.
+    private final class SharedStringsReader: NSObject, XMLParserDelegate {
+        var strings: [String] = []
+        private var current: String?
+        private var inText = false
+        private var phonetic = 0
+
+        func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                    qualifiedName: String?, attributes: [String: String] = [:]) {
+            switch name {
+            case "si": current = ""
+            case "rPh": phonetic += 1
+            case "t": inText = current != nil && phonetic == 0
+            default: break
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if inText { current? += string }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+            switch name {
+            case "si":
+                strings.append(current ?? "")
+                current = nil
+            case "rPh": phonetic = max(0, phonetic - 1)
+            case "t": inText = false
+            default: break
+            }
+        }
+    }
+
+    /// Cell values by row: a shared string, an inline string or the raw value.
+    private final class SheetReader: NSObject, XMLParserDelegate {
+        let sharedStrings: [String]
+        var cellsByRow: [Int: [(col: Int, value: String)]] = [:]
+        private var cell: (row: Int, col: Int, type: String)?
+        private var text = ""
+        private var inValue = false
+
+        init(sharedStrings: [String]) { self.sharedStrings = sharedStrings }
+
+        func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                    qualifiedName: String?, attributes: [String: String] = [:]) {
+            switch name {
+            case "c":
+                cell = nil
+                text = ""
+                // Excel stops at column XFD and row 1 048 576. A cell named
+                // past either is not one this importer reads — and a row
+                // array as wide as "ZZZZZZZZ" was a multi-gigabyte allocation
+                // (L-1).
+                guard let ref = attributes["r"],
+                      let split = ref.firstIndex(where: { $0.isNumber }),
+                      let row = Int(ref[split...]), row >= 1, row <= maxRows,
+                      let col = columnLetterToIndex(String(ref[..<split])), col >= 0
+                else { return }
+                cell = (row, col, attributes["t"] ?? "")
+            case "v", "t":
+                inValue = cell != nil
+            default: break
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if inValue { text += string }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+            switch name {
+            case "v", "t":
+                inValue = false
+            case "c":
+                guard let c = cell else { return }
+                let value: String
+                if c.type == "s", let idx = Int(text.trimmingCharacters(in: .whitespaces)),
+                   idx >= 0, idx < sharedStrings.count {
+                    value = sharedStrings[idx]
+                } else {
+                    value = text
+                }
+                cellsByRow[c.row, default: []].append((col: c.col, value: value))
+                cell = nil
+            default: break
+            }
+        }
+    }
+
+    /// Excel's last row and column (XFD).
+    static let maxRows = 1_048_576
+    static let maxColumns = 16_384
+
+    /// "A" → 0, "AB" → 27; nil past Excel's last column, before the sum can
+    /// overflow (fifteen letters did, L-1).
+    static func columnLetterToIndex(_ letters: String) -> Int? {
         var result = 0
         for char in letters.uppercased() {
             if let val = char.asciiValue, val >= 65 {
                 result = result * 26 + Int(val - 64)
+                if result > maxColumns { return nil }
             }
         }
         return result - 1
@@ -469,86 +552,79 @@ private extension Data {
 
 // MARK: - ZIP Reader
 
-/// Minimal ZIP archive reader supporting stored (uncompressed) entries.
+/// Minimal ZIP archive reader for stored and deflated entries.
 /// Sufficient for XLSX/DOCX files where the central directory is at the end of the file.
 enum ZIPReader {
-    static func read(data: Data) -> [String: Data] {
+    /// The entries of `data` by name — only those named in `only`, when given.
+    ///
+    /// Everything read counts against `maxTotalSize`, stored or inflated:
+    /// entries may share one compressed stream, and a 33 KB archive whose
+    /// entries each inflated to the 256 MB per-entry cap held gigabytes
+    /// (security review 2026-12-02, L-1). Reading stops at the budget.
+    static func read(data: Data, only names: Set<String>? = nil) -> [String: Data] {
         var entries: [String: Data] = [:]
-        guard data.count > 22 else { return entries }
-        let signature: [UInt8] = [0x50, 0x4B, 0x05, 0x06]
-        guard let eocdRange = data.range(of: Data(signature)) else { return entries }
-        let eocdOffset = eocdRange.lowerBound
-        guard eocdOffset + 22 <= data.count else { return entries }
-
-        let totalEntries: Int = data.withUnsafeBytes { ptr -> Int in
-            let base = ptr.baseAddress!.advanced(by: eocdOffset).assumingMemoryBound(to: UInt8.self)
-            return Int(UInt16(base[10]) | (UInt16(base[11]) << 8))
-        }
-        let cdOffset: Int = data.withUnsafeBytes { ptr -> Int in
-            let base = ptr.baseAddress!.advanced(by: eocdOffset).assumingMemoryBound(to: UInt8.self)
-            let lo = UInt32(base[12]) | (UInt32(base[13]) << 8) | (UInt32(base[14]) << 16) | (UInt32(base[15]) << 24)
-            return Int(lo)
+        guard data.count >= 22 else { return entries }
+        let bytes = [UInt8](data)
+        func u16(_ i: Int) -> Int { Int(bytes[i]) | Int(bytes[i + 1]) << 8 }
+        func u32(_ i: Int) -> Int {
+            Int(bytes[i]) | Int(bytes[i + 1]) << 8 | Int(bytes[i + 2]) << 16 | Int(bytes[i + 3]) << 24
         }
 
-        var pos = cdOffset
+        // The end record is the LAST signature in the file (only a comment,
+        // at most 64 KB, may follow it): a stored entry can hold the same
+        // four bytes, and the first match was not necessarily the record.
+        var eocd = -1
+        var i = bytes.count - 22
+        while i >= max(0, bytes.count - 22 - 0xFFFF) {
+            if bytes[i] == 0x50, bytes[i + 1] == 0x4B, bytes[i + 2] == 0x05, bytes[i + 3] == 0x06 { eocd = i; break }
+            i -= 1
+        }
+        guard eocd >= 0 else { return entries }
+
+        let totalEntries = u16(eocd + 10)
+        // The directory's OFFSET is at 16; 12 holds its size. Reading the size
+        // as the offset found no entry in any real file, the app's own export
+        // included.
+        var pos = u32(eocd + 16)
+        var budget = maxTotalSize
+
         for _ in 0..<totalEntries {
-            guard pos + 46 <= data.count else { break }
-            guard data[pos] == 0x50, data[pos + 1] == 0x4B, data[pos + 2] == 0x01, data[pos + 3] == 0x02 else { break }
-            let compMethod: UInt16 = data.withUnsafeBytes { ptr in
-                let base = ptr.baseAddress!.advanced(by: pos + 10).assumingMemoryBound(to: UInt8.self)
-                return UInt16(base[0]) | (UInt16(base[1]) << 8)
-            }
-            let compSize: Int = data.withUnsafeBytes { ptr in
-                let base = ptr.baseAddress!.advanced(by: pos + 20).assumingMemoryBound(to: UInt8.self)
-                let lo = UInt32(base[0]) | (UInt32(base[1]) << 8) | (UInt32(base[2]) << 16) | (UInt32(base[3]) << 24)
-                return Int(lo)
-            }
-            let uncompSize: Int = data.withUnsafeBytes { ptr in
-                let base = ptr.baseAddress!.advanced(by: pos + 24).assumingMemoryBound(to: UInt8.self)
-                let lo = UInt32(base[0]) | (UInt32(base[1]) << 8) | (UInt32(base[2]) << 16) | (UInt32(base[3]) << 24)
-                return Int(lo)
-            }
-            let nameLen: Int = data.withUnsafeBytes { ptr in
-                let base = ptr.baseAddress!.advanced(by: pos + 28).assumingMemoryBound(to: UInt8.self)
-                return Int(UInt16(base[0]) | (UInt16(base[1]) << 8))
-            }
-            let extraLen: Int = data.withUnsafeBytes { ptr in
-                let base = ptr.baseAddress!.advanced(by: pos + 30).assumingMemoryBound(to: UInt8.self)
-                return Int(UInt16(base[0]) | (UInt16(base[1]) << 8))
-            }
-            let commentLen: Int = data.withUnsafeBytes { ptr in
-                let base = ptr.baseAddress!.advanced(by: pos + 32).assumingMemoryBound(to: UInt8.self)
-                return Int(UInt16(base[0]) | (UInt16(base[1]) << 8))
-            }
-            let localHeaderOffset: Int = data.withUnsafeBytes { ptr in
-                let base = ptr.baseAddress!.advanced(by: pos + 42).assumingMemoryBound(to: UInt8.self)
-                let lo = UInt32(base[0]) | (UInt32(base[1]) << 8) | (UInt32(base[2]) << 16) | (UInt32(base[3]) << 24)
-                return Int(lo)
-            }
+            guard pos + 46 <= bytes.count,
+                  bytes[pos] == 0x50, bytes[pos + 1] == 0x4B, bytes[pos + 2] == 0x01, bytes[pos + 3] == 0x02
+            else { break }
+            let compMethod = u16(pos + 10)
+            let compSize = u32(pos + 20)
+            let uncompSize = u32(pos + 24)
+            let nameLen = u16(pos + 28)
+            let extraLen = u16(pos + 30)
+            let commentLen = u16(pos + 32)
+            let localHeaderOffset = u32(pos + 42)
+            guard pos + 46 + nameLen <= bytes.count else { break }
+            let name = String(bytes: bytes[(pos + 46)..<(pos + 46 + nameLen)], encoding: .utf8)
+            pos += 46 + nameLen + extraLen + commentLen
 
-            guard pos + 46 + nameLen <= data.count else { break }
-            let nameData = data.subdata(in: (pos + 46)..<(pos + 46 + nameLen))
-            guard let name = String(data: nameData, encoding: .utf8) else {
-                pos += 46 + nameLen + extraLen + commentLen
-                continue
-            }
+            guard let name, names?.contains(name) ?? true else { continue }
+            // The data follows the LOCAL header, whose own name and extra
+            // field lengths may differ from the central directory's.
+            let lho = localHeaderOffset
+            guard lho + 30 <= bytes.count,
+                  bytes[lho] == 0x50, bytes[lho + 1] == 0x4B, bytes[lho + 2] == 0x03, bytes[lho + 3] == 0x04
+            else { continue }
+            let fileDataStart = lho + 30 + u16(lho + 26) + u16(lho + 28)
+            guard fileDataStart + compSize <= bytes.count else { continue }
 
-            guard localHeaderOffset + 30 + nameLen + compSize <= data.count else {
-                pos += 46 + nameLen + extraLen + commentLen
-                continue
-            }
-            let fileDataStart = localHeaderOffset + 30 + nameLen
-            let entryData = data.subdata(in: fileDataStart..<(fileDataStart + compSize))
-
+            let cost = compMethod == 0 ? compSize : uncompSize
+            guard cost <= budget else { break }
+            let entryData = Data(bytes[fileDataStart..<(fileDataStart + compSize)])
             if compMethod == 0 {
                 entries[name] = entryData
+                budget -= cost
             } else if compMethod == 8 {
                 if let decompressed = inflateDeflate(entryData, uncompressedSize: uncompSize) {
                     entries[name] = decompressed
+                    budget -= cost
                 }
             }
-
-            pos += 46 + nameLen + extraLen + commentLen
         }
 
         return entries
@@ -557,6 +633,9 @@ enum ZIPReader {
     /// The largest sheet part inflated. The size is the archive's own claim,
     /// and 4 GB of it was an allocation (security review 2026-12-01, L6).
     static let maxInflatedSize = 256 * 1024 * 1024
+
+    /// The most one archive may hand back, all entries together (L-1).
+    static let maxTotalSize = 256 * 1024 * 1024
 
     private static func inflateDeflate(_ data: Data, uncompressedSize: Int) -> Data? {
         guard uncompressedSize >= 0, uncompressedSize <= maxInflatedSize else { return nil }
