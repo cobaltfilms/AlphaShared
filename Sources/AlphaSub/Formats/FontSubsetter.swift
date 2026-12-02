@@ -421,8 +421,22 @@ private struct SFNTFont {
             throw FontSubsetter.SubsetError.unsupportedFont("missing required TrueType tables")
         }
 
+        // Every read below stays inside its table. The directory bounds each
+        // table by the file, not by what is read from it, and a font whose
+        // tables were too short for their own fields was read past the end of
+        // the data and crashed the DCP export (security review 2026-12-02,
+        // L-1).
+        func require(_ range: Range<Int>, _ bytes: Int, _ tag: String) throws {
+            guard range.count >= bytes else {
+                throw FontSubsetter.SubsetError.malformedFont("table \(tag) too short")
+            }
+        }
+        try require(headR, 54, "head")
+        try require(maxpR, 6, "maxp")
+        try require(hheaR, 36, "hhea")
         let numGlyphs = Int(data.readUInt16(at: maxpR.lowerBound + 4))
         let longLoca = data.readUInt16(at: headR.lowerBound + 50) == 1
+        try require(locaR, (numGlyphs + 1) * (longLoca ? 4 : 2), "loca")
         var offsets: [Int] = []
         offsets.reserveCapacity(numGlyphs + 1)
         for i in 0...numGlyphs {
@@ -436,6 +450,7 @@ private struct SFNTFont {
         self.glyfRange = glyfR
 
         let numberOfHMetrics = Int(data.readUInt16(at: hheaR.lowerBound + 34))
+        try require(hmtxR, numberOfHMetrics * 4, "hmtx")
         self.metrics = (numberOfHMetrics, hmtxR)
 
         self.cmap = Self.parseCmap(data: data, range: cmapR)
@@ -493,15 +508,20 @@ private struct SFNTFont {
         return (lastAdvance, lsb)
     }
 
+    /// Every offset and count here is the font's own say-so, so each read is
+    /// checked against the cmap table first (L-1): a subtable is skipped, or
+    /// the map comes back empty, rather than read past the data.
     private static func parseCmap(data: Data, range: Range<Int>) -> [UInt16: UInt16] {
         let base = range.lowerBound
-        let numTables = Int(data.readUInt16(at: base + 2))
+        guard range.count >= 4 else { return [:] }
+        let numTables = min(Int(data.readUInt16(at: base + 2)), (range.count - 4) / 8)
         var best: Int? = nil
         for i in 0..<numTables {
             let rec = base + 4 + i * 8
             let platform = data.readUInt16(at: rec)
             let encoding = data.readUInt16(at: rec + 2)
             let offset = Int(data.readUInt32(at: rec + 4))
+            guard offset <= range.count - 14 else { continue }
             let format = data.readUInt16(at: base + offset)
             if format == 4, (platform == 3 && encoding == 1) || platform == 0 {
                 best = base + offset
@@ -518,19 +538,25 @@ private struct SFNTFont {
         let startCodes = endCodes + segCountX2 + 2
         let idDeltas = startCodes + segCountX2
         let idRangeOffsets = idDeltas + segCountX2
-        for seg in 0..<segCount {
+        guard idRangeOffsets + segCount * 2 <= range.upperBound else { return [:] }
+        // Real segments partition the 65 536 code points; overlapping ones
+        // could ask for two billion lookups.
+        var budget = 2 * 0x10000
+        for seg in 0..<segCount where budget > 0 {
             let end = data.readUInt16(at: endCodes + seg * 2)
             let start = data.readUInt16(at: startCodes + seg * 2)
             guard start <= end, start != 0xFFFF else { continue }
             let delta = data.readUInt16(at: idDeltas + seg * 2)
             let rangeOffset = Int(data.readUInt16(at: idRangeOffsets + seg * 2))
             for code in start...end {
+                budget -= 1
+                if budget < 0 { break }
                 let gid: UInt16
                 if rangeOffset == 0 {
                     gid = code &+ delta
                 } else {
                     let addr = idRangeOffsets + seg * 2 + rangeOffset + Int(code - start) * 2
-                    guard addr + 2 <= data.count else { continue }
+                    guard addr + 2 <= range.upperBound else { continue }
                     let raw = data.readUInt16(at: addr)
                     gid = raw == 0 ? 0 : raw &+ delta
                 }

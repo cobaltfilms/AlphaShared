@@ -1,6 +1,7 @@
 import Foundation
 import CoreText
 import AlphaSubCore
+import ObjCExceptionCatcher
 
 // MARK: - Annotation Edit project (.mvtt) importer
 
@@ -47,7 +48,23 @@ public struct AnnotationEditImporter: FormatImporter {
             && data.range(of: Data("textBoxEntries".utf8)) != nil
     }
 
+    /// Decodes inside an Objective-C exception handler. Secure coding with
+    /// `.setErrorAndReturn` still RAISES on some malformed archives — an
+    /// array that contains itself, an attributed string whose runs point past
+    /// its attribute table — and an uncaught NSException ends the app
+    /// (security review 2026-12-02, L-1). It becomes an import error instead.
     public static func `import`(_ data: Data, options: ImportOptions? = nil) throws -> [Track] {
+        var outcome: Result<[Track], Error> =
+            .failure(FormatError.invalidData(String(localized: "This is not an Annotation Edit project.")))
+        if let reason = ObjCExceptionCatcher.catchException({
+            outcome = Result { try decode(data, options: options) }
+        }) {
+            throw FormatError.invalidData(String(localized: "The Annotation Edit project could not be read: \(reason)"))
+        }
+        return try outcome.get()
+    }
+
+    private static func decode(_ data: Data, options: ImportOptions?) throws -> [Track] {
         let unarchiver: NSKeyedUnarchiver
         do {
             unarchiver = try NSKeyedUnarchiver(forReadingFrom: data)

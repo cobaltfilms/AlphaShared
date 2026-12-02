@@ -64,7 +64,9 @@ let package = Package(
         ),
         .target(
             name: "AlphaSubFormats",
-            dependencies: ["AlphaSubCore", "AlphaSubLanguage"],
+            // ObjCExceptionCatcher: the Annotation Edit importer decodes an
+            // NSKeyedArchiver file, which can raise on a malformed one.
+            dependencies: ["AlphaSubCore", "AlphaSubLanguage", "ObjCExceptionCatcher"],
             path: "Sources/AlphaSub/Formats"
         ),
         .testTarget(
