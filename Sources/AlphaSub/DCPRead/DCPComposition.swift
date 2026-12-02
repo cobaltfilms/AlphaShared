@@ -550,12 +550,17 @@ public struct DCPComposition: Codable, Sendable, Equatable {
     }
 
     /// Cumulative start offset of each reel, in edit units.
+    ///
+    /// Saturating: the durations can come from a decoded project, which the
+    /// CPL parser's range check never saw, and two of Int.max overflowed the
+    /// sum (security review 2026-12-02, L-1).
     public var reelOffsets: [Int] {
         var offsets: [Int] = []
         var acc = 0
         for reel in reels {
             offsets.append(acc)
-            acc += reel.durationEditUnits
+            let (sum, overflow) = acc.addingReportingOverflow(reel.durationEditUnits)
+            acc = overflow ? (reel.durationEditUnits < 0 ? Int.min : Int.max) : sum
         }
         return offsets
     }

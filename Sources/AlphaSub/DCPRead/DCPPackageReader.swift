@@ -312,13 +312,13 @@ public enum DCPPackageReader {
             var reel = DCPReel(uuid: firstText(reelElem, local: "Id").flatMap(parseURNUUID) ?? UUID())
             if let e = descendants(of: reelElem, local: "MainPicture").first
                 ?? descendants(of: reelElem, local: "MainStereoscopicPicture").first {
-                reel.picture = parseAsset(e, kind: .picture)
+                reel.picture = try parseAsset(e, kind: .picture)
             }
             if let e = descendants(of: reelElem, local: "MainSound").first {
-                reel.sound = parseAsset(e, kind: .sound)
+                reel.sound = try parseAsset(e, kind: .sound)
             }
             if let e = descendants(of: reelElem, local: "MainSubtitle").first {
-                reel.subtitle = parseAsset(e, kind: .subtitle)
+                reel.subtitle = try parseAsset(e, kind: .subtitle)
             }
             if let e = descendants(of: reelElem, local: "MainMarkers").first {
                 reel.markers = parseMarkers(e)
@@ -508,13 +508,38 @@ public enum DCPPackageReader {
         }
     }
 
-    private static func parseAsset(_ elem: XMLElement, kind: DCPAssetKind) -> DCPAssetRef {
+    /// The largest edit-unit count and edit-rate term a CPL may state.
+    ///
+    /// The schema leaves both unbounded, and the numbers went straight into
+    /// arithmetic: `<EditRate>0 1</EditRate>` divided a reel offset by zero
+    /// and the infinite result trapped `Int64(_:)`; an IntrinsicDuration of
+    /// Int.min overflowed `intrinsic - entry` (security review 2026-12-02,
+    /// L-1). 2^31 − 1 edit units is a year at 60 fps; a rate term past a
+    /// million (48000/1 is the largest real one) is not a rate.
+    static let maxEditUnits = Int(Int32.max)
+    static let maxRateTerm = 1_000_000
+
+    private static func parseAsset(_ elem: XMLElement, kind: DCPAssetKind) throws -> DCPAssetRef {
         let (num, den) = firstText(elem, local: "EditRate").flatMap(parseRate)
             ?? undeclaredEditRate
-        let intrinsic = firstText(elem, local: "IntrinsicDuration").flatMap(Int.init) ?? 0
-        let entry = firstText(elem, local: "EntryPoint").flatMap(Int.init) ?? 0
-        let duration = firstText(elem, local: "Duration").flatMap(Int.init)
-            ?? max(intrinsic - entry, 0)
+        if (num, den) != undeclaredEditRate {
+            guard (1...maxRateTerm).contains(num), (1...maxRateTerm).contains(den) else {
+                throw ReadError.badXML("\(kind.rawValue) EditRate \(num) \(den) is not an edit rate")
+            }
+        }
+        func editUnits(_ name: String) throws -> Int? {
+            guard let text = firstText(elem, local: name) else { return nil }
+            // Unparseable stays as before (absent); a number out of range is
+            // an error rather than a crash further on.
+            guard let value = Int(text) else { return nil }
+            guard (0...maxEditUnits).contains(value) else {
+                throw ReadError.badXML("\(kind.rawValue) \(name) \(value) is out of range")
+            }
+            return value
+        }
+        let intrinsic = try editUnits("IntrinsicDuration") ?? 0
+        let entry = try editUnits("EntryPoint") ?? 0
+        let duration = try editUnits("Duration") ?? max(intrinsic - entry, 0)
         var ref = DCPAssetRef(
             uuid: firstText(elem, local: "Id").flatMap(parseURNUUID) ?? UUID(),
             kind: kind,
@@ -581,6 +606,11 @@ public enum DCPPackageReader {
             // Rebase reel-local cue times onto the composition timeline.
             let offsetSeconds = Double(offsets[index] - (subtitle.entryPoint)) / composition.editRate
             if offsetSeconds != 0 {
+                // Only a decoded project can still hold a rate the parser
+                // refuses; its shift must not trap either (L-1).
+                guard offsetSeconds.isFinite, abs(offsetSeconds * 1000) < Timecode.frameLimit else {
+                    throw ReadError.badXML("reel \(index + 1) starts at an impossible time")
+                }
                 for i in reelTrack.subtitles.indices {
                     let fr = reelTrack.subtitles[i].startTime.frameRate
                     let shift = Int64((offsetSeconds * fr.value).rounded())
