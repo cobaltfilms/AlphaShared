@@ -369,10 +369,18 @@ final class AEPlaceholder: NSObject, NSSecureCoding {
     func encode(with coder: NSCoder) {}
 }
 
+/// Answers every class the reader does not know with `AEPlaceholder`.
+///
+/// Declared with the Objective-C types rather than the overlay's
+/// `String` / `[String]`: those are bridged on the way in, and a class list
+/// holding anything but strings — the archive's say-so — aborted the bridge
+/// (SIGABRT, not an exception; security review 2026-12-02, L-1).
+/// KeyedArchiveShape refuses such a list first; this does not rely on it.
 final class AEPlaceholderDelegate: NSObject, NSKeyedUnarchiverDelegate {
-    func unarchiver(_ unarchiver: NSKeyedUnarchiver,
-                    cannotDecodeObjectOfClassName name: String,
-                    originalClasses classNames: [String]) -> AnyClass? {
+    @objc(unarchiver:cannotDecodeObjectOfClassName:originalClasses:)
+    func placeholder(for unarchiver: NSKeyedUnarchiver,
+                     cannotDecodeObjectOfClassName name: NSObject,
+                     originalClasses classNames: NSObject) -> AnyClass? {
         AEPlaceholder.self
     }
 }
