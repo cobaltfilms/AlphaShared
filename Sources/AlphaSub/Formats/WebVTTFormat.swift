@@ -353,7 +353,16 @@ public struct WebVTTImporter: FormatImporter {
         cleaned = cleaned.replacingOccurrences(of: "</ruby>", with: "")
         cleaned = cleaned.replacingOccurrences(of: "<rt>", with: "")
         cleaned = cleaned.replacingOccurrences(of: "</rt>", with: "")
-        cleaned = cleaned.replacingOccurrences(of: "<lang .*?>", with: "", options: .regularExpression)
+        // `<lang …>` openers, in one pass: the lazy pattern `<lang .*?>`
+        // scanned to the end of the line from every unclosed one (L-1).
+        var unlanged = ""
+        var rest = cleaned[...]
+        while let open = rest.range(of: "<lang ") {
+            guard let close = rest[open.upperBound...].firstIndex(of: ">") else { break }
+            unlanged += rest[..<open.lowerBound]
+            rest = rest[rest.index(after: close)...]
+        }
+        cleaned = unlanged + rest
         cleaned = cleaned.replacingOccurrences(of: "</lang>", with: "")
         return cleaned
     }
@@ -365,10 +374,11 @@ public struct WebVTTImporter: FormatImporter {
         var currentColor: TextColor?
         var colorStack: [TextColor?] = []
         var i = line.startIndex
+        var closingAngle = ForwardFinder(line, ">")
 
         while i < line.endIndex {
             if line[i] == "<" {
-                if let closeIndex = line[i...].firstIndex(of: ">") {
+                if let closeIndex = closingAngle.next(from: i) {
                     let tagContent = String(line[line.index(after: i)..<closeIndex])
                     let tag = tagContent.lowercased()
 

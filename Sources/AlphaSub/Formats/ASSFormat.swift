@@ -271,6 +271,20 @@ public struct ASSImporter: FormatImporter {
         return nil
     }
 
+    /// `text` without its `{…}` blocks, in one pass: the lazy pattern
+    /// `\{.*?\}` scanned to the end of the line from every unclosed `{`
+    /// (L-1). An opener with no closer after it keeps the rest as it is.
+    static func strippingOverrideBlocks(_ text: String) -> String {
+        var out = ""
+        var rest = text[...]
+        while let open = rest.firstIndex(of: "{") {
+            guard let close = rest[open...].firstIndex(of: "}") else { break }
+            out += rest[..<open]
+            rest = rest[rest.index(after: close)...]
+        }
+        return out + rest
+    }
+
     private static func parseASSText(_ raw: String) -> [TextBlock] {
         // Override blocks `{...}` are consumed by parseASSSegments (which
         // applies the \i/\b/\u/\c toggles it models), so they must NOT be
@@ -279,7 +293,7 @@ public struct ASSImporter: FormatImporter {
             let text = line.replacingOccurrences(of: "\\h", with: " ")
             let segments = parseASSSegments(text)
             guard !segments.isEmpty else {
-                let plain = text.replacingOccurrences(of: "\\{.*?\\}", with: "", options: .regularExpression)
+                let plain = strippingOverrideBlocks(text)
                 return TextBlock(plainText: plain)
             }
             return TextBlock(segments: segments)
@@ -303,6 +317,7 @@ public struct ASSImporter: FormatImporter {
         var currentStyle: TextStyle = []
         var currentColor: TextColor?
         var i = text.startIndex
+        var closingBrace = ForwardFinder(text, "}")
 
         while i < text.endIndex {
             if text.index(i, offsetBy: 2, limitedBy: text.endIndex) != nil && text[i] == "\\" {
@@ -357,7 +372,7 @@ public struct ASSImporter: FormatImporter {
             }
 
             if text[i] == "{" {
-                if let endBrace = text[i...].firstIndex(of: "}") {
+                if let endBrace = closingBrace.next(from: i) {
                     if !currentText.isEmpty {
                         segments.append(TextSegment(text: currentText, style: currentStyle, color: currentColor))
                         currentText = ""

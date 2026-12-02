@@ -321,6 +321,8 @@ public struct SRTImporter: FormatImporter {
         var colorStack: [TextColor?] = state.colorStack
         defer { state = SRTInlineState(style: currentStyle, color: currentColor, colorStack: colorStack) }
         var i = line.startIndex
+        var closingBrace = ForwardFinder(line, "}")
+        var closingAngle = ForwardFinder(line, ">")
 
         while i < line.endIndex {
             if line[i] == "{" {
@@ -329,7 +331,7 @@ public struct SRTImporter: FormatImporter {
                 // inline style toggles we model and strip the block entirely so
                 // the tag never leaks into the rendered text (positioning is read
                 // separately by extractPosition).
-                if let closeIndex = line[i...].firstIndex(of: "}") {
+                if let closeIndex = closingBrace.next(from: i) {
                     let tagContent = String(line[line.index(after: i)..<closeIndex])
                     if tagContent.hasPrefix("\\") {
                         if !currentText.isEmpty {
@@ -348,7 +350,7 @@ public struct SRTImporter: FormatImporter {
             }
             if line[i] == "<" {
                 // Check for closing tag
-                if let closeIndex = line[i...].firstIndex(of: ">") {
+                if let closeIndex = closingAngle.next(from: i) {
                     let tagContent = String(line[line.index(after: i)..<closeIndex])
                     let tag = tagContent.lowercased()
 

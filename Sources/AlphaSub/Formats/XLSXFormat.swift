@@ -136,19 +136,31 @@ public struct XLSXImporter: FormatImporter {
         guard !trimmed.isEmpty else { return [] }
 
         var segments: [TextSegment] = []
-        let italicPattern = "<i>(.*?)</i>"
-        guard let regex = try? NSRegularExpression(pattern: italicPattern, options: .dotMatchesLineSeparators) else {
-            return [TextSegment(text: trimmed, style: [])]
-        }
+        let nsTrimmed = trimmed as NSString
 
-        let fullRange = NSRange(location: 0, length: (trimmed as NSString).length)
-        let matches = regex.matches(in: trimmed, options: [], range: fullRange)
+        // `<i>…</i>` runs, found the way the lazy pattern `<i>(.*?)</i>`
+        // found them but in one pass: the pattern scanned to the end of the
+        // cell from every unclosed `<i>`, minutes for one long cell (L-1).
+        // An opener with no closer after it ends the search.
+        var matches: [(range: NSRange, inner: NSRange)] = []
+        var position = 0
+        while position < nsTrimmed.length {
+            let open = nsTrimmed.range(of: "<i>", options: .literal,
+                                       range: NSRange(location: position, length: nsTrimmed.length - position))
+            guard open.location != NSNotFound else { break }
+            let innerStart = open.location + open.length
+            let close = nsTrimmed.range(of: "</i>", options: .literal,
+                                        range: NSRange(location: innerStart, length: nsTrimmed.length - innerStart))
+            guard close.location != NSNotFound else { break }
+            matches.append((NSRange(location: open.location, length: close.location + close.length - open.location),
+                            NSRange(location: innerStart, length: close.location - innerStart)))
+            position = close.location + close.length
+        }
 
         if matches.isEmpty {
             return [TextSegment(text: trimmed, style: [])]
         }
 
-        let nsTrimmed = trimmed as NSString
         var lastEnd: Int = 0
         for match in matches {
             let beforeEnd = match.range.location
@@ -159,7 +171,7 @@ public struct XLSXImporter: FormatImporter {
                     segments.append(TextSegment(text: beforeText, style: []))
                 }
             }
-            let italicText = nsTrimmed.substring(with: match.range(at: 1))
+            let italicText = nsTrimmed.substring(with: match.inner)
                 .trimmingCharacters(in: .whitespaces)
             if !italicText.isEmpty {
                 segments.append(TextSegment(text: italicText, style: [.italic]))

@@ -113,8 +113,7 @@ public struct TXTImporter: FormatImporter {
 
     private static func parseTXTTimecodeLine(_ line: String, frameRate: FrameRate) -> TXTTimecodeLine? {
         // HH:MM:SS,mmm --> HH:MM:SS,mmm (SRT-like with comma ms)
-        let arrowPattern = #"\s*-+>\s*"#
-        guard let arrowRange = line.range(of: arrowPattern, options: .regularExpression) else { return nil }
+        guard let arrowRange = arrow(in: line) else { return nil }
 
         let startStr = String(line[line.startIndex..<arrowRange.lowerBound]).trimmingCharacters(in: .whitespaces)
         let endStr = String(line[arrowRange.upperBound...]).trimmingCharacters(in: .whitespaces)
@@ -124,6 +123,20 @@ public struct TXTImporter: FormatImporter {
         else { return nil }
 
         return TXTTimecodeLine(start: startTC, end: endTC)
+    }
+
+    /// Where `\s*-+>\s*` matches, found in one pass from the first "->":
+    /// the pattern backtracked from every dash of a long run without a ">"
+    /// (L-1). The leftmost match is the blank-and-dash run that ends at the
+    /// first "->", since a match cannot reach across an earlier ">".
+    static func arrow(in line: String) -> Range<String.Index>? {
+        guard let tip = line.range(of: "->") else { return nil }
+        var start = tip.lowerBound
+        while start > line.startIndex, line[line.index(before: start)] == "-" { start = line.index(before: start) }
+        while start > line.startIndex, line[line.index(before: start)].isWhitespace { start = line.index(before: start) }
+        var end = tip.upperBound
+        while end < line.endIndex, line[end].isWhitespace { end = line.index(after: end) }
+        return start..<end
     }
 
     private static func parseTXTTime(_ str: String, frameRate: FrameRate) -> Timecode? {
