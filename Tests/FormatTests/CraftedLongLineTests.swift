@@ -70,6 +70,11 @@ final class CraftedLongLineTests: XCTestCase {
             let srt = "1\n00:00:01,000 --> 00:00:02,000\n" + String(repeating: opener, count: openers) + "x\n"
             _ = quickly("srt \(opener)") { try SRTImporter.import(Data(srt.utf8)) }
         }
+        // Literal "{" all the way to one "}" at the end: each used to copy the
+        // rest of the line before looking for its backslash.
+        let closed = "1\n00:00:01,000 --> 00:00:02,000\n" + String(repeating: "{", count: 400_000) + "x}\n"
+        let read = quickly("srt { … x}") { try SRTImporter.import(Data(closed.utf8)) }
+        XCTAssertEqual(read.first?.subtitles.first?.plainText.count, 400_002)
         let fine = "1\n00:00:01,000 --> 00:00:02,000\n{\\i1}a{b}<i>c</i>\n"
         let segments = (try? SRTImporter.import(Data(fine.utf8)))?.first?.subtitles.first?.textBlocks.first?.segments
         XCTAssertEqual(segments?.map(\.text).joined(), "a{b}c")

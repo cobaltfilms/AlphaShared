@@ -331,8 +331,13 @@ public struct SRTImporter: FormatImporter {
                 // inline style toggles we model and strip the block entirely so
                 // the tag never leaks into the rendered text (positioning is read
                 // separately by extractPosition).
-                if let closeIndex = closingBrace.next(from: i) {
-                    let tagContent = String(line[line.index(after: i)..<closeIndex])
+                // Only "{\" can open one: test that before copying up to the
+                // closer, or a long line of literal "{" ending in one "}" is
+                // copied once per "{" (security review 2026-12-02, L-1).
+                let afterBrace = line.index(after: i)
+                if afterBrace < line.endIndex, line[afterBrace] == "\\",
+                   let closeIndex = closingBrace.next(from: i) {
+                    let tagContent = String(line[afterBrace..<closeIndex])
                     if tagContent.hasPrefix("\\") {
                         if !currentText.isEmpty {
                             segments.append(TextSegment(text: currentText, style: currentStyle, color: currentColor))
