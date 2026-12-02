@@ -341,6 +341,24 @@ int asdcpb_rsa_oaep_decrypt(const char *privKeyPath,
                             int *plainLenOut,
                             char *errOut, int errCap);
 
+/// What `asdcpb_verify_etm_signature` found. Thumbprints are ST 430-2:
+/// base64(SHA-1(TBSCertificate)). `signerCertificateDigest` is
+/// base64(SHA-1(whole DER)), the form this package wrote into KDM cipher
+/// blocks before it used the standard one. The two octet buffers are the exact
+/// bytes each reference digest covered (canonical XML, no comments), malloc'd;
+/// release them with `asdcpb_etm_verification_release`.
+typedef struct {
+    char signerSubject[1024];
+    char signerThumbprint[64];
+    char signerCertificateDigest[64];
+    char rootSubject[1024];
+    char rootThumbprint[64];
+    char *authenticatedPublic;
+    int authenticatedPublicLength;
+    char *authenticatedPrivate;
+    int authenticatedPrivateLength;
+} ASDCPBETMVerification;
+
 /// Verifies the XML signature of an ST 430-3 ETM (a KDM): the document's shape
 /// (exactly one AuthenticatedPublic, AuthenticatedPrivate and ds:Signature
 /// under the root), both reference digests, the RSA signature over SignedInfo
@@ -348,15 +366,22 @@ int asdcpb_rsa_oaep_decrypt(const char *privKeyPath,
 /// certificates chain from that signer to a self-signed root they include,
 /// each valid at `checkTime` (Unix seconds; 0 skips the dates). It does NOT
 /// decide whether that root is trusted: its subject and thumbprint are
-/// returned for the caller to show. Thumbprints are base64(SHA-1(DER)).
-/// Returns 0 when everything holds; otherwise 1 with the reason in errOut.
+/// returned for the caller to show. Read the KDM's content ONLY from the
+/// returned octets. Returns 0 when everything holds; otherwise 1 with the
+/// reason in errOut and nothing to release.
 int asdcpb_verify_etm_signature(const char *xml, int xmlLen,
                                 long long checkTime,
-                                char *signerSubjectOut, int signerSubjectCap,
-                                char *signerThumbprintOut, int signerThumbprintCap,
-                                char *rootSubjectOut, int rootSubjectCap,
-                                char *rootThumbprintOut, int rootThumbprintCap,
+                                ASDCPBETMVerification *result,
                                 char *errOut, int errCap);
+
+/// Frees the octet buffers of a successful verification.
+void asdcpb_etm_verification_release(ASDCPBETMVerification *result);
+
+/// The ST 430-2 thumbprint (base64(SHA-1(TBSCertificate))) and the whole-DER
+/// digest (base64(SHA-1(DER))) of one DER certificate. Returns 0 on success.
+int asdcpb_certificate_thumbprints(const unsigned char *der, int derLen,
+                                   char *tbsOut, int tbsCap,
+                                   char *wholeOut, int wholeCap);
 
 
 // MARK: - Authoring a picture track file

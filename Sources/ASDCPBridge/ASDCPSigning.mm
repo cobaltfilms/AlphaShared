@@ -20,6 +20,8 @@
 #include <libxml/xpath.h>
 
 #include <algorithm>
+#include <exception>
+#include <new>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -33,6 +35,26 @@
 
 static void sig_error(char *errOut, int errCap, const char *what) {
     if (errOut && errCap > 0) snprintf(errOut, (size_t)errCap, "%s", what);
+}
+
+// Every extern "C" entry point of this file runs its body through this: no
+// C++ exception (std::bad_alloc from a vector or string included, or an
+// Objective-C exception, which the modern runtime unwinds as one) may cross
+// into Swift, where unwinding through Swift frames is undefined. A caught
+// exception is the entry point's ordinary failure — `failure`, with a reason
+// in errOut — so every caller's existing status check covers it.
+template <typename Body>
+static int guarded(char *errOut, int errCap, int failure, Body &&body) {
+    try {
+        return body();
+    } catch (const std::bad_alloc &) {
+        sig_error(errOut, errCap, "out of memory");
+    } catch (const std::exception &e) {
+        sig_error(errOut, errCap, e.what());
+    } catch (...) {
+        sig_error(errOut, errCap, "unexpected internal failure");
+    }
+    return failure;
 }
 
 // MARK: - Base64 (no newlines)
@@ -212,8 +234,7 @@ static bool write_pem(const std::string &dir, const char *name,
     return true;
 }
 
-extern "C"
-int asdcpb_generate_signer_chain(const char *outDir,
+static int generate_signer_chain_impl(const char *outDir,
                                  const char *organization,
                                  char *errOut, int errCap) {
     if (!outDir) return 1;
@@ -405,19 +426,7 @@ static std::string x509_data_element(X509 *cert, const char *prefix) {
          + "</" + p + "X509Data>";
 }
 
-extern "C"
-int asdcpb_sign_xml(const char *xmlPath,
-                    const char *leafKeyPath,
-                    const char *leafCertPath,
-                    const char *interCertPath,
-                    const char *rootCertPath,
-                    const char *outPath,
-                    char *errOut, int errCap) {
-    return asdcpb_sign_xml_ex(xmlPath, leafKeyPath, leafCertPath, interCertPath,
-                              rootCertPath, outPath, 0, errOut, errCap);
-}
-
-int asdcpb_sign_xml_ex(const char *xmlPath,
+static int sign_xml_impl(const char *xmlPath,
                        const char *leafKeyPath,
                        const char *leafCertPath,
                        const char *interCertPath,
@@ -720,16 +729,44 @@ static std::string serial_dec(X509 *cert) {
 // ST 429-2 systems.
 static const char *const kAssumeTrustThumbprint = "2jmj7l5rSw0yVb/vlWAYkK/YBwk=";
 
-// Kept for the not-yet-exposed "Multiple Modified Transitional 1" formulation,
-// which lists the real SPB thumbprints for multi-SPB / Special Auditorium setups.
-__attribute__((unused))
-static std::string cert_thumbprint_b64(X509 *cert) {
+// The ST 430-2 certificate thumbprint: SHA-1 of the DER TBSCertificate — the
+// signed body of the certificate, not the whole certificate. It is what a KDM
+// cipher block carries for its signer (ST 430-1), what a DeviceList lists, and
+// what libdcp computes. Read from the certificate's own DER so nothing is
+// re-encoded. False when the DER cannot be walked.
+static bool tbs_sha1(const unsigned char *der, long len, unsigned char digest[SHA_DIGEST_LENGTH]) {
+    if (!der || len <= 0) return false;
+    const unsigned char *p = der;
+    long outerLen = 0; int tag = 0, cls = 0;
+    if (ASN1_get_object(&p, &outerLen, &tag, &cls, len) & 0x80) return false;
+    if (tag != V_ASN1_SEQUENCE) return false;
+    const unsigned char *tbsStart = p;
+    long tbsLen = 0;
+    if (ASN1_get_object(&p, &tbsLen, &tag, &cls, len - (p - der)) & 0x80) return false;
+    if (tag != V_ASN1_SEQUENCE) return false;
+    const long total = (long)(p - tbsStart) + tbsLen;
+    if (total <= 0 || (tbsStart - der) + total > len) return false;
+    SHA1(tbsStart, (size_t)total, digest);
+    return true;
+}
+
+static bool cert_tbs_sha1(X509 *cert, unsigned char digest[SHA_DIGEST_LENGTH]) {
     unsigned char *der = nullptr;
     int len = i2d_X509(cert, &der);
-    unsigned char digest[SHA_DIGEST_LENGTH];
-    SHA1(der, len, digest);
-    OPENSSL_free(der);
-    return base64(digest, SHA_DIGEST_LENGTH);
+    bool ok = len > 0 && tbs_sha1(der, len, digest);
+    if (der) OPENSSL_free(der);
+    return ok;
+}
+
+static int certificate_thumbprints_impl(const unsigned char *der, int derLen,
+                                   char *tbsOut, int tbsCap,
+                                   char *wholeOut, int wholeCap) {
+    unsigned char tbs[SHA_DIGEST_LENGTH], whole[SHA_DIGEST_LENGTH];
+    if (!der || derLen <= 0 || !tbs_sha1(der, derLen, tbs)) return 1;
+    SHA1(der, (size_t)derLen, whole);
+    if (tbsOut && tbsCap > 0) snprintf(tbsOut, (size_t)tbsCap, "%s", base64(tbs, SHA_DIGEST_LENGTH).c_str());
+    if (wholeOut && wholeCap > 0) snprintf(wholeOut, (size_t)wholeCap, "%s", base64(whole, SHA_DIGEST_LENGTH).c_str());
+    return 0;
 }
 
 // XML-escape for text content going into element bodies.
@@ -774,8 +811,7 @@ static xmlNodePtr find_child_by_id(xmlNodePtr parent, const char *id) {
     return nullptr;
 }
 
-extern "C"
-int asdcpb_generate_kdm(const char *recipientCertPath,
+static int generate_kdm_impl(const char *recipientCertPath,
                         const char *signerLeafKeyPath,
                         const char *signerLeafCertPath,
                         const char *signerInterCertPath,
@@ -849,10 +885,16 @@ int asdcpb_generate_kdm(const char *recipientCertPath,
     // Signer identity + thumbprint (goes into every cipher block).
     std::string signerIssuer = name_rfc2253(X509_get_issuer_name(signerLeaf));
     std::string signerSerial = serial_dec(signerLeaf);
+    // ST 430-2 thumbprint (SHA-1 of the TBSCertificate). Up to this fix the
+    // block carried SHA-1 of the whole certificate, which no other tool
+    // writes; the parser still accepts that form from KDMs issued before.
     unsigned char signerThumb[SHA_DIGEST_LENGTH];
-    {
-        unsigned char *der = nullptr; int len = i2d_X509(signerLeaf, &der);
-        SHA1(der, len, signerThumb); OPENSSL_free(der);
+    if (!cert_tbs_sha1(signerLeaf, signerThumb)) {
+        X509_free(recip); X509_free(signerLeaf); EVP_PKEY_free(signerKey);
+        if (signerInter) X509_free(signerInter);
+        if (signerRoot) X509_free(signerRoot);
+        sig_error(errOut, errCap, "bad signer certificate");
+        return 1;
     }
 
     unsigned char cplBytes[16];
@@ -1100,29 +1142,39 @@ static int b64val(char c) {
     return -1;
 }
 
-// Decodes base64, ignoring whitespace (430-3 wraps CipherValue at 76 chars).
+// Decodes base64, ignoring white space (430-3 wraps CipherValue at 76
+// chars) — and nothing else: a character outside the alphabet, anything after
+// the padding, or padding that does not fit the length refuses the value. It
+// used to stop at the first '=' and ignore the rest, so text after it could
+// differ between what was signed and what was read (review of M-1).
 static bool base64_decode(const char *s, std::vector<unsigned char> &out) {
     if (!s) return false;
-    int acc = 0, bits = 0;
+    int acc = 0, bits = 0, symbols = 0, padding = 0;
     for (const char *p = s; *p; ++p) {
-        if (*p == '=') break;
-        int v = b64val(*p);
-        if (v < 0) {
-            if (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t') continue;
-            return false;
+        const char c = *p;
+        if (c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
+        if (c == '=') {
+            if (++padding > 2) return false;
+            continue;
         }
-        acc = (acc << 6) | v;
+        if (padding) return false;
+        const int v = b64val(c);
+        if (v < 0) return false;
+        ++symbols;
+        acc = ((acc << 6) | v) & 0xFFFFFF;
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
             out.push_back((unsigned char)((acc >> bits) & 0xff));
         }
     }
+    const int rem = symbols % 4;
+    if (rem == 1 || (rem == 0 && padding) || (rem == 2 && padding != 2) || (rem == 3 && padding != 1))
+        return false;
     return !out.empty();
 }
 
-extern "C"
-int asdcpb_rsa_oaep_decrypt(const char *privKeyPath,
+static int rsa_oaep_decrypt_impl(const char *privKeyPath,
                             const char *cipherB64,
                             unsigned char *plainOut, int plainCap,
                             int *plainLenOut,
@@ -1185,6 +1237,12 @@ int asdcpb_rsa_oaep_decrypt(const char *privKeyPath,
 // What it does NOT mean: that the root is anyone in particular. Nothing here
 // knows which facilities to trust; the root's subject and thumbprint go back
 // to the caller so it can be shown and, one day, pinned.
+//
+// The caller must read the KDM from `authenticatedPublic` /
+// `authenticatedPrivate` in the result: the exact octets each digest was
+// taken over. Comments are not in them (a same-document #Id reference drops
+// comments), so text a comment adds to the document — which a DOM reader's
+// string value includes — cannot reach the reader (review of M-1).
 
 namespace {
 
@@ -1310,7 +1368,15 @@ bool c14n_subtree(xmlDocPtr doc, xmlNodePtr target, const C14NMethod &m,
     return ok;
 }
 
+// ST 430-2 thumbprint, base64(SHA-1(TBSCertificate)).
 std::string thumbprint_b64(X509 *cert) {
+    unsigned char digest[SHA_DIGEST_LENGTH];
+    return cert_tbs_sha1(cert, digest) ? base64(digest, SHA_DIGEST_LENGTH) : "";
+}
+
+// base64(SHA-1(whole DER)) — what this package wrote into cipher blocks
+// before it used the ST 430-2 form.
+std::string certificate_digest_b64(X509 *cert) {
     unsigned char *der = nullptr;
     int len = i2d_X509(cert, &der);
     if (len <= 0) return "";
@@ -1318,6 +1384,12 @@ std::string thumbprint_b64(X509 *cert) {
     SHA1(der, (size_t)len, digest);
     OPENSSL_free(der);
     return base64(digest, SHA_DIGEST_LENGTH);
+}
+
+char *copy_octets(const std::string &s) {
+    char *out = (char *)malloc(s.size() + 1);
+    if (out) { memcpy(out, s.data(), s.size()); out[s.size()] = 0; }
+    return out;
 }
 
 // Every element carrying an identifier attribute, by value. "Id" is what
@@ -1353,14 +1425,21 @@ struct VerifyResources {
 } // namespace
 
 extern "C"
-int asdcpb_verify_etm_signature(const char *xml, int xmlLen,
-                                long long checkTime,
-                                char *signerSubjectOut, int signerSubjectCap,
-                                char *signerThumbprintOut, int signerThumbprintCap,
-                                char *rootSubjectOut, int rootSubjectCap,
-                                char *rootThumbprintOut, int rootThumbprintCap,
-                                char *errOut, int errCap) {
+void asdcpb_etm_verification_release(ASDCPBETMVerification *v) {
+    if (!v) return;
+    free(v->authenticatedPublic);
+    free(v->authenticatedPrivate);
+    v->authenticatedPublic = v->authenticatedPrivate = nullptr;
+    v->authenticatedPublicLength = v->authenticatedPrivateLength = 0;
+}
+
+static int verify_etm_signature_impl(const char *xml, int xmlLen,
+                                     long long checkTime,
+                                     ASDCPBETMVerification *result,
+                                     char *errOut, int errCap) {
     auto fail = [&](const std::string &why) { sig_error(errOut, errCap, why.c_str()); return 1; };
+    if (!result) return fail("no result to fill");
+    memset(result, 0, sizeof(*result));
     if (!xml || xmlLen <= 0 || xmlLen > 16 * 1024 * 1024) return fail("no KDM document to verify");
 
     VerifyResources r;
@@ -1413,6 +1492,7 @@ int asdcpb_verify_etm_signature(const char *xml, int xmlLen,
     std::vector<std::pair<std::string, xmlNodePtr>> ids;
     collect_ids(root, ids);
     bool pubCovered = false, privCovered = false;
+    std::string pubOctets, privOctets;
     int references = 0;
     for (xmlNodePtr ref : element_children(signedInfo)) {
         if (!is_element(ref, kDSigNamespace, "Reference")) continue;
@@ -1467,6 +1547,7 @@ int asdcpb_verify_etm_signature(const char *xml, int xmlLen,
             return fail(std::string("the KDM was altered after it was signed (the digest of ")
                         + (target == pub ? "AuthenticatedPublic" : "AuthenticatedPrivate")
                         + " does not match)");
+        (target == pub ? pubOctets : privOctets) = octets;
     }
     if (references != 2 || !pubCovered || !privCovered)
         return fail("the signature does not cover exactly AuthenticatedPublic and AuthenticatedPrivate");
@@ -1513,13 +1594,19 @@ int asdcpb_verify_etm_signature(const char *xml, int xmlLen,
         if (serial) BN_free(serial);
     }
     BN_free(wanted);
+    // Tie-break, when several carried certificates share that serial number
+    // (serials are only unique per issuer): exactly one of them must have the
+    // issuer the Signer element spells, compared as OpenSSL's RFC 2253 text.
+    // Anything else is refused as ambiguous, never resolved by order.
+    if (bySerial.empty()) return fail("the certificate named by the KDM's Signer is not among the certificates it carries");
     if (bySerial.size() > 1) {
         std::vector<X509 *> byIssuer;
         for (X509 *c : bySerial) if (name_rfc2253(X509_get_issuer_name(c)) == issuerText) byIssuer.push_back(c);
+        if (byIssuer.size() != 1)
+            return fail("the KDM carries " + std::to_string(bySerial.size())
+                        + " certificates with its Signer's serial number and its Signer's issuer name does not single one out");
         bySerial = byIssuer;
     }
-    if (bySerial.empty()) return fail("the certificate named by the KDM's Signer is not among the certificates it carries");
-    if (bySerial.size() != 1) return fail("the KDM's Signer matches more than one certificate");
     X509 *signer = bySerial[0];
 
     EVP_PKEY *signerKey = X509_get0_pubkey(signer);
@@ -1576,12 +1663,91 @@ int asdcpb_verify_etm_signature(const char *xml, int xmlLen,
     X509 *chainRoot = chain && sk_X509_num(chain) > 0 ? sk_X509_value(chain, sk_X509_num(chain) - 1) : nullptr;
     if (!chainRoot || chainRoot == signer) return fail("the KDM carries no certificate chain");
 
-    auto put = [](char *out, int cap, const std::string &v) {
-        if (out && cap > 0) snprintf(out, (size_t)cap, "%s", v.c_str());
-    };
-    put(signerSubjectOut, signerSubjectCap, name_rfc2253(X509_get_subject_name(signer)));
-    put(signerThumbprintOut, signerThumbprintCap, thumbprint_b64(signer));
-    put(rootSubjectOut, rootSubjectCap, name_rfc2253(X509_get_subject_name(chainRoot)));
-    put(rootThumbprintOut, rootThumbprintCap, thumbprint_b64(chainRoot));
+    auto put = [](char *out, size_t cap, const std::string &v) { snprintf(out, cap, "%s", v.c_str()); };
+    put(result->signerSubject, sizeof(result->signerSubject), name_rfc2253(X509_get_subject_name(signer)));
+    put(result->signerThumbprint, sizeof(result->signerThumbprint), thumbprint_b64(signer));
+    put(result->signerCertificateDigest, sizeof(result->signerCertificateDigest), certificate_digest_b64(signer));
+    put(result->rootSubject, sizeof(result->rootSubject), name_rfc2253(X509_get_subject_name(chainRoot)));
+    put(result->rootThumbprint, sizeof(result->rootThumbprint), thumbprint_b64(chainRoot));
+    result->authenticatedPublic = copy_octets(pubOctets);
+    result->authenticatedPrivate = copy_octets(privOctets);
+    if (!result->authenticatedPublic || !result->authenticatedPrivate) {
+        asdcpb_etm_verification_release(result);
+        return fail("out of memory");
+    }
+    result->authenticatedPublicLength = (int)pubOctets.size();
+    result->authenticatedPrivateLength = (int)privOctets.size();
     return 0;
+}
+
+// MARK: - The C entry points, each behind `guarded`
+
+extern "C"
+int asdcpb_generate_signer_chain(const char *outDir, const char *organization,
+                                 char *errOut, int errCap) {
+    return guarded(errOut, errCap, 1, [&] {
+        return generate_signer_chain_impl(outDir, organization, errOut, errCap);
+    });
+}
+
+extern "C"
+int asdcpb_sign_xml_ex(const char *xmlPath, const char *leafKeyPath, const char *leafCertPath,
+                       const char *interCertPath, const char *rootCertPath, const char *outPath,
+                       int rsaSHA1, char *errOut, int errCap) {
+    return guarded(errOut, errCap, 1, [&] {
+        return sign_xml_impl(xmlPath, leafKeyPath, leafCertPath, interCertPath, rootCertPath,
+                             outPath, rsaSHA1, errOut, errCap);
+    });
+}
+
+extern "C"
+int asdcpb_sign_xml(const char *xmlPath, const char *leafKeyPath, const char *leafCertPath,
+                    const char *interCertPath, const char *rootCertPath, const char *outPath,
+                    char *errOut, int errCap) {
+    return asdcpb_sign_xml_ex(xmlPath, leafKeyPath, leafCertPath, interCertPath,
+                              rootCertPath, outPath, 0, errOut, errCap);
+}
+
+extern "C"
+int asdcpb_certificate_thumbprints(const unsigned char *der, int derLen,
+                                   char *tbsOut, int tbsCap, char *wholeOut, int wholeCap) {
+    return guarded(nullptr, 0, 1, [&] {
+        return certificate_thumbprints_impl(der, derLen, tbsOut, tbsCap, wholeOut, wholeCap);
+    });
+}
+
+extern "C"
+int asdcpb_generate_kdm(const char *recipientCertPath, const char *signerLeafKeyPath,
+                        const char *signerLeafCertPath, const char *signerInterCertPath,
+                        const char *signerRootCertPath, const char *cplId, const char *contentTitle,
+                        const char *annotationText, const char *notValidBefore,
+                        const char *notValidAfter, const ASDCPBKDMKey *keys, int keyCount,
+                        const char *outPath, char *errOut, int errCap) {
+    return guarded(errOut, errCap, 1, [&] {
+        return generate_kdm_impl(recipientCertPath, signerLeafKeyPath, signerLeafCertPath,
+                                 signerInterCertPath, signerRootCertPath, cplId, contentTitle,
+                                 annotationText, notValidBefore, notValidAfter, keys, keyCount,
+                                 outPath, errOut, errCap);
+    });
+}
+
+extern "C"
+int asdcpb_rsa_oaep_decrypt(const char *privKeyPath, const char *cipherB64,
+                            unsigned char *plainOut, int plainCap, int *plainLenOut,
+                            char *errOut, int errCap) {
+    return guarded(errOut, errCap, 1, [&] {
+        return rsa_oaep_decrypt_impl(privKeyPath, cipherB64, plainOut, plainCap, plainLenOut,
+                                     errOut, errCap);
+    });
+}
+
+extern "C"
+int asdcpb_verify_etm_signature(const char *xml, int xmlLen, long long checkTime,
+                                ASDCPBETMVerification *result, char *errOut, int errCap) {
+    const int status = guarded(errOut, errCap, 1, [&] {
+        return verify_etm_signature_impl(xml, xmlLen, checkTime, result, errOut, errCap);
+    });
+    // A failure leaves nothing to release, whatever stage it came from.
+    if (status != 0 && result) asdcpb_etm_verification_release(result);
+    return status;
 }

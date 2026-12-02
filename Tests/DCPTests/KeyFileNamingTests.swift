@@ -63,16 +63,21 @@ final class KeyFileNamingTests: XCTestCase {
         XCTAssertTrue(second.lastPathComponent.hasSuffix("-2.dcpdig"), second.lastPathComponent)
     }
 
-    func testAgreeingKeysForOneCompositionAreMergedAndResavingIsIdempotent() throws {
+    /// A stored file is never rewritten: keys that add to it go beside it
+    /// (merging let any file add keys to a genuine title's file and replace
+    /// its title — review of M-1), and saving keys it already holds is a
+    /// no-op.
+    func testAgreeingKeysForOneCompositionGoBesideTheStoredFileAndResavingIsIdempotent() throws {
         let cpl = UUID()
         let picture = key(cpl: cpl), sound = key(cpl: cpl)
         let first = try bundle("FILM_FTR", [picture]).saveToKeystore()
+        let firstText = try String(contentsOf: first, encoding: .utf8)
         let second = try bundle("FILM_FTR", [sound]).saveToKeystore()
-        XCTAssertEqual(first, second)
-        XCTAssertEqual(Set(try DCPKeyBundle.loadAny(from: first).keys.map(\.keyHex)),
-                       [picture.keyHex, sound.keyHex])
-        _ = try bundle("FILM_FTR", [picture, sound]).saveToKeystore()
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: store.path).count, 1)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(try String(contentsOf: first, encoding: .utf8), firstText)
+        XCTAssertEqual(storedKeyHexes(), [picture.keyHex, sound.keyHex])
+        XCTAssertEqual(try bundle("FILM_FTR", [picture]).saveToKeystore(), first)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: store.path).count, 2)
     }
 
     func testPackageNameFromAFileIsNotAPath() throws {

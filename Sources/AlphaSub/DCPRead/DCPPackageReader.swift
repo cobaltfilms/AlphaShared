@@ -17,11 +17,20 @@ public enum DCPPackageReader {
         case noAssetMap
         case noCPL
         case encrypted
-        /// Key files disagree about this many of the package's content keys,
-        /// and the package's own essence could not settle which value is
-        /// right (no file at hand, or none of the values opens it).
-        case conflictingKeys(Int)
+        /// Key files disagree about `count` of the package's content keys and
+        /// the package's own essence could not settle which value is right
+        /// (track file missing or unreadable, or no encrypted frame within
+        /// its first `DCPEssenceDecryptor.defaultScanLimit` KLV items).
+        /// `files` are the key files involved.
+        case conflictingKeys(count: Int, files: [URL])
+        /// Every value at hand for `count` content keys was tested against the
+        /// package and none opens it. `files` hold those wrong values.
+        case wrongKeys(count: Int, files: [URL])
         case badXML(String)
+
+        static func names(_ files: [URL]) -> String {
+            files.isEmpty ? "—" : files.map(\.lastPathComponent).sorted().joined(separator: ", ")
+        }
 
         public var errorDescription: String? {
             switch self {
@@ -31,8 +40,10 @@ public enum DCPPackageReader {
                 return String(localized: "No composition playlist (CPL) found in this DCP.")
             case .encrypted:
                 return String(localized: "This DCP is encrypted and no content keys were found. Load its key file (.keys.json or an EasyDCP .dcpdig digest) to unlock it.")
-            case .conflictingKeys(let count):
-                return String(localized: "Key files on this Mac disagree about \(count) of this DCP's content keys, and the package itself could not tell which value is right. Remove the key file that does not belong to this DCP, then open it again.")
+            case .conflictingKeys(let count, let files):
+                return String(localized: "Key files disagree about \(String(count)) of this DCP's content keys, and the package could not settle it: its track files are missing, unreadable, or show no encrypted frame within their first 20,000 KLV items. Key files involved: \(Self.names(files)).")
+            case .wrongKeys(let count, let files):
+                return String(localized: "The key files found for \(String(count)) of this DCP's content keys hold values that do not open it, so they were not used. Delete them: \(Self.names(files)).")
             case .badXML(let m):
                 return String(localized: "The DCP metadata could not be parsed: \(m)")
             }
@@ -53,6 +64,10 @@ public enum DCPPackageReader {
         /// composition is Codable and persists into the project document;
         /// content keys must never be serialized there.
         public var contentKeys: [UUID: Data] = [:]
+        /// Key files (beside the package or in the keystore) whose value for
+        /// one of this package's KeyIds the essence showed to be wrong. The
+        /// right key was used; these are the files to offer for deletion.
+        public var keyFilesWithWrongKeys: [URL] = []
 
         /// The key for a specific asset (nil for plaintext assets).
         public func contentKey(for asset: DCPAssetRef?) -> Data? {
@@ -111,14 +126,21 @@ public enum DCPPackageReader {
             .flatMap { [$0.picture, $0.sound, $0.subtitle] }
             .compactMap { $0?.keyID })
         var contentKeys: [UUID: Data] = [:]
+        var wrongKeyFiles: [URL] = []
         if !neededKeyIDs.isEmpty {
-            var bundles: [DCPKeyBundle] = keyBundle.map { [$0] } ?? []
-            bundles += discoverKeyBundles(near: root)
-            let resolution = DCPContentKeyResolver.resolve(for: compositions, bundles: bundles)
+            var sources = keyBundle.map { [DCPContentKeyResolver.Source(bundle: $0)] } ?? []
+            sources += discoverKeySources(near: root)
+            let resolution = DCPContentKeyResolver.resolve(for: compositions, sources: sources)
             guard resolution.conflicts.isEmpty else {
-                throw ReadError.conflictingKeys(resolution.conflicts.count)
+                throw ReadError.conflictingKeys(count: resolution.conflicts.count,
+                                                files: resolution.filesInConflict.sorted { $0.path < $1.path })
+            }
+            guard resolution.wrong.isEmpty else {
+                throw ReadError.wrongKeys(count: resolution.wrong.count,
+                                          files: resolution.filesWithWrongKeys.sorted { $0.path < $1.path })
             }
             contentKeys = resolution.keys
+            wrongKeyFiles = resolution.filesWithWrongKeys.sorted { $0.path < $1.path }
             guard contentKeys.count == neededKeyIDs.count else { throw ReadError.encrypted }
         }
 
@@ -151,7 +173,8 @@ public enum DCPPackageReader {
         }
         composition = compositions[0]
         return ImportResult(composition: composition, compositions: compositions,
-                            tracks: tracks, contentKeys: contentKeys)
+                            tracks: tracks, contentKeys: contentKeys,
+                            keyFilesWithWrongKeys: wrongKeyFiles)
     }
 
     /// Key bundles that plausibly cover this package: sibling `.keys.json` /
@@ -159,6 +182,15 @@ public enum DCPPackageReader {
     /// then everything in the app keystore.
     public static func discoverKeyBundles(near root: URL) -> [DCPKeyBundle] {
         siblingKeyBundles(near: root).map(\.bundle) + DCPKeyBundle.allStored()
+    }
+
+    /// The same key files as `discoverKeyBundles`, each with its URL, plus
+    /// the keys salvaged from keystore files the reader refuses (used only
+    /// where the essence confirms them) — what `DCPContentKeyResolver` needs
+    /// to name the file holding a wrong key.
+    public static func discoverKeySources(near root: URL) -> [DCPContentKeyResolver.Source] {
+        siblingKeyBundles(near: root).map { DCPContentKeyResolver.Source(bundle: $0.bundle, url: $0.url) }
+            + DCPContentKeyResolver.keystoreSources()
     }
 
     /// Only the key files sitting beside the package, each with the URL it came

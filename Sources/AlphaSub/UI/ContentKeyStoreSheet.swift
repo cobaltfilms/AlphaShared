@@ -39,11 +39,16 @@ public struct ContentKeyStoreSheet: View {
         let contentTitle: String
         let keyCount: Int
         let modified: Date?
-        /// Why the file was refused — its keys are not used. A refused file
-        /// is still listed, so it can be seen and deleted.
+        /// Why the file was refused. A refused file is still listed, so it
+        /// can be seen and deleted; keys salvaged from it are used only where
+        /// a package's essence confirms them.
         let refusal: String?
-        /// How many of its keys another stored file contradicts.
+        let salvagedKeys: Int
+        /// How many of its keys another stored file contradicts and no
+        /// package has yet shown this file right about.
         let conflicts: Int
+        /// How many of its keys a package showed to be wrong this session.
+        let provenWrong: Int
     }
 
     @State private var entries: [Entry] = []
@@ -115,12 +120,25 @@ public struct ContentKeyStoreSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if let refusal = entry.refusal {
-                        Text("Refused — its keys are not used: \(refusal)")
+                        Group {
+                            Text(refusal)
+                            if entry.salvagedKeys > 0 {
+                                Text("Its keys are used only where a package's own essence confirms them.")
+                            } else {
+                                Text("None of its keys is used.")
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if entry.provenWrong > 0 {
+                        Text("Opening the package showed \(String(entry.provenWrong)) of these keys to be wrong. This file can be deleted.")
                             .font(.caption)
                             .foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true)
                     } else if entry.conflicts > 0 {
-                        Text("Another stored key file gives \(String(entry.conflicts)) of these keys a different value. Opening the package decides which is right; delete the file that does not belong to it.")
+                        Text("Another stored key file gives \(String(entry.conflicts)) of these keys a different value. Opening the package shows which file is wrong.")
                             .font(.caption)
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
@@ -177,7 +195,9 @@ public struct ContentKeyStoreSheet: View {
                   keyCount: file.bundle?.keys.count ?? 0,
                   modified: file.modified,
                   refusal: file.refusal,
-                  conflicts: file.conflictingKeyIDs.count)
+                  salvagedKeys: file.salvagedKeyCount,
+                  conflicts: file.conflictingKeyIDs.subtracting(file.keysProvenRight).count,
+                  provenWrong: file.keysProvenWrong.count)
         }
     }
 

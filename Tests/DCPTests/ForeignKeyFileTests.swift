@@ -1,4 +1,5 @@
 import XCTest
+import CommonCrypto
 import AlphaSubCore
 import AlphaSubFormats
 import AlphaSubDCPPlayback
@@ -29,6 +30,7 @@ final class ForeignKeyFileTests: XCTestCase {
         store = dir.appendingPathComponent("DCPKeys")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         DCPKeyBundle.keystoreDirectoryOverride = store
+        DCPContentKeyResolver.Verdicts.reset()
         registerAllFormats()
     }
 
@@ -416,7 +418,7 @@ final class ForeignKeyFileTests: XCTestCase {
             try FileManager.default.removeItem(at: url)
         }
         XCTAssertThrowsError(try DCPPackageReader.read(packageURL: package, keyBundle: foreign)) { error in
-            guard case DCPPackageReader.ReadError.conflictingKeys(let n) = error else {
+            guard case DCPPackageReader.ReadError.conflictingKeys(let n, _) = error else {
                 return XCTFail("expected conflictingKeys, got \(error)")
             }
             XCTAssertEqual(n, genuine.keys.count)
@@ -478,5 +480,280 @@ final class ForeignKeyFileTests: XCTestCase {
         let parsed = try DCPKDMParser.parse(url: kdm, signer: signer, now: now)
         XCTAssertEqual(parsed.contentTitle, title)
         XCTAssertEqual(parsed.bundle.keys.map(\.keyID), [clean.keyID])
+    }
+
+    // MARK: - Review of the fix (2026-12-02): ported regression tests
+
+    private func removeGenuineCopies(beside package: URL) throws {
+        for url in try FileManager.default.contentsOfDirectory(at: package.deletingLastPathComponent(),
+                                                               includingPropertiesForKeys: nil)
+        where url.pathExtension == "dcpdig" { try FileManager.default.removeItem(at: url) }
+        try? FileManager.default.removeItem(at: store)
+    }
+
+    private func removeTrackFiles(of package: URL) throws {
+        for url in try FileManager.default.contentsOfDirectory(at: package, includingPropertiesForKeys: nil)
+        where url.pathExtension.lowercased() == "mxf" { try FileManager.default.removeItem(at: url) }
+    }
+
+    /// L-1. The essence names the file with the wrong key: the reader returns
+    /// it, and the store list marks it (and the genuine copy) for the rest of
+    /// the session.
+    func testTheEssenceNamesTheFileHoldingTheWrongKey() throws {
+        let (package, genuine) = try writeEncryptedPackage()
+        let foreignFile = try contradicting(genuine).saveToKeystore()
+        let read = try DCPPackageReader.read(packageURL: package)
+        XCTAssertEqual(read.keyFilesWithWrongKeys.map(\.lastPathComponent), [foreignFile.lastPathComponent])
+        let kids = Set(genuine.keys.compactMap { DCPKeyBundle.canonicalUUID($0.keyID) })
+        for file in DCPKeyBundle.keystoreContents() {
+            if file.url.lastPathComponent == foreignFile.lastPathComponent {
+                XCTAssertEqual(file.keysProvenWrong, kids)
+            } else {
+                XCTAssertEqual(file.keysProvenRight, kids, file.url.lastPathComponent)
+                XCTAssertTrue(file.keysProvenWrong.isEmpty)
+            }
+        }
+    }
+
+    /// L-1. A lone value is tested too when the essence can answer: a foreign
+    /// key left after the genuine file was deleted is not used. With no
+    /// essence to ask, a lone value is used as it always was.
+    func testALoneWrongValueIsNotUsedWhenThePackageCanTell() throws {
+        let (package, genuine) = try writeEncryptedPackage()
+        try removeGenuineCopies(beside: package)
+        let foreignFile = try contradicting(genuine).saveToKeystore()
+        XCTAssertThrowsError(try DCPPackageReader.read(packageURL: package)) { error in
+            guard case DCPPackageReader.ReadError.wrongKeys(let count, let files) = error else {
+                return XCTFail("expected wrongKeys, got \(error)")
+            }
+            XCTAssertEqual(count, genuine.keys.count)
+            XCTAssertEqual(files.map(\.lastPathComponent), [foreignFile.lastPathComponent])
+        }
+        let kid = UUID()
+        let lone = DCPContentKeyResolver.resolve(needed: [kid], bundles: [DCPKeyBundle(
+            packageName: "x", contentTitle: "", createdISO8601: "",
+            keys: [.init(keyID: kid, keyHex: foreignHex, cplID: UUID(), assetID: UUID())])])
+        XCTAssertEqual(lone.keys[kid], Self.hexData(foreignHex))
+        XCTAssertEqual(lone.essenceUnavailable, [kid])
+    }
+
+    /// A one-triplet stand-in for a track file, its check value encrypted
+    /// under `key`, after `leadingKLVs` fill items.
+    private func fakeTrackFile(key: Data, leadingKLVs: Int = 0, name: String) throws -> URL {
+        func ber4(_ n: Int) -> [UInt8] { [0x83, UInt8((n >> 16) & 0xff), UInt8((n >> 8) & 0xff), UInt8(n & 0xff)] }
+        let iv = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+        let plain = Data("CHUKCHUKCHUKCHUK".utf8) + Data(repeating: 0xAB, count: 16)
+        var out = [UInt8](repeating: 0, count: plain.count + 16)
+        var moved = 0
+        let status = plain.withUnsafeBytes { d in key.withUnsafeBytes { k in iv.withUnsafeBytes { v in
+            CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), 0, k.baseAddress, key.count,
+                    v.baseAddress, d.baseAddress, plain.count, &out, out.count, &moved) } } }
+        XCTAssertEqual(status, Int32(kCCSuccess))
+        var value: [UInt8] = []
+        value += ber4(16) + [UInt8](repeating: 0x11, count: 16)
+        value += ber4(8) + [UInt8](repeating: 0, count: 8)
+        value += ber4(16) + [UInt8](repeating: 0x22, count: 16)
+        value += ber4(8) + [0, 0, 0, 0, 0, 0, 0, 16]
+        let esv = [UInt8](iv) + out[0..<moved]
+        value += ber4(esv.count) + esv
+        var file: [UInt8] = []
+        let fill: [UInt8] = [0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01, 0x02, 0x03, 0x01, 0x02, 0x10, 0x01, 0x00, 0x00, 0x00]
+        for _ in 0..<leadingKLVs { file += fill + [0x00] }
+        file += [0x06, 0x0E, 0x2B, 0x34, 0x02, 0x04, 0x01, 0x07, 0x0D, 0x01, 0x03, 0x01, 0x02, 0x7E, 0x01, 0x00]
+        file += ber4(value.count) + value
+        let url = dir.appendingPathComponent(name)
+        try Data(file).write(to: url)
+        return url
+    }
+
+    /// L-5. The scan stops after `DCPEssenceDecryptor.defaultScanLimit` KLV
+    /// items, and then says it could not tell rather than guessing.
+    func testTheEssenceScanLimitIsReported() throws {
+        let genuine = Self.hexData(genuineHex)
+        let kid = UUID()
+        func bundle(_ hex: String) -> DCPKeyBundle {
+            DCPKeyBundle(packageName: "x", contentTitle: "", createdISO8601: "",
+                         keys: [.init(keyID: kid, keyHex: hex, cplID: UUID(), assetID: UUID())])
+        }
+        let near = try fakeTrackFile(key: genuine, name: "near.mxf")
+        var r = DCPContentKeyResolver.resolve(needed: [kid], bundles: [bundle(foreignHex), bundle(genuineHex)],
+                                              essence: [kid: [near]])
+        XCTAssertEqual(r.keys[kid], genuine)
+        XCTAssertEqual(r.settledByEssence, [kid])
+        let far = try fakeTrackFile(key: genuine, leadingKLVs: DCPEssenceDecryptor.defaultScanLimit + 1, name: "far.mxf")
+        r = DCPContentKeyResolver.resolve(needed: [kid], bundles: [bundle(foreignHex), bundle(genuineHex)],
+                                          essence: [kid: [far]])
+        XCTAssertNil(r.keys[kid])
+        XCTAssertEqual(r.conflicts, [kid])
+        XCTAssertEqual(r.essenceUnavailable, [kid])
+        XCTAssertTrue(DCPPackageReader.ReadError.conflictingKeys(count: 1, files: [])
+            .localizedDescription.contains("20,000"))
+    }
+
+    /// L-2. A file that contradicts nothing is still never merged into a
+    /// stored one: it used to replace the genuine file's title and InterOp
+    /// flag, drop its reel id and add its own key.
+    func testAForeignFileIsNeverMergedIntoAStoredOne() throws {
+        let cpl = UUID(), reel = UUID(), kid = UUID()
+        let genuine = DCPKeyBundle(packageName: packageName, contentTitle: "ExampleFilm", createdISO8601: "",
+                                   keys: [.init(keyID: kid, keyHex: genuineHex, cplID: cpl, assetID: UUID(),
+                                                reelID: reel, cplName: "ExampleFilm")], isInterop: false)
+        let stored = try genuine.saveToKeystore()
+        let before = try String(contentsOf: stored, encoding: .utf8)
+        let foreign = DCPKeyBundle(packageName: packageName, contentTitle: "Another Title", createdISO8601: "",
+                                   keys: [.init(keyID: UUID(), keyHex: foreignHex, cplID: cpl, assetID: UUID(),
+                                                reelID: reel, cplName: "Another Title")], isInterop: true)
+        XCTAssertTrue(genuine.conflictingKeyIDs(with: foreign).isEmpty, "it contradicts nothing")
+        let landed = try foreign.saveToKeystore()
+        XCTAssertNotEqual(landed, stored)
+        XCTAssertEqual(try String(contentsOf: stored, encoding: .utf8), before, "the genuine file is untouched")
+        let back = try DCPKeyBundle.loadAny(from: stored)
+        XCTAssertEqual(back.keys.count, 1)
+        XCTAssertEqual(back.contentTitle, "ExampleFilm")
+        XCTAssertEqual(back.isInterop, false)
+        XCTAssertEqual(back.keys[0].reelID, urn(reel))
+        XCTAssertEqual(try genuine.saveToKeystore(), stored, "resaving what is stored is a no-op")
+    }
+
+    /// L-3. Auxiliary-data and forensic-marking keys survive the store with
+    /// their types; they used to come back as picture keys or be lost.
+    func testEveryAcceptedKeyTypeSurvivesTheStore() throws {
+        let cpl = UUID()
+        let zero = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        let types = ["MDIK", "MDAK", "MDSK", "MDEK", "FMIK", "FMAK"]
+        let keys = types.enumerated().map { i, type in
+            DCPKeyBundle.Key(keyType: type, keyID: UUID(), keyHex: String(repeating: String(i + 1), count: 32),
+                             cplID: cpl, assetID: zero)
+        }
+        let bundle = DCPKeyBundle(packageName: packageName, contentTitle: "ExampleFilm", createdISO8601: "", keys: keys)
+        let url = try bundle.saveToKeystore()
+        for round in 0..<2 {
+            let back = try DCPKeyBundle.loadAny(from: url)
+            XCTAssertEqual(Dictionary(uniqueKeysWithValues: back.keys.map { ($0.keyID, $0.keyType) }),
+                           Dictionary(uniqueKeysWithValues: keys.map { ($0.keyID, $0.keyType) }), "round \(round)")
+            for key in keys { XCTAssertNotNil(back.aesKey(forKeyID: key.keyID)) }
+            XCTAssertEqual(try back.saveToKeystore(), url)
+        }
+        let easy = try DCPKeyBundle.fromDCPDig(data: Data(bundle.dcpDigXML(flavour: .easyDCPCompatible).utf8),
+                                               fallbackName: "x")
+        XCTAssertEqual(Set(easy.keys.map(\.keyType)), ["MDIK", "MDAK", "MDSK"],
+                       "the easyDCP copy carries the types its format has")
+    }
+
+    /// A keystore digest as the writer produced it before validation: the
+    /// key text written as given, so markup in it became markup.
+    private func oldStyleDigest(cpl: UUID, entries: [(keyID: String, key: String)]) -> String {
+        let reels = entries.map { entry in
+            "<Reel><Id>\(urn(UUID()))</Id><MainSubtitle><Id>\(urn(UUID()))</Id>"
+                + "<KeyId>\(entry.keyID)</KeyId><Key>\(entry.key)</Key></MainSubtitle></Reel>"
+        }.joined()
+        return """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <DCPKeyDigest xmlns="\(DCPKeyBundle.digestNamespace)"><CompositionList><Composition>
+        <Id>\(urn(cpl))</Id><ReelList>\(reels)</ReelList></Composition></CompositionList></DCPKeyDigest>
+        """
+    }
+
+    /// L-4. A store poisoned before the fix (attacks B, D and E of the audit)
+    /// holds the genuine key in a file the reader now refuses. Its keys are
+    /// salvaged as candidates the essence must confirm: the package opens
+    /// with the genuine key, the foreign one is never used, and without the
+    /// essence nothing untested is used.
+    func testAStorePoisonedBeforeTheFixStillOpensItsPackage() throws {
+        let (package, genuine) = try writeEncryptedPackage()
+        XCTAssertEqual(genuine.keys.count, 1)
+        let key = genuine.keys[0]
+        let kid = try XCTUnwrap(DCPKeyBundle.canonicalUUID(key.keyID))
+        let cpl = try XCTUnwrap(DCPKeyBundle.canonicalUUID(key.cplID))
+        try removeGenuineCopies(beside: package)
+        let injected = String(repeating: "0", count: 32) + "</Key></MainSubtitle></Reel><Reel><Id>\(urn(UUID()))</Id>"
+            + "<MainSubtitle><Id>\(urn(UUID()))</Id><KeyId>\(urn(kid))</KeyId><Key>" + String(repeating: "e", count: 32)
+        let scenarios: [(String, [(keyID: String, key: String)])] = [
+            ("B-trailing-space", [(urn(kid) + " ", foreignHex), (urn(kid), key.keyHex)]),
+            ("D-markup-in-key", [(urn(kid), key.keyHex), (urn(UUID()), "</Key><oops")]),
+            ("E-inject-entry", [(urn(UUID()), injected), (urn(kid), key.keyHex)]),
+        ]
+        for (name, entries) in scenarios {
+            try? FileManager.default.removeItem(at: store)
+            try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+            let poisoned = store.appendingPathComponent("\(packageName)_\(cpl.uuidString.lowercased()).dcpdig")
+            try Data(oldStyleDigest(cpl: cpl, entries: entries).utf8).write(to: poisoned)
+            let listed = try XCTUnwrap(DCPKeyBundle.keystoreContents().first, name)
+            XCTAssertTrue(listed.isRefused, name)
+            XCTAssertGreaterThan(listed.salvagedKeyCount, 0, name)
+            XCTAssertTrue(DCPKeyBundle.allStored().isEmpty, "\(name): a refused file's keys are not plain keys")
+
+            let read = try DCPPackageReader.read(packageURL: package)
+            XCTAssertEqual(read.contentKeys[kid], Self.hexData(key.keyHex), name)
+            XCTAssertFalse(read.tracks.isEmpty, name)
+        }
+
+        // Without the essence, salvaged keys are not used untested: one
+        // value (D) is as good as missing, two (B) are a conflict.
+        try removeTrackFiles(of: package)
+        try? FileManager.default.removeItem(at: store)
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        try Data(oldStyleDigest(cpl: cpl, entries: scenarios[1].1).utf8)
+            .write(to: store.appendingPathComponent("\(packageName)_poisoned.dcpdig"))
+        XCTAssertThrowsError(try DCPPackageReader.read(packageURL: package)) { error in
+            guard case DCPPackageReader.ReadError.encrypted = error else { return XCTFail("\(error)") }
+        }
+        try? FileManager.default.removeItem(at: store)
+        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        try Data(oldStyleDigest(cpl: cpl, entries: scenarios[0].1).utf8)
+            .write(to: store.appendingPathComponent("\(packageName)_poisoned.dcpdig"))
+        XCTAssertThrowsError(try DCPPackageReader.read(packageURL: package)) { error in
+            guard case DCPPackageReader.ReadError.conflictingKeys(1, let files) = error else { return XCTFail("\(error)") }
+            XCTAssertEqual(files.map(\.lastPathComponent), ["\(packageName)_poisoned.dcpdig"])
+        }
+    }
+
+    /// L-5. A digest asset with a KeyId but no Key (or a Key but no KeyId)
+    /// is skipped as it always was; the rest of the file is kept.
+    func testADigestAssetWithoutItsKeyIsSkipped() throws {
+        let cpl = UUID(), kid = UUID()
+        let digest = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <DCPKeyDigest xmlns="\(DCPKeyBundle.digestNamespace)"><CompositionList><Composition>
+        <Id>\(urn(cpl))</Id><ReelList><Reel><Id>\(urn(UUID()))</Id>
+        <MainPicture><Id>\(urn(UUID()))</Id><KeyId>\(urn(UUID()))</KeyId></MainPicture>
+        <MainSound><Id>\(urn(UUID()))</Id><Key>\(foreignHex)</Key></MainSound>
+        <MainSubtitle><Id>\(urn(UUID()))</Id><KeyId>\(urn(kid))</KeyId><Key>\(genuineHex)</Key></MainSubtitle>
+        </Reel></ReelList></Composition></CompositionList></DCPKeyDigest>
+        """
+        let bundle = try DCPKeyBundle.fromDCPDig(data: Data(digest.utf8), fallbackName: "x")
+        XCTAssertEqual(bundle.keys.map(\.keyID), [urn(kid)])
+        XCTAssertEqual(bundle.keys.map(\.keyType), ["MDSK"])
+    }
+
+    /// Deleting from the store list removes a key file or a link — never a
+    /// directory named like a key file, never what a link points to.
+    func testRemovalLeavesDirectoriesAndLinkTargetsAlone() throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: store, withIntermediateDirectories: true)
+        let outside = dir.appendingPathComponent("outside")
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        let victim = outside.appendingPathComponent("victim.dcpdig")
+        try Data("keep".utf8).write(to: victim)
+
+        let folder = store.appendingPathComponent("folder.dcpdig")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        XCTAssertFalse(DCPKeyBundle.keystoreContents().contains { $0.url.lastPathComponent == "folder.dcpdig" })
+        XCTAssertThrowsError(try DCPKeyBundle.removeStoredFile(at: folder))
+        XCTAssertTrue(fm.fileExists(atPath: folder.path))
+
+        let link = store.appendingPathComponent("link.dcpdig")
+        try fm.createSymbolicLink(at: link, withDestinationURL: victim)
+        XCTAssertTrue(DCPKeyBundle.keystoreContents().contains { $0.url.lastPathComponent == "link.dcpdig" })
+        try DCPKeyBundle.removeStoredFile(at: link)
+        XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: link.path))
+        XCTAssertTrue(fm.fileExists(atPath: victim.path))
+
+        let dirLink = store.appendingPathComponent("out.dcpdig")
+        try fm.createSymbolicLink(at: dirLink, withDestinationURL: outside)
+        try DCPKeyBundle.removeStoredFile(at: dirLink)
+        XCTAssertTrue(fm.fileExists(atPath: victim.path))
+        XCTAssertThrowsError(try DCPKeyBundle.removeStoredFile(at: store.appendingPathComponent("../outside/victim.dcpdig")))
+        XCTAssertTrue(fm.fileExists(atPath: victim.path))
     }
 }

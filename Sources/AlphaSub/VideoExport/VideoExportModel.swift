@@ -529,13 +529,10 @@ public final class VideoExportModel: ObservableObject {
             .flatMap { [$0.picture, $0.sound, $0.subtitle] }
             .compactMap { $0?.keyID })
         guard !neededKeyIDs.isEmpty else { return [:] }
-        var bundles: [DCPKeyBundle] = []
-        if let pkgPath = composition.packagePath {
-            bundles += DCPPackageReader.discoverKeyBundles(near: URL(fileURLWithPath: pkgPath))
-        } else {
-            bundles += DCPKeyBundle.allStored()
-        }
-        return DCPContentKeyResolver.resolve(for: [composition], bundles: bundles).keys
+        let sources = composition.packagePath.map {
+            DCPPackageReader.discoverKeySources(near: URL(fileURLWithPath: $0))
+        } ?? DCPContentKeyResolver.keystoreSources()
+        return DCPContentKeyResolver.resolve(for: [composition], sources: sources).keys
     }
 
     /// Enqueues a DCP authoring job so it runs on the same serial queue as

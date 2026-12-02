@@ -51,13 +51,16 @@ public enum DCPKDMParser {
         public var notValidBefore: Date
         public var notValidAfter: Date
         /// The certificate that signed the KDM (RFC 2253 subject) and its
-        /// thumbprint, base64(SHA-1(DER)).
+        /// ST 430-2 thumbprint, base64(SHA-1(TBSCertificate)).
         public var signerSubjectName: String = ""
         public var signerThumbprint: String = ""
         /// The self-signed root its chain ends in. Not checked against any
         /// list: shown so the operator can tell whose KDM this is.
         public var rootSubjectName: String = ""
         public var rootThumbprint: String = ""
+        /// Key types in the KDM that are none of `DCPKeyBundle.keyTypes`;
+        /// those keys were skipped, the others kept.
+        public var skippedKeyTypes: [String] = []
         public var keyCount: Int { bundle.keys.count }
     }
 
@@ -116,48 +119,41 @@ public enum DCPKDMParser {
     /// content keys as a bundle. `now` is injectable for testing the window.
     public static func parse(url: URL, signer: DCPSigner, now: Date = Date()) throws -> ParsedKDM {
         let data = try Data(contentsOf: url)
-        // Only the two signed parts are read, by absolute path: the verifier
-        // refuses a document whose root holds anything but one
-        // AuthenticatedPublic, one AuthenticatedPrivate and one Signature, so
-        // these are the elements the signature covers. A search anywhere in
-        // the document (`//KDMRequiredExtensions`) would read a copy planted
-        // outside them.
-        let publicPath = "/*[local-name()='DCinemaSecurityMessage']/*[local-name()='AuthenticatedPublic']"
-        let privatePath = "/*[local-name()='DCinemaSecurityMessage']/*[local-name()='AuthenticatedPrivate']"
         guard let doc = try? UntrustedXML.document(data: data),
               (try? doc.nodes(forXPath: "//*[local-name()='KDMRequiredExtensions']"))?.isEmpty == false
         else { throw KDMError.notAKDM }
 
         // 0. Signed, intact, by the chain it carries — before anything in it
-        //    is believed. The certificates are checked at the IssueDate; one
-        //    that cannot be read skips that check and refuses the KDM after.
-        let issueText = (try? doc.nodes(forXPath: publicPath + "/*[local-name()='IssueDate']"))?
-            .first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let issued = DCPIssueDate.parse(issueText)
+        //    is believed. Everything below is read from the octets the two
+        //    reference digests were taken over (canonical XML, no comments),
+        //    never from the document as parsed: a DOM string value includes
+        //    comment text, which is not signed, so a comment inside a
+        //    CipherValue or a date used to change what was read under a
+        //    signature that still verified (review of M-1).
+        //    The certificates are checked at the IssueDate, which is itself
+        //    read from the signed octets — hence two passes.
+        let unchecked = try verifySignature(data, issued: nil)
+        let issueText = textAt(unchecked.publicPart, path: ["IssueDate"]) ?? ""
+        guard let issued = strictDate(issueText) else {
+            throw KDMError.malformed(String(localized: "no readable IssueDate"))
+        }
         let signature = try verifySignature(data, issued: issued)
-        guard issued != nil else { throw KDMError.malformed(String(localized: "no readable IssueDate")) }
-        guard let extensions = try? doc.nodes(forXPath: publicPath
-                + "/*[local-name()='RequiredExtensions']/*[local-name()='KDMRequiredExtensions']"),
-              extensions.count == 1, let kdmExt = extensions.first
-        else { throw KDMError.notAKDM }
+        let pub = signature.publicPart, priv = signature.privatePart
 
-        func text(_ local: String, under node: XMLNode? = nil) -> String? {
-            let base = node.map { [$0] } ?? [doc]
-            for b in base {
-                if let n = (try? b.nodes(forXPath: ".//*[local-name()='\(local)']"))?.first {
-                    let v = n.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let v, !v.isEmpty { return v }
-                }
-            }
-            return nil
+        guard let kdmExt = only(pub, path: ["RequiredExtensions", "KDMRequiredExtensions"]) else {
+            throw KDMError.notAKDM
+        }
+        func field(_ local: String, under node: XMLElement) -> String? {
+            Self.descendants(of: node, named: local).lazy
+                .compactMap { Self.ownText($0) }.first { !$0.isEmpty }
         }
 
-        guard let cplText = text("CompositionPlaylistId", under: kdmExt),
+        guard let cplText = field("CompositionPlaylistId", under: kdmExt),
               let cplID = uuid(fromURN: cplText)
         else { throw KDMError.malformed(String(localized: "no CompositionPlaylistId")) }
-        let title = text("ContentTitleText", under: kdmExt)
+        let title = field("ContentTitleText", under: kdmExt)
             ?? url.deletingPathExtension().lastPathComponent
-        let recipient = text("X509SubjectName", under: kdmExt) ?? "—"
+        let recipient = field("X509SubjectName", under: kdmExt) ?? "—"
 
         // 1. Addressed to us?
         //
@@ -181,51 +177,56 @@ public enum DCPKDMParser {
                                               ours: ourIdentity ?? ours)
             }
         } else {
-            let thumbprints = ((try? kdmExt.nodes(forXPath: ".//*[local-name()='CertificateThumbprint']")) ?? [])
-                .compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let thumbprints = Self.descendants(of: kdmExt, named: "CertificateThumbprint")
+                .compactMap { Self.ownText($0) }
                 .filter { $0 != assumeTrustThumbprint }
             if !thumbprints.isEmpty {
-                let ours = try ourThumbprint(signer: signer)
-                guard thumbprints.contains(ours) else {
+                let ours = try ourThumbprints(signer: signer)
+                guard !ours.isDisjoint(with: thumbprints) else {
                     throw KDMError.wrongRecipient(kdmRecipient: recipient,
-                                                  ours: ourIdentity ?? ours)
+                                                  ours: ourIdentity ?? ours.first ?? "—")
                 }
             }
         }
 
         // 2. Validity window — the single most common real-world failure.
-        guard let beforeText = text("ContentKeysNotValidBefore", under: kdmExt),
-              let afterText = text("ContentKeysNotValidAfter", under: kdmExt),
-              let notBefore = parseValidity(beforeText),
-              let notAfter = parseValidity(afterText)
+        //    Strict ISO 8601: a lenient parser read "992026-…" as a year.
+        guard let beforeText = field("ContentKeysNotValidBefore", under: kdmExt),
+              let afterText = field("ContentKeysNotValidAfter", under: kdmExt),
+              let notBefore = strictDate(beforeText),
+              let notAfter = strictDate(afterText)
         else { throw KDMError.malformed(String(localized: "missing or unreadable validity window")) }
         if now < notBefore { throw KDMError.notYetValid(from: notBefore, title: title) }
         if now >= notAfter { throw KDMError.expired(since: notAfter, title: title) }
 
         // 3. Unwrap each EncryptedKey with our leaf private key.
-        let cipherValues = (try? doc.nodes(forXPath: privatePath + "/*[local-name()='EncryptedKey']/*[local-name()='CipherData']/*[local-name()='CipherValue']")) ?? []
+        let cipherValues = Self.children(of: priv, named: "EncryptedKey")
+            .flatMap { Self.children(of: $0, named: "CipherData") }
+            .flatMap { Self.children(of: $0, named: "CipherValue") }
         guard !cipherValues.isEmpty else { throw KDMError.noKeys }
 
-        let signerThumbprint = Data(base64Encoded: signature.signerThumbprint) ?? Data()
-        var keys: [DCPKeyBundle.Key] = []
+        // ST 430-1: each block names the certificate that signed the KDM, by
+        // its ST 430-2 thumbprint (SHA-1 of the TBSCertificate). KDMs this
+        // package issued before carried SHA-1 of the whole certificate, which
+        // is accepted too.
+        let signerPrints = Set([signature.signerThumbprint, signature.signerCertificateDigest]
+            .compactMap { Data(base64Encoded: $0) })
+        var blocks: [Data] = []
         for node in cipherValues {
-            guard let b64 = node.stringValue else { continue }
-            let block = try unwrap(cipherB64: b64, leafKey: signer.leafKey)
-            // ST 430-1: each block names the certificate that signed the KDM.
-            guard block[16..<36] == signerThumbprint else {
+            let block = try unwrap(cipherB64: Self.ownText(node) ?? "", leafKey: signer.leafKey)
+            guard signerPrints.contains(Data(block[16..<36])) else {
                 throw KDMError.malformed(String(localized: "a cipher block names a signer other than the certificate that signed the KDM"))
             }
-            keys.append(try key(from: block, expectedCPL: cplID))
+            blocks.append(block)
         }
+        let (keys, skipped) = try Self.keys(fromBlocks: blocks, expectedCPL: cplID)
         guard !keys.isEmpty else { throw KDMError.noKeys }
 
         // The KDM carries KeyIds, not asset ids — the asset slot is filled
         // with the zero UUID. Every downstream resolution (`aesKey(forKeyID:)`,
         // the package reader's KeyId matching) works off the KeyId.
         let packageName = Self.keystoreSafeName(title, fallback: url.deletingPathExtension().lastPathComponent)
-        // Checked like any other key file (security review 2026-12-02, M-1):
-        // the KeyIds and keys come out of fixed-size binary fields, but the
-        // key type is four bytes the sender chose.
+        // Checked like any other key file (security review 2026-12-02, M-1).
         let bundle: DCPKeyBundle
         do {
             bundle = try DCPKeyBundle(packageName: packageName, contentTitle: title,
@@ -240,40 +241,135 @@ public enum DCPKDMParser {
         parsed.signerThumbprint = signature.signerThumbprint
         parsed.rootSubjectName = signature.rootSubject
         parsed.rootThumbprint = signature.rootThumbprint
+        parsed.skippedKeyTypes = skipped
         return parsed
     }
 
-    /// Who signed a KDM whose signature verified.
+    /// The content keys in decrypted 430-1 blocks. A block whose key type is
+    /// none of `DCPKeyBundle.keyTypes` is skipped and its type returned —
+    /// one key this app cannot place does not cost the operator the others.
+    /// Structure or CPL mismatches still refuse the whole KDM.
+    static func keys(fromBlocks blocks: [Data], expectedCPL: UUID) throws
+        -> (keys: [DCPKeyBundle.Key], skippedTypes: [String]) {
+        var keys: [DCPKeyBundle.Key] = []
+        var skipped: [String] = []
+        for block in blocks {
+            let key = try key(from: block, expectedCPL: expectedCPL)
+            if DCPKeyBundle.keyTypes.contains(key.keyType) {
+                keys.append(key)
+            } else {
+                skipped.append(DCPKeyBundle.xmlSafeText(key.keyType))
+            }
+        }
+        return (keys, skipped)
+    }
+
+    // MARK: - Reading the signed octets
+
+    /// Who signed a KDM whose signature verified, and what was signed.
     struct SignatureFacts {
         var signerSubject: String
+        /// ST 430-2 thumbprint, base64(SHA-1(TBSCertificate)).
         var signerThumbprint: String
+        /// base64(SHA-1(whole DER)) — the form KDMs from this package carried
+        /// in their cipher blocks before the standard one.
+        var signerCertificateDigest: String
         var rootSubject: String
         var rootThumbprint: String
+        /// AuthenticatedPublic / AuthenticatedPrivate, parsed from the exact
+        /// octets their reference digests covered.
+        var publicPart: XMLElement
+        var privatePart: XMLElement
     }
 
     /// Verifies the ETM signature of `data` — see `asdcpb_verify_etm_signature`
-    /// for exactly what is checked. Certificates are checked at `issued`.
+    /// for exactly what is checked. Certificates are checked at `issued`
+    /// (not at all when nil).
     static func verifySignature(_ data: Data, issued: Date?) throws -> SignatureFacts {
         var err = [CChar](repeating: 0, count: 512)
-        var signerSubject = [CChar](repeating: 0, count: 1024)
-        var signerThumb = [CChar](repeating: 0, count: 64)
-        var rootSubject = [CChar](repeating: 0, count: 1024)
-        var rootThumb = [CChar](repeating: 0, count: 64)
+        var result = ASDCPBETMVerification()
         let checkTime = issued.map { max(Int64($0.timeIntervalSince1970.rounded(.down)), 1) } ?? 0
         let status = data.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return 1 }
             return asdcpb_verify_etm_signature(base, Int32(clamping: raw.count), checkTime,
-                                               &signerSubject, Int32(signerSubject.count),
-                                               &signerThumb, Int32(signerThumb.count),
-                                               &rootSubject, Int32(rootSubject.count),
-                                               &rootThumb, Int32(rootThumb.count),
-                                               &err, Int32(err.count))
+                                               &result, &err, Int32(err.count))
         }
         guard status == 0 else { throw KDMError.signatureInvalid(String(cString: err)) }
-        return SignatureFacts(signerSubject: String(cString: signerSubject),
-                              signerThumbprint: String(cString: signerThumb),
-                              rootSubject: String(cString: rootSubject),
-                              rootThumbprint: String(cString: rootThumb))
+        defer { asdcpb_etm_verification_release(&result) }
+
+        func string<T>(_ field: T) -> String {
+            withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
+        func part(_ bytes: UnsafeMutablePointer<CChar>?, _ count: Int32, _ local: String) throws -> XMLElement {
+            guard let bytes, count > 0 else { throw KDMError.notAKDM }
+            let octets = Data(bytes: bytes, count: Int(count))
+            guard let doc = try? UntrustedXML.document(data: octets),
+                  let root = doc.rootElement(), root.localName == local
+            else { throw KDMError.notAKDM }
+            return root
+        }
+        return SignatureFacts(
+            signerSubject: string(result.signerSubject),
+            signerThumbprint: string(result.signerThumbprint),
+            signerCertificateDigest: string(result.signerCertificateDigest),
+            rootSubject: string(result.rootSubject),
+            rootThumbprint: string(result.rootThumbprint),
+            publicPart: try part(result.authenticatedPublic, result.authenticatedPublicLength,
+                                 "AuthenticatedPublic"),
+            privatePart: try part(result.authenticatedPrivate, result.authenticatedPrivateLength,
+                                  "AuthenticatedPrivate"))
+    }
+
+    /// Child elements of `node` with local name `local`.
+    static func children(of node: XMLElement, named local: String) -> [XMLElement] {
+        (node.children ?? []).compactMap { $0 as? XMLElement }.filter { $0.localName == local }
+    }
+
+    /// Descendant elements of `node` with local name `local`, document order.
+    static func descendants(of node: XMLElement, named local: String) -> [XMLElement] {
+        var out: [XMLElement] = []
+        for child in (node.children ?? []).compactMap({ $0 as? XMLElement }) {
+            if child.localName == local { out.append(child) }
+            out += descendants(of: child, named: local)
+        }
+        return out
+    }
+
+    /// The one element at `path` under `node`; nil when absent or repeated.
+    static func only(_ node: XMLElement, path: [String]) -> XMLElement? {
+        var current = node
+        for local in path {
+            let matches = children(of: current, named: local)
+            guard matches.count == 1 else { return nil }
+            current = matches[0]
+        }
+        return current
+    }
+
+    static func textAt(_ node: XMLElement, path: [String]) -> String? {
+        only(node, path: path).flatMap(ownText)
+    }
+
+    /// An element's own text: its text children only — never a comment's or
+    /// a processing instruction's — trimmed.
+    static func ownText(_ element: XMLElement) -> String? {
+        let text = (element.children ?? [])
+            .filter { $0.kind == .text }
+            .compactMap(\.stringValue)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text
+    }
+
+    /// An xs:dateTime as KDMs write it — `YYYY-MM-DDThh:mm:ss`, optional
+    /// fraction, then `Z` or `±hh:mm` — and nothing else, before or after.
+    static func strictDate(_ text: String) -> Date? {
+        let pattern = #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$"#
+        guard text.range(of: pattern, options: .regularExpression) != nil else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = text.contains(".")
+            ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
+        return formatter.date(from: text)
     }
 
     /// True when the file looks like a KDM (vs a `.keys.json` / `.dcpdig`) —
@@ -392,22 +488,28 @@ public enum DCPKDMParser {
         return Data(Insecure.SHA1.hash(data: raw)).base64EncodedString()
     }
 
-    /// base64(SHA-1(DER of the signer leaf certificate)) — the value a legacy
-    /// Transitional 1 KDM's DeviceList carries for its recipient.
-    private static func ourThumbprint(signer: DCPSigner) throws -> String {
+    /// Our leaf's thumbprints, as a legacy Transitional 1 KDM's DeviceList may
+    /// carry them for its recipient: the ST 430-2 form (SHA-1 of the
+    /// TBSCertificate, what other tools write) and SHA-1 of the whole DER.
+    private static func ourThumbprints(signer: DCPSigner) throws -> Set<String> {
         let pem = try String(contentsOf: signer.leafCert, encoding: .utf8)
         guard let leafPEM = DCPSigner.firstCertificatePEM(in: pem) else {
             throw KDMError.malformed(String(localized: "the signer leaf certificate could not be read"))
         }
         let der = try DCPSigner.der(fromCertificatePEM: leafPEM)
-        return Data(Insecure.SHA1.hash(data: der)).base64EncodedString()
+        let prints = certificateThumbprints(der: der)
+        return Set([prints?.tbs, Data(Insecure.SHA1.hash(data: der)).base64EncodedString()].compactMap { $0 })
     }
 
-    /// "2026-01-01T00:00:00+00:00" — the 25-char form 430-1 fixes. Read
-    /// leniently all the same: a KDM issued by another tool may carry `Z` or
-    /// fractional seconds, and those must not silently parse as nil.
-    private static func parseValidity(_ text: String) -> Date? {
-        DCPIssueDate.parse(text)
+    /// The ST 430-2 thumbprint and the whole-DER digest of a DER certificate.
+    public static func certificateThumbprints(der: Data) -> (tbs: String, whole: String)? {
+        var tbs = [CChar](repeating: 0, count: 64), whole = [CChar](repeating: 0, count: 64)
+        let status = der.withUnsafeBytes { raw -> Int32 in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 1 }
+            return asdcpb_certificate_thumbprints(base, Int32(clamping: raw.count), &tbs, 64, &whole, 64)
+        }
+        guard status == 0 else { return nil }
+        return (String(cString: tbs), String(cString: whole))
     }
 
     private static func uuid(fromURN text: String) -> UUID? {

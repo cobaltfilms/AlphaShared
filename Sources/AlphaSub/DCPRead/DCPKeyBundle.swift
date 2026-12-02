@@ -55,13 +55,22 @@ public struct DCPKeyBundle: Codable, Sendable {
         }
     }
 
-    /// The element name a key type takes inside a `.dcpdig` reel.
+    /// The element name a key type takes inside a `.dcpdig` reel, and back.
+    ///
+    /// The Fraunhofer shape has elements for picture, sound and subtitle
+    /// only. Auxiliary-data (MDEK, e.g. immersive sound) and forensic-marking
+    /// (FMIK, FMAK) keys — which DKDMs carry and KDMs re-issued from them need
+    /// — get elements of their own in OUR namespace; they used to be written
+    /// as MainPicture and came back as picture keys, or were lost beside the
+    /// real picture key. The easyDCP copy has no element for them and leaves
+    /// them out.
+    static let digestElements: [(element: String, keyType: String)] = [
+        ("MainPicture", "MDIK"), ("MainSound", "MDAK"), ("MainSubtitle", "MDSK"),
+        ("MainAuxData", "MDEK"), ("ForensicMarkingPicture", "FMIK"), ("ForensicMarkingSound", "FMAK"),
+    ]
+
     static func digestElement(forKeyType type: String) -> String {
-        switch type {
-        case "MDAK": return "MainSound"
-        case "MDSK": return "MainSubtitle"
-        default:     return "MainPicture"   // MDIK
-        }
+        digestElements.first { $0.keyType == type }?.element ?? "MainPicture"
     }
 
     public var formatVersion: Int
@@ -140,7 +149,7 @@ public struct DCPKeyBundle: Codable, Sendable {
     /// `text` without the characters XML 1.0 cannot carry (most C0 controls,
     /// U+FFFE, U+FFFF): written into a digest they made it unreadable, and an
     /// unreadable keystore file is a title gone from the list.
-    static func xmlSafeText(_ text: String) -> String {
+    public static func xmlSafeText(_ text: String) -> String {
         String(String.UnicodeScalarView(text.unicodeScalars.filter { scalar in
             switch scalar.value {
             case 0x9, 0xA, 0xD: return true
@@ -303,12 +312,6 @@ public struct DCPKeyBundle: Codable, Sendable {
         return other.keyTable.allSatisfy { mine[$0.key] == $0.value }
     }
 
-    /// Whether the two bundles give one key id two different values.
-    func conflicts(with other: DCPKeyBundle) -> Bool {
-        let mine = keyTable
-        return other.keyTable.contains { id, hex in mine[id].map { $0 != hex } ?? false }
-    }
-
     /// The key ids this bundle and `other` give different values.
     public func conflictingKeyIDs(with other: DCPKeyBundle) -> Set<UUID> {
         let mine = keyTable
@@ -330,14 +333,6 @@ public struct DCPKeyBundle: Codable, Sendable {
     /// that the file they just loaded contradicts keys already on this Mac.
     public func conflictsWithKeystore() -> Set<UUID> {
         Self.allStored().reduce(into: Set<UUID>()) { $0.formUnion(conflictingKeyIDs(with: $1)) }
-    }
-
-    /// This bundle plus `other`'s keys that it lacks.
-    func merging(_ other: DCPKeyBundle) -> DCPKeyBundle {
-        var merged = self
-        let mine = Set(keyTable.keys)
-        merged.keys += other.keys.filter { !mine.contains(Self.normalizeUUID($0.keyID)) }
-        return merged
     }
 
     /// Writes `data` as `directory/name`, first moving aside a file already
@@ -367,9 +362,17 @@ public struct DCPKeyBundle: Codable, Sendable {
     }
 
     /// Stores this bundle in the keystore under `keystoreFilename`, never
-    /// destroying keys already there: a file under that name whose keys agree
-    /// with these is merged into; one that disagrees about a key, or cannot be
-    /// read, is left alone and this bundle takes the next free name.
+    /// touching a file already there: one that already holds every key of
+    /// this bundle, with the same values, makes the store a no-op; anything
+    /// else — a file that lacks some of these keys, disagrees about one, or
+    /// cannot be read — is left exactly as it is and this bundle takes the
+    /// next free name.
+    ///
+    /// Files are no longer merged. A key file that agreed with a stored one
+    /// on every shared key was merged into it, so anyone could add keys to a
+    /// genuine title's file and replace its title, InterOp flag and reel ids
+    /// (review of M-1) — and every KDM issued from it then carried the extra
+    /// keys.
     private func storeInKeystore() throws -> URL {
         let bundle = try validated()
         return try bundle.storeValidatedInKeystore()
@@ -387,8 +390,7 @@ public struct DCPKeyBundle: Codable, Sendable {
                 try PrivateFiles.write(Data(dcpDigXML().utf8), to: url)
                 return url
             }
-            if let existing = try? Self.loadAny(from: url), !conflicts(with: existing) {
-                try PrivateFiles.write(Data(merging(existing).dcpDigXML().utf8), to: url)
+            if let existing = try? Self.loadAny(from: url), existing.covers(self) {
                 return url
             }
             n += 1
@@ -494,6 +496,9 @@ public struct DCPKeyBundle: Codable, Sendable {
         /// is how interoperability works (every LibreOffice-written .docx
         /// asserts Microsoft's), but it should be a thing the operator asked
         /// for, not a thing that happened to them.
+        ///
+        /// Carries picture, sound and subtitle keys only: Fraunhofer's shape
+        /// has no element for auxiliary-data or forensic-marking keys.
         case easyDCPCompatible
 
         var rootElement: String {
@@ -522,7 +527,9 @@ public struct DCPKeyBundle: Codable, Sendable {
     public func dcpDigXML(flavour: DigestFlavour = .native) -> String {
         // Assets appear in CPL order within a reel; readers key off the element
         // name, but a digest that lists sound before picture reads as careless.
-        let order = ["MDIK": 0, "MDAK": 1, "MDSK": 2]
+        let order = Dictionary(uniqueKeysWithValues: Self.digestElements.enumerated().map { ($1.keyType, $0) })
+        let keys = flavour == .native ? self.keys
+            : self.keys.filter { ["MDIK", "MDAK", "MDSK"].contains($0.keyType) }
 
         var lines: [String] = []
         lines.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
@@ -794,6 +801,14 @@ public struct DCPKeyBundle: Codable, Sendable {
         /// Which one is right is settled against the essence when the
         /// package is opened (`DCPContentKeyResolver`).
         public let conflictingKeyIDs: Set<UUID>
+        /// Key ids whose value in this file a package's essence rejected this
+        /// session — the file to delete — or accepted.
+        public let keysProvenWrong: Set<UUID>
+        public let keysProvenRight: Set<UUID>
+        /// For a refused file: how many KeyId/key pairs could still be read
+        /// out of it. They are used only where a package's essence confirms
+        /// them (`DCPContentKeyResolver.keystoreSources()`).
+        public let salvagedKeyCount: Int
         public let modified: Date?
 
         /// The bundle's package name, or the file's own name for a refused file.
@@ -817,6 +832,7 @@ public struct DCPKeyBundle: Codable, Sendable {
         let directory = keystoreDirectory
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
             .filter { $0.hasSuffix(".keys.json") || $0.hasSuffix(".dcpdig") }
+            .filter { !isDirectory(directory.appendingPathComponent($0)) }
             .sorted()
         let read: [(url: URL, bundle: DCPKeyBundle?, refusal: String?)] = names.map { name in
             let url = directory.appendingPathComponent(name)
@@ -833,11 +849,63 @@ public struct DCPKeyBundle: Codable, Sendable {
             let conflicts = entry.bundle.map { mine in
                 valid.reduce(into: Set<UUID>()) { $0.formUnion(mine.conflictingKeyIDs(with: $1)) }
             } ?? []
+            let salvaged = entry.bundle == nil ? salvagedKeys(from: entry.url) : []
+            let candidates = entry.bundle.map(DCPContentKeyResolver.candidates(in:)) ?? salvaged
+            var wrong: Set<UUID> = [], right: Set<UUID> = []
+            for candidate in candidates {
+                switch DCPContentKeyResolver.Verdicts.verdict(keyID: candidate.keyID, value: candidate.value) {
+                case true?: right.insert(candidate.keyID)
+                case false?: wrong.insert(candidate.keyID)
+                case nil: break
+                }
+            }
             let attributes = try? FileManager.default.attributesOfItem(atPath: entry.url.path)
             return StoredFile(url: entry.url, bundle: entry.bundle, refusal: entry.refusal,
                               conflictingKeyIDs: conflicts,
+                              keysProvenWrong: wrong, keysProvenRight: right,
+                              salvagedKeyCount: salvaged.count,
                               modified: attributes?[.modificationDate] as? Date)
         }
+    }
+
+    private static func isDirectory(_ url: URL) -> Bool {
+        // attributesOfItem does not follow a symbolic link: a link is a file.
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeDirectory
+    }
+
+    /// The KeyId/key pairs a key file the reader refuses still holds, read
+    /// leniently — for a keystore file poisoned before validation existed: a
+    /// second value merged in under the genuine KeyId, or markup that broke
+    /// the XML around the genuine entry. Never used as keys directly: they
+    /// are candidates the essence must confirm.
+    public static func salvagedKeys(from url: URL) -> [DCPContentKeyResolver.Candidate] {
+        guard let data = try? Data(contentsOf: url), data.count <= 4 * 1024 * 1024 else { return [] }
+        var pairs: [(String, String)] = []
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let keys = object["keys"] as? [[String: Any]] {
+            pairs = keys.compactMap { key in
+                guard let id = key["keyID"] as? String, let hex = key["keyHex"] as? String else { return nil }
+                return (id, hex)
+            }
+        } else {
+            let text = String(decoding: data, as: UTF8.self)
+            let pattern = #"<(?:[A-Za-z_][\w.-]*:)?KeyId>([^<]{0,80})</(?:[A-Za-z_][\w.-]*:)?KeyId>\s*"#
+                + #"(?:<(?:[A-Za-z_][\w.-]*:)?AnnotationText>[^<]*</(?:[A-Za-z_][\w.-]*:)?AnnotationText>\s*)?"#
+                + #"<(?:[A-Za-z_][\w.-]*:)?Key>\s*([0-9A-Fa-f]{32})\s*</(?:[A-Za-z_][\w.-]*:)?Key>"#
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+            let ns = text as NSString
+            pairs = regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map {
+                (ns.substring(with: $0.range(at: 1)), ns.substring(with: $0.range(at: 2)))
+            }
+        }
+        var out: [DCPContentKeyResolver.Candidate] = []
+        for (id, hex) in pairs {
+            let hex = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let kid = canonicalUUID(id), hex.count == 32, let value = hexToData(hex), value.count == 16 else { continue }
+            let candidate = DCPContentKeyResolver.Candidate(keyID: kid, value: value)
+            if !out.contains(candidate) { out.append(candidate) }
+        }
+        return out
     }
 
     public enum RemovalError: LocalizedError {
@@ -848,13 +916,16 @@ public struct DCPKeyBundle: Codable, Sendable {
     }
 
     /// Deletes one key file from the keystore, read or refused. Anything
-    /// that is not a key file directly inside the keystore is left alone.
+    /// that is not a key file directly inside the keystore — a directory
+    /// named like one included — is left alone; a symbolic link is removed,
+    /// never what it points to.
     public static func removeStoredFile(at url: URL) throws {
         let directory = keystoreDirectory.standardizedFileURL.resolvingSymlinksInPath()
         let parent = url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
         let name = url.lastPathComponent
         guard parent.path == directory.path,
-              name.hasSuffix(".keys.json") || name.hasSuffix(".dcpdig") else {
+              name.hasSuffix(".keys.json") || name.hasSuffix(".dcpdig"),
+              !isDirectory(directory.appendingPathComponent(name)) else {
             throw RemovalError.notInKeystore
         }
         try FileManager.default.removeItem(at: directory.appendingPathComponent(name))
@@ -910,7 +981,7 @@ public struct DCPKeyBundle: Codable, Sendable {
             s.flatMap(canonicalUUID)
         }
         // In reel order, so entry numbers in a refusal point at the file.
-        let assetKinds = [("MainPicture", "MDIK"), ("MainSound", "MDAK"), ("MainSubtitle", "MDSK")]
+        let assetKinds = digestElements
 
         /// A child element's own text, NOT a descendant's.
         ///
@@ -935,11 +1006,12 @@ public struct DCPKeyBundle: Codable, Sendable {
             interop = (mode.lowercased() == "true")
         }
         let comps = (try? doc.nodes(forXPath: "//*[local-name()='Composition']")) ?? []
-        // An asset that carries neither KeyId nor Key is a plaintext asset
-        // listed for completeness and is skipped, as before. One that carries
-        // either must carry both, well formed, under a composition and reel
-        // whose ids are UUIDs — otherwise the file is refused, not trimmed to
-        // the entries that happened to parse.
+        // An asset without both a KeyId and a Key is skipped, as it always
+        // was: a plaintext asset listed for completeness, or one whose key the
+        // digest does not hold. One that carries both must carry them well
+        // formed, under a composition and reel whose ids are UUIDs — otherwise
+        // the file is refused, not trimmed to the entries that happened to
+        // parse.
         for comp in comps {
             let cplID = uuid(childText(comp, "Id"))
             let cplName = childText(comp, "ContentTitleText")
@@ -951,8 +1023,7 @@ public struct DCPKeyBundle: Codable, Sendable {
                 for (tag, type) in assetKinds {
                     guard let asset = (try? reel.nodes(forXPath: ".//*[local-name()='\(tag)']"))?.first
                     else { continue }
-                    let keyText = text(asset, "KeyId"), hex = text(asset, "Key")
-                    if keyText == nil && hex == nil { continue }
+                    guard let keyText = text(asset, "KeyId"), let hex = text(asset, "Key") else { continue }
                     entry += 1
                     guard let cplID else { throw refuse(.notAUUID(field: "CPL id")) }
                     if let reelText, !reelText.isEmpty, reelID == nil {
@@ -960,7 +1031,6 @@ public struct DCPKeyBundle: Codable, Sendable {
                     }
                     guard let assetID = uuid(text(asset, "Id")) else { throw refuse(.notAUUID(field: "asset id")) }
                     guard let keyID = uuid(keyText) else { throw refuse(.notAUUID(field: "KeyId")) }
-                    guard let hex else { throw refuse(.notAnAESKey) }
                     keys.append(Key(keyType: type, keyID: keyID, keyHex: hex,
                                     cplID: cplID, assetID: assetID,
                                     reelID: reelID,

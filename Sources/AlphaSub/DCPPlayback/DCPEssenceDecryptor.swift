@@ -154,10 +154,16 @@ public enum DCPEssenceDecryptor {
         return checkValueMatches(tripletHead: head, key: key)
     }
 
+    /// How many KLV items `firstEncryptedTripletHead` walks before giving up.
+    /// Real track files reach their first frame within a handful (partition
+    /// pack, header metadata, index); a file that needs more cannot answer,
+    /// and a conflict about its key is then reported, not settled.
+    public static let defaultScanLimit = 20_000
+
     /// The first bytes of the first 429-6 encrypted triplet's value in the
     /// MXF at `url` — header, IV and the encrypted check value. Walks the KLV
     /// structure from the start and gives up after `maxKLVs` items.
-    public static func firstEncryptedTripletHead(in url: URL, maxKLVs: Int = 20_000) -> Data? {
+    public static func firstEncryptedTripletHead(in url: URL, maxKLVs: Int = defaultScanLimit) -> Data? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var offset: UInt64 = 0
