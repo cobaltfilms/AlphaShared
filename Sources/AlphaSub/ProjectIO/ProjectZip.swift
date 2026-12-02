@@ -29,19 +29,23 @@ enum ProjectZip {
         }
     }
 
-    /// The entries named in `names` that the archive holds, by name.
-    static func read(_ names: Set<String>, from url: URL,
-                     maxEntryBytes: Int, maxTotalBytes: Int) throws -> [String: Data] {
+    /// The entries named in `limits` that the archive holds, each inflated
+    /// to at most its own limit. One that would pass it — or what is left of
+    /// `maxTotalBytes` — is not returned: its name is in `tooLarge`, and the
+    /// caller decides whether that is fatal.
+    static func read(_ limits: [String: Int], from url: URL,
+                     maxTotalBytes: Int) throws -> (entries: [String: Data], tooLarge: Set<String>) {
         guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { throw ZipError.unreadable }
-        return try read(names, from: data, maxEntryBytes: maxEntryBytes, maxTotalBytes: maxTotalBytes)
+        return try read(limits, from: data, maxTotalBytes: maxTotalBytes)
     }
 
-    static func read(_ names: Set<String>, from data: Data,
-                     maxEntryBytes: Int, maxTotalBytes: Int) throws -> [String: Data] {
+    static func read(_ limits: [String: Int], from data: Data,
+                     maxTotalBytes: Int) throws -> (entries: [String: Data], tooLarge: Set<String>) {
         let zip = Bytes(data: data)
         let (count, directoryOffset) = try zip.centralDirectory()
 
         var out: [String: Data] = [:]
+        var tooLarge = Set<String>()
         var budget = maxTotalBytes
         var pos = directoryOffset
         for _ in 0..<count {
@@ -59,7 +63,7 @@ enum ProjectZip {
             let extra = pos + 46 + nameLength
             pos += 46 + nameLength + extraLength + commentLength
 
-            guard let name, names.contains(name), out[name] == nil else { continue }
+            guard let name, let entryLimit = limits[name], out[name] == nil, !tooLarge.contains(name) else { continue }
             // ZIP64: a field that does not fit in 32 bits is 0xFFFFFFFF here
             // and its real value is in the extra field, in this order.
             if size == 0xFFFF_FFFF || compressed == 0xFFFF_FFFF || local == 0xFFFF_FFFF {
@@ -78,23 +82,28 @@ enum ProjectZip {
             guard zip.has(local, 30), zip.u32(local) == 0x0403_4B50 else { throw ZipError.unreadable }
             let start = local + 30 + zip.u16(local + 26) + zip.u16(local + 28)
             guard zip.has(start, compressed) else { throw ZipError.unreadable }
-            let limit = min(maxEntryBytes, budget)
+            let limit = min(entryLimit, budget)
 
             let bytes: Data
-            switch method {
-            case 0:
-                guard compressed <= limit else { throw ZipError.tooLarge(name) }
-                bytes = zip.data(start, compressed)
-            case 8:
-                bytes = try inflate(zip.data(start, compressed), limit: limit, name: name)
-            default:
-                throw ZipError.unreadable
+            do {
+                switch method {
+                case 0:
+                    guard compressed <= limit else { throw ZipError.tooLarge(name) }
+                    bytes = zip.data(start, compressed)
+                case 8:
+                    bytes = try inflate(zip.data(start, compressed), limit: limit, name: name)
+                default:
+                    throw ZipError.unreadable
+                }
+            } catch ZipError.tooLarge {
+                tooLarge.insert(name)
+                continue
             }
             guard CRC32.checksum(bytes) == crc else { throw ZipError.unreadable }
             budget -= bytes.count
             out[name] = bytes
         }
-        return out
+        return (out, tooLarge)
     }
 
     /// Raw deflate, stopping with an error the moment the output passes `limit`.

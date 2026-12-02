@@ -98,21 +98,29 @@ public enum ProjectArchive {
 
     // MARK: Read
 
-    /// The most any one entry may inflate to, and the three together.
+    /// The most each entry may inflate to.
     ///
     /// The archive used to be unpacked whole with `ditto -x`, which inflates
     /// every entry to whatever its stream produces — the sizes a zip states
     /// are not checked, so a few kilobytes could fill the disk (security
     /// review 2026-12-02, L-1). Now only the three known entries are read, in
-    /// memory, and inflation stops at these caps. A 1 GB spectrogram is about
-    /// twenty hours of audio; a project file is a few megabytes.
-    public static let maxEntryBytes = 1 << 30
-    public static let maxTotalBytes = 2 << 30
+    /// memory, and inflation stops at these caps.
+    ///
+    /// A project file is a few megabytes even for a feature with several
+    /// tracks and its DCP and AI metadata, so 64 MB is ample, and past it the
+    /// project does not open. The two caches are worth 256 MB each — the
+    /// spectrogram grows 12.8 KB a second, about five and a half hours of
+    /// audio — and one past its cap is dropped rather than fatal: the app
+    /// recomputes it from the media, as for a project saved without one.
+    public static let maxProjectBytes = 64 << 20
+    public static let maxCacheBytes = 256 << 20
 
     public static func read(from url: URL) throws
         -> (document: SubtitleDocument, waveform: Waveform?, spectrogram: SpectrogramData?) {
-        let entries = try ProjectZip.read([projectEntry, waveformEntry, spectrogramEntry], from: url,
-                                          maxEntryBytes: maxEntryBytes, maxTotalBytes: maxTotalBytes)
+        let limits = [projectEntry: maxProjectBytes, waveformEntry: maxCacheBytes, spectrogramEntry: maxCacheBytes]
+        let (entries, tooLarge) = try ProjectZip.read(limits, from: url,
+                                                      maxTotalBytes: limits.values.reduce(0, +))
+        if tooLarge.contains(projectEntry) { throw ProjectZip.ZipError.tooLarge(projectEntry) }
 
         guard let projectData = entries[projectEntry] else {
             throw ArchiveError.message(String(localized: "This doesn't look like an AlphaSUB project (no \(projectEntry))."))

@@ -48,13 +48,51 @@ final class CraftedProjectArchiveTests: XCTestCase {
     /// A zip of deflated entries whose stated sizes (and CRCs) are the
     /// caller's — so an entry can claim a few bytes and inflate to megabytes.
     private func zip(_ entries: [(name: String, data: Data, claimedSize: Int?)]) -> Data {
+        zip(packed: entries.map { ($0.name, deflate($0.data), $0.claimedSize ?? $0.data.count, Int(CRC32.checksum($0.data))) })
+    }
+
+    /// Raw deflate of `count` zero bytes, streamed: nothing that size is held.
+    private func deflatedZeros(_ count: Int) -> Data {
+        var output = Data()
+        let chunk = 1 << 20
+        let zeros = [UInt8](repeating: 0, count: chunk)
+        var buffer = [UInt8](repeating: 0, count: chunk)
+        let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { stream.deallocate() }
+        _ = compression_stream_init(stream, COMPRESSION_STREAM_ENCODE, COMPRESSION_ZLIB)
+        defer { compression_stream_destroy(stream) }
+        var left = count
+        zeros.withUnsafeBufferPointer { src in
+            buffer.withUnsafeMutableBufferPointer { dst in
+                while true {
+                    let feed = min(left, chunk)
+                    left -= feed
+                    let finalize = left == 0
+                    stream.pointee.src_ptr = src.baseAddress!
+                    stream.pointee.src_size = feed
+                    var status = COMPRESSION_STATUS_OK
+                    repeat {
+                        stream.pointee.dst_ptr = dst.baseAddress!
+                        stream.pointee.dst_size = chunk
+                        status = compression_stream_process(stream, finalize ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
+                        output.append(dst.baseAddress!, count: chunk - stream.pointee.dst_size)
+                    } while status == COMPRESSION_STATUS_OK && (finalize || stream.pointee.src_size > 0)
+                    if finalize || status != COMPRESSION_STATUS_OK { break }
+                }
+            }
+        }
+        return output
+    }
+
+    /// A zip of already-deflated entries: name, stream, stated size, CRC.
+    private func zip(packed entries: [(name: String, packed: Data, size: Int, crc: Int)]) -> Data {
         var out: [UInt8] = []
         var directory: [UInt8] = []
         for entry in entries {
-            let packed = deflate(entry.data)
+            let packed = entry.packed
             let name = Array(entry.name.utf8)
-            let size = entry.claimedSize ?? entry.data.count
-            let crc = Int(CRC32.checksum(entry.data))
+            let size = entry.size
+            let crc = entry.crc
             let offset = out.count
             out += le32(0x0403_4B50) + le16(20) + le16(0) + le16(8) + le16(0) + le16(0) + le32(crc)
                 + le32(packed.count) + le32(size) + le16(name.count) + le16(0) + name + [UInt8](packed)
@@ -110,25 +148,50 @@ final class CraftedProjectArchiveTests: XCTestCase {
     /// `ditto -x` inflated every entry to whatever its stream produced,
     /// whatever the archive claimed: 50 MB from a 51 KB file claiming 1 000
     /// bytes, and nothing bounded the total.
-    func testAnEntryInflatingPastTheCapIsRefused() throws {
+    func testAnEntryInflatingPastItsCapIsNotReturned() throws {
         let bomb = zip([("project.json", try project(), nil),
                         ("waveform.bin", Data(count: 8 << 20), 1_000)])
-        XCTAssertThrowsError(try ProjectZip.read(["project.json", "waveform.bin"], from: bomb,
-                                                 maxEntryBytes: 1 << 20, maxTotalBytes: 4 << 20)) { error in
-            guard case ProjectZip.ZipError.tooLarge = error else { return XCTFail("\(error)") }
-        }
+        let capped = try ProjectZip.read(["project.json": 1 << 20, "waveform.bin": 1 << 20], from: bomb,
+                                         maxTotalBytes: 2 << 20)
+        XCTAssertEqual(capped.tooLarge, ["waveform.bin"])
+        XCTAssertNil(capped.entries["waveform.bin"])
+        XCTAssertNotNil(capped.entries["project.json"])
         // Within the caps, the same archive reads.
-        let read = try ProjectZip.read(["project.json", "waveform.bin"], from: bomb,
-                                       maxEntryBytes: 16 << 20, maxTotalBytes: 32 << 20)
-        XCTAssertEqual(read["waveform.bin"]?.count, 8 << 20)
+        let read = try ProjectZip.read(["project.json": 16 << 20, "waveform.bin": 16 << 20], from: bomb,
+                                       maxTotalBytes: 32 << 20)
+        XCTAssertEqual(read.entries["waveform.bin"]?.count, 8 << 20)
+        XCTAssertTrue(read.tooLarge.isEmpty)
     }
 
     func testTheTotalIsCappedAcrossEntries() throws {
         let archive = zip([("project.json", Data(count: 3 << 20), nil),
                            ("waveform.bin", Data(count: 3 << 20), nil),
                            ("spectrogram.bin", Data(count: 3 << 20), nil)])
-        XCTAssertThrowsError(try ProjectZip.read(["project.json", "waveform.bin", "spectrogram.bin"], from: archive,
-                                                 maxEntryBytes: 4 << 20, maxTotalBytes: 8 << 20))
+        let read = try ProjectZip.read(["project.json": 4 << 20, "waveform.bin": 4 << 20, "spectrogram.bin": 4 << 20],
+                                       from: archive, maxTotalBytes: 8 << 20)
+        XCTAssertEqual(read.entries.values.reduce(0) { $0 + $1.count }, 6 << 20)
+        XCTAssertEqual(read.tooLarge.count, 1)
+    }
+
+    /// The real caps: a project file past 64 MB does not open; a cache past
+    /// 256 MB is dropped and the project opens without it. Zeros deflate a
+    /// thousandfold, so the archive itself is small.
+    func testTheProjectCapIsFatalAndTheCacheCapIsNot() throws {
+        let bigCache = scratch.appendingPathComponent("big-cache.alphasub")
+        let json = try project()
+        let cacheSize = ProjectArchive.maxCacheBytes + 1
+        try zip(packed: [("project.json", deflate(json), json.count, Int(CRC32.checksum(json))),
+                         ("spectrogram.bin", deflatedZeros(cacheSize), cacheSize, 0)]).write(to: bigCache)
+        let read = try ProjectArchive.read(from: bigCache)
+        XCTAssertEqual(read.document.tracks.count, 1)
+        XCTAssertNil(read.spectrogram)
+
+        let bigProject = scratch.appendingPathComponent("big-project.alphasub")
+        let projectSize = ProjectArchive.maxProjectBytes + 1
+        try zip(packed: [("project.json", deflatedZeros(projectSize), projectSize, 0)]).write(to: bigProject)
+        XCTAssertThrowsError(try ProjectArchive.read(from: bigProject)) { error in
+            guard case ProjectZip.ZipError.tooLarge = error else { return XCTFail("\(error)") }
+        }
     }
 
     /// Only the three known entries are read; anything else in the archive
