@@ -262,4 +262,19 @@ final class ISDCFAspectFieldTests: XCTestCase {
             XCTAssertEqual(p.aspect, field, "\(field) must survive a parse")
         }
     }
+
+    // MARK: Custom modifiers keep their case (AlphaDCP #6)
+
+    func testCustomModifiersKeepTheOperatorsCase() {
+        var b = ISDCFNameBuilder(title: "Film")
+        b.contentType = "SHR"
+        b.customModifiers = "AltCut"
+        XCTAssertTrue(b.build().hasPrefix("Film_SHR-AltCut_"), b.build())
+        b.customModifiers = "ALTCUT"
+        XCTAssertTrue(b.build().hasPrefix("Film_SHR-ALTCUT_"), b.build())
+        b.customModifiers = "alt cut_2"
+        XCTAssertTrue(b.build().hasPrefix("Film_SHR-alt-cut-2_"), b.build())
+        b.customModifiers = "é/x"
+        XCTAssertTrue(b.build().hasPrefix("Film_SHR-x_"), "outside ASCII letters, digits and hyphens is dropped: \(b.build())")
+    }
 }

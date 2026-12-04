@@ -198,7 +198,7 @@ public struct ISDCFNameBuilder {
     public var frameRate: Int?
     /// Free-form version/modifier token(s) appended after the dimension
     /// ("SHR-1", "FTR-2D-AltCut") — DaVinci's Custom Modifiers field.
-    /// Sanitized to uppercase alphanumerics and hyphens on build.
+    /// Sanitized to alphanumerics and hyphens on build; the case is kept.
     public var customModifiers: String = ""
     public var aspect: String = "F"                 // F(lat), S(cope), C
     /// Container ratio sub-field ("185", "239"…) → "S-239"; empty = bare.
@@ -440,13 +440,18 @@ public struct ISDCFNameBuilder {
         return String(camel.prefix(14)).isEmpty ? "Untitled" : String(camel.prefix(14))
     }
 
-    /// Custom modifier tokens → uppercase alphanumerics+hyphens, spaces and
-    /// underscores collapsed to single hyphens ("alt cut_2" → "ALT-CUT-2").
+    /// Custom modifier tokens → ASCII alphanumerics and hyphens, spaces and
+    /// underscores collapsed to single hyphens ("Alt cut_2" → "Alt-cut-2").
+    ///
+    /// The case is the operator's (AlphaDCP #6): "AltCut" stays "AltCut", the
+    /// way DCNC itself writes `Temp`, `Pre` and `RedBand`. It used to be forced
+    /// to capitals, so a modifier could not be written in lower case at all.
     static func sanitizeModifiers(_ raw: String) -> String {
+        let allowed = CharacterSet(charactersIn:
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")
         let cleaned = raw
             .replacingOccurrences(of: "[\\s_]+", with: "-", options: .regularExpression)
-            .uppercased()
-            .components(separatedBy: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-").inverted)
+            .components(separatedBy: allowed.inverted)
             .joined()
         return cleaned.components(separatedBy: "-").filter { !$0.isEmpty }.joined(separator: "-")
     }
