@@ -110,25 +110,36 @@ public enum PNGSubtitleSequence {
     // MARK: - Conform lists
 
     /// CMX3600 EDL placing each PNG on a video track at its cue's timecode.
-    /// Source in/out run from zero for a still, and record in/out carry the cue
-    /// timing — the arrangement Resolve and Avid expect for a stills conform.
+    ///
+    /// Each event is a freeze frame (#88): a source of ONE frame, 00:00:00:00 to
+    /// 00:00:00:01, held over the cue's record range by an M2 speed line of
+    /// 000.0. The events used to ask each still for a source as long as its cue
+    /// (00:00:00:00 to the cue's duration); a PNG lasts one frame, so Resolve
+    /// refused to relink every event with "not enough source duration". The
+    /// freeze-frame form was checked in Resolve before it was written here.
     public static func edl(items: [Item], options: Options) -> String {
         var lines = [
             "TITLE: \(options.baseName.uppercased())",
             "FCM: \(options.frameRate.isDropFrame ? "DROP FRAME" : "NON-DROP FRAME")",
         ]
+        // Padded by hand: String(format:) ignores a width on %@, so "%-8@"
+        // never padded, and a reel name under eight characters shifted every
+        // column after it.
         let reel = String(options.reelName.uppercased().prefix(8))
+            .padding(toLength: 8, withPad: " ", startingAt: 0)
+        let srcIn = Timecode(totalFrames: 0, frameRate: options.frameRate)
+        let srcOut = Timecode(totalFrames: 1, frameRate: options.frameRate)
         for item in items {
-            // A still has no source timecode of its own; give it a source range
-            // of the cue's own length starting at zero, which every conform tool
-            // reads as "hold this frame for that long".
-            let durFrames = max(1, item.end.totalFrames - item.start.totalFrames)
-            let srcIn = Timecode(totalFrames: 0, frameRate: options.frameRate)
-            let srcOut = Timecode(totalFrames: durFrames, frameRate: options.frameRate)
-            lines.append(String(format: "%03d  %-8@ V     C        %@ %@ %@ %@",
+            // A cue shorter than a frame at the list's rate still gets one.
+            let recOut = item.end.totalFrames > item.start.totalFrames
+                ? item.end
+                : Timecode(totalFrames: item.start.totalFrames + 1, frameRate: options.frameRate)
+            lines.append(String(format: "%03d  %@ V     C        %@ %@ %@ %@",
                                 item.index, reel as NSString,
                                 srcIn.smpteString, srcOut.smpteString,
-                                item.start.smpteString, item.end.smpteString))
+                                item.start.smpteString, recOut.smpteString))
+            lines.append(String(format: "M2   %@       000.0                %@",
+                                reel as NSString, srcIn.smpteString))
             lines.append("* FROM CLIP NAME: \(item.filename)")
             let oneLine = item.text.replacingOccurrences(of: "\n", with: " / ")
             lines.append("* COMMENT: \(oneLine)")

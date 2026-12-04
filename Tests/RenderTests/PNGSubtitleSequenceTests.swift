@@ -93,11 +93,26 @@ final class PNGSubtitleSequenceTests: XCTestCase {
         XCTAssertEqual(edl.components(separatedBy: "FROM CLIP NAME").count - 1, 3)
     }
 
-    func testEDLSourceRangeIsTheCueDuration() {
+    /// #88: a PNG lasts one frame. Each event takes one frame of source and
+    /// holds it with an M2 000.0 line, the form Resolve relinks; a source as
+    /// long as the cue was refused for want of source duration.
+    func testEDLEventsAreFreezeFramesOfOneSourceFrame() {
         let items = PNGSubtitleSequence.render(track: track, options: options)
         let edl = PNGSubtitleSequence.edl(items: items, options: options)
-        // 75 frames at 25 fps = 00:00:03:00 of source for the first still.
-        XCTAssertTrue(edl.contains("00:00:00:00 00:00:03:00"), edl)
+        let lines = edl.components(separatedBy: "\r\n")
+        let events = lines.filter { $0.range(of: #"^\d{3}  "#, options: .regularExpression) != nil }
+        let speeds = lines.filter { $0.hasPrefix("M2") }
+        XCTAssertEqual(events.count, 3, edl)
+        XCTAssertEqual(speeds.count, 3, edl)
+        // Cue 1: one source frame, record 00:00:01:00 → 00:00:04:00.
+        XCTAssertEqual(events[0], "001  REEL1FR  V     C        00:00:00:00 00:00:00:01 00:00:01:00 00:00:04:00")
+        // The M2 line follows its event, in the columns Resolve read.
+        let first = lines.firstIndex(of: events[0])!
+        XCTAssertEqual(lines[first + 1], "M2   REEL1FR        000.0                00:00:00:00")
+        XCTAssertFalse(edl.contains("00:00:00:00 00:00:03:00"), "no source as long as the cue")
+        for event in events {
+            XCTAssertTrue(event.contains(" 00:00:00:00 00:00:00:01 "), event)
+        }
     }
 
     func testEDLFlattensMultiLineText() {
