@@ -71,6 +71,8 @@ def load_catalog_keys():
 # Bare identifiers verified to be Int at every call site where they appear
 # inside a localizing literal.
 INT_BARE = {
+    # DeckLinkAudioOffsetMenu: the offset in ms, an Int binding.
+    "milliseconds",
     "segs", "offset", "unmatchedCount",
     "resolvedCount", "missingCount", "remainingCount", "totalMissingCount",
     "passedChecks", "totalChecks", "inliers", "anchored", "got", "expected",

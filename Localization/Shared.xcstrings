@@ -2,6 +2,206 @@
   "sourceLanguage": "en",
   "version": "1.0",
   "strings": {
+    "Custom: %lld ms…": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personnalisé : %lld ms…"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eigener Wert: %lld ms…"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aangepast: %lld ms…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personalizado: %lld ms…"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personalizado: %lld ms…"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personalizzato: %lld ms…"
+          }
+        }
+      }
+    },
+    "Milliseconds, from %@ to %@. Positive delays the sound the card is sending, negative brings it forward.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "En millisecondes, de %@ à %@. Une valeur positive retarde le son émis par la carte, une valeur négative l’avance."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Millisekunden, von %@ bis %@. Ein positiver Wert verzögert den von der Karte gesendeten Ton, ein negativer zieht ihn vor."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In milliseconden, van %@ tot %@. Een positieve waarde vertraagt het geluid dat de kaart uitstuurt, een negatieve haalt het naar voren."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "En milisegundos, de %@ a %@. Un valor positivo retrasa el sonido que envía la tarjeta; uno negativo lo adelanta."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Em milissegundos, de %@ a %@. Um valor positivo atrasa o som enviado pela placa; um negativo adianta-o."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In millisecondi, da %@ a %@. Un valore positivo ritarda l’audio inviato dalla scheda, uno negativo lo anticipa."
+          }
+        }
+      }
+    },
+    "Milliseconds, from %@ to %@. Holds this Mac's own sound back to meet the SDI picture.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "En millisecondes, de %@ à %@. Retarde le son de ce Mac pour qu’il rejoigne l’image SDI."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Millisekunden, von %@ bis %@. Hält den Ton dieses Macs zurück, damit er zum SDI-Bild passt."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In milliseconden, van %@ tot %@. Houdt het geluid van deze Mac tegen zodat het bij het SDI-beeld past."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "En milisegundos, de %@ a %@. Retrasa el sonido de este Mac para que coincida con la imagen SDI."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Em milissegundos, de %@ a %@. Atrasa o som deste Mac para coincidir com a imagem SDI."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In millisecondi, da %@ a %@. Trattiene l’audio di questo Mac perché coincida con l’immagine SDI."
+          }
+        }
+      }
+    },
+    "Fill Frame (no black bars)": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remplir le cadre (sans bandes noires)"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bild füllen (ohne schwarze Balken)"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beeld vullen (zonder zwarte balken)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Llenar el cuadro (sin barras negras)"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preencher o quadro (sem barras pretas)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Riempi il quadro (senza bande nere)"
+          }
+        }
+      }
+    },
+    "Cover the whole output picture and crop what overhangs, instead of showing the whole picture with black bars. A Flat (1.85) on a 1080p output loses 39 pixels on each side.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couvre toute l’image de sortie et rogne ce qui dépasse, au lieu de montrer toute l’image avec des bandes noires. Un Flat (1.85) sur une sortie 1080p perd 39 pixels de chaque côté."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Füllt das ganze Ausgabebild und beschneidet, was übersteht, statt das ganze Bild mit schwarzen Balken zu zeigen. Ein Flat (1.85) verliert an einem 1080p-Ausgang 39 Pixel auf jeder Seite."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vult het hele uitvoerbeeld en snijdt bij wat uitsteekt, in plaats van het hele beeld met zwarte balken te tonen. Een Flat (1.85) op een 1080p-uitgang verliest 39 pixels aan elke kant."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cubre toda la imagen de salida y recorta lo que sobresale, en lugar de mostrar toda la imagen con barras negras. Un Flat (1.85) en una salida 1080p pierde 39 píxeles por cada lado."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cobre toda a imagem de saída e corta o que sobra, em vez de mostrar a imagem inteira com barras pretas. Um Flat (1.85) numa saída 1080p perde 39 pixels de cada lado."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copre l’intera immagine in uscita e ritaglia ciò che sborda, invece di mostrare tutta l’immagine con bande nere. Un Flat (1.85) su un’uscita 1080p perde 39 pixel per lato."
+          }
+        }
+      }
+    },
     "": {
       "localizations": {}
     },
