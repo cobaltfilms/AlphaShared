@@ -166,6 +166,11 @@ public protocol DeckLinkOutputting: AnyObject {
     /// (and subtitles laid out) against the aspect actually shown, not the coded
     /// raster. `.zero` falls back to the coded buffer dimensions. Safe to set live.
     func setSourceDisplaySize(_ size: CGSize)
+    /// Fill the raster instead of fitting the whole picture: no black bars, the
+    /// overhang cropped (a Flat on 1080p loses 39 px each side). Off by default.
+    /// Lay subtitles out with the same choice (`PlayerMath.outputPictureRect`,
+    /// `DCPOverlayGeometry.pictureRect`). Safe to set live.
+    func setFillsFrame(_ fills: Bool)
     /// Enqueues one source frame for genlocked scheduled playback. The bridge owns
     /// the frame pool + timeline and auto-starts playback after a short preroll.
     /// Returns false when the card is behind (no free frame — drop) or not enabled.
@@ -195,6 +200,11 @@ public protocol DeckLinkOutputting: AnyObject {
     func scheduleAudio(_ samples: UnsafePointer<Float>, frameCount: Int, at streamTime: CMTime)
     var bufferedAudioFrameCount: Int { get }
     func close()
+}
+
+public extension DeckLinkOutputting {
+    /// A conformer with no picture to place (a test fake) has nothing to fill.
+    func setFillsFrame(_ fills: Bool) {}
 }
 
 /// Concrete `DeckLinkOutputting` backed by the Objective-C++ `ASDeckLinkDevice`.
@@ -263,6 +273,10 @@ public final class DeckLinkOutput: DeckLinkOutputting {
     public func setSourceDisplaySize(_ size: CGSize) {
         device?.setSourceDisplayWidth(Int32(max(0, size.width.rounded())),
                                       height: Int32(max(0, size.height.rounded())))
+    }
+
+    public func setFillsFrame(_ fills: Bool) {
+        device?.setFillsFrame(fills)
     }
 
     public func enqueueVideoFrame(_ pixelBuffer: CVPixelBuffer, overlay: CGImage?) -> Bool {

@@ -177,6 +177,14 @@ final class PlayerMathTests: XCTestCase {
 
     // MARK: Output picture rect (DeckLink fit)
 
+    /// Fill Frame: the whole picture as scaled, overhanging the raster by what
+    /// the bridge crops. A Flat on 1080p: 1998×1080 at 1:1, starting at −39.
+    func testOutputPictureRectFillingAFlatOverhangsTheSides() {
+        let r = PlayerMath.outputPictureRect(sourceNatural: CGSize(width: 1998, height: 1080),
+                                             outputSize: CGSize(width: 1920, height: 1080), fills: true)
+        XCTAssertEqual(r, CGRect(x: -39, y: 0, width: 1998, height: 1080))
+    }
+
     func testOutputPictureRectExactMatchFillsFrame() {
         let r = PlayerMath.outputPictureRect(sourceNatural: CGSize(width: 1920, height: 1080),
                                              outputSize: CGSize(width: 1920, height: 1080))

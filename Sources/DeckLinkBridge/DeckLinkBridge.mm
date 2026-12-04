@@ -403,6 +403,8 @@ private:
     // anamorphic master (e.g. 2376×1080 shown 16:9) fills the raster instead of
     // being letterboxed as a 2.2:1 picture. 0 = use the coded buffer dimensions.
     int _srcDisplayW, _srcDisplayH;
+    // Fill the raster (crop what overhangs) instead of fitting the whole picture.
+    BOOL _fillsFrame;
 
     // Cached interleaved int32 buffer for the float→int32 audio conversion.
     // Avoids a per-chunk heap allocation (the vector was reallocated every call).
@@ -1060,27 +1062,29 @@ private:
     // the coded 2376×1080 (2.2:1) is fit as 16:9 and the buffer stretched into it,
     // filling the raster instead of letterboxing. The compositor lays subtitles
     // out against the same display size, so overlay and picture stay aligned.
+    //
+    // Filling instead (`_fillsFrame`), the raster is covered and the overhang
+    // cropped: only the visible middle of the source is read, so a Flat on
+    // 1080p is its middle 1920 columns copied 1:1, with no bars and no scaling.
     memset(_composeBGRA, 0, _composeBGRASize);
     const double dispW = (_srcDisplayW > 0) ? (double)_srcDisplayW : (double)srcW;
     const double dispH = (_srcDisplayH > 0) ? (double)_srcDisplayH : (double)srcH;
-    double scale = fmin((double)outW / dispW, (double)outH / dispH);
-    int fitW = (int)lround(dispW * scale);
-    int fitH = (int)lround(dispH * scale);
-    if (fitW > outW) fitW = outW;
-    if (fitH > outH) fitH = outH;
-    const int ox = (outW - fitW) / 2;
-    const int oy = (outH - fitH) / 2;
-    uint8_t *winBase = _composeBGRA + (size_t)oy * outStride + (size_t)ox * 4;
+    const ASDeckLinkPictureFitResult place = ASDeckLinkPictureFit(srcW, srcH, dispW, dispH,
+                                                                  outW, outH, _fillsFrame);
+    const int fitW = place.dstWidth, fitH = place.dstHeight;
+    const int cropW = place.srcWidth, cropH = place.srcHeight;
+    const uint8_t *cropBase = scaleSrc + (size_t)place.srcY * scaleSrcStride + (size_t)place.srcX * 4;
+    uint8_t *winBase = _composeBGRA + (size_t)place.dstY * outStride + (size_t)place.dstX * 4;
 
-    if (fitW == srcW && fitH == srcH) {
-        const size_t copyBytes = (size_t)srcW * 4;
-        for (int row = 0; row < srcH; row++) {
-            memcpy(winBase + (size_t)row * outStride, scaleSrc + (size_t)row * scaleSrcStride, copyBytes);
+    if (fitW == cropW && fitH == cropH) {
+        const size_t copyBytes = (size_t)cropW * 4;
+        for (int row = 0; row < cropH; row++) {
+            memcpy(winBase + (size_t)row * outStride, cropBase + (size_t)row * scaleSrcStride, copyBytes);
         }
     } else {
-        vImage_Buffer src = { (void *)scaleSrc, (vImagePixelCount)srcH, (vImagePixelCount)srcW, scaleSrcStride };
+        vImage_Buffer src = { (void *)cropBase, (vImagePixelCount)cropH, (vImagePixelCount)cropW, scaleSrcStride };
         vImage_Buffer dstWin = { winBase, (vImagePixelCount)fitH, (vImagePixelCount)fitW, outStride };
-        BOOL haveTemp = [self ensureScaleTempForSrcW:srcW srcH:srcH dstW:fitW dstH:fitH];
+        BOOL haveTemp = [self ensureScaleTempForSrcW:cropW srcH:cropH dstW:fitW dstH:fitH];
         // Fast resampler (edge-extend, no HQ Lanczos): live monitoring needs to
         // hit the output frame rate, and the quality difference is invisible on a
         // reference monitor. HQ here was a major lag contributor. (Matching the
@@ -1217,6 +1221,10 @@ private:
 - (void)setSourceDisplayWidth:(int)width height:(int)height {
     _srcDisplayW = width > 0 ? width : 0;
     _srcDisplayH = height > 0 ? height : 0;
+}
+
+- (void)setFillsFrame:(BOOL)fills {
+    _fillsFrame = fills;
 }
 
 #pragma mark - Scheduled playback (genlock)
@@ -1361,6 +1369,7 @@ private:
                                  threeGig:(ASDeckLinkSDI3GFormat)threeGig { return nil; }
 - (void)disableOutput {}
 - (void)setSourceDisplayWidth:(int)width height:(int)height {}
+- (void)setFillsFrame:(BOOL)fills {}
 - (BOOL)enqueueVideoFrameBGRA:(CVPixelBufferRef)pixelBuffer overlay:(CGImageRef)overlay { return NO; }
 - (uint32_t)bufferedVideoFrameCount { return 0; }
 - (void)stopScheduledPlayback {}

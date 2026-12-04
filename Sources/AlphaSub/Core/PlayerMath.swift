@@ -93,10 +93,24 @@ public enum PlayerMath {
     /// with square pixels — i.e. the real picture area, with pill/letterbox bars
     /// around it. Mirrors the bridge's `composeScaled` fit math so burned-in
     /// subtitles land inside the picture the card actually outputs, never on a bar.
-    public static func outputPictureRect(sourceNatural: CGSize, outputSize: CGSize) -> CGRect {
+    ///
+    /// `fills`: the output fills the raster and crops the overhang (the bridge's
+    /// `setFillsFrame`). The rect is then the whole picture as scaled, LARGER
+    /// than the raster on one axis and starting off it, so subtitles keep their
+    /// place on the picture and a line near a cropped edge is cropped with it.
+    public static func outputPictureRect(sourceNatural: CGSize, outputSize: CGSize,
+                                         fills: Bool = false) -> CGRect {
         guard sourceNatural.width > 0, sourceNatural.height > 0,
               outputSize.width > 0, outputSize.height > 0 else {
             return CGRect(origin: .zero, size: outputSize)
+        }
+        if fills {
+            let scale = max(outputSize.width / sourceNatural.width,
+                            outputSize.height / sourceNatural.height)
+            let w = (sourceNatural.width * scale).rounded()
+            let h = (sourceNatural.height * scale).rounded()
+            return CGRect(x: ((outputSize.width - w) / 2).rounded(),
+                          y: ((outputSize.height - h) / 2).rounded(), width: w, height: h)
         }
         let scale = min(outputSize.width / sourceNatural.width,
                         outputSize.height / sourceNatural.height)

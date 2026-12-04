@@ -9,6 +9,52 @@ NS_ASSUME_NONNULL_BEGIN
 /// be enabled because another application holds it.
 static const NSInteger ASDeckLinkErrorOutputBusy = 4;
 
+/// Where the source picture lands on the output raster, and which part of the
+/// coded buffer is shown. All values in pixels; `src…` in the coded buffer,
+/// `dst…` on the output raster.
+typedef struct {
+    int srcX, srcY, srcWidth, srcHeight;
+    int dstX, dstY, dstWidth, dstHeight;
+} ASDeckLinkPictureFitResult;
+
+/// The picture's place on the output raster. `displayWidth/Height` is the
+/// source's true display size (PAR-corrected; the coded size for square
+/// pixels): the coded buffer is stretched to that aspect.
+///
+/// Fit (`fill` NO): the whole picture, as large as fits, centred — a 1998×1080
+/// Flat on a 1920×1080 raster is 1920×1038 with 21 px of black above and below.
+/// Fill (`fill` YES): the raster is covered and what overhangs is cropped,
+/// centred — that Flat is cut to its middle 1920 columns and shown 1:1.
+static inline ASDeckLinkPictureFitResult ASDeckLinkPictureFit(int codedWidth, int codedHeight,
+                                                              double displayWidth, double displayHeight,
+                                                              int outputWidth, int outputHeight,
+                                                              BOOL fill) {
+    ASDeckLinkPictureFitResult r = { 0, 0, codedWidth, codedHeight, 0, 0, outputWidth, outputHeight };
+    if (codedWidth <= 0 || codedHeight <= 0 || outputWidth <= 0 || outputHeight <= 0) return r;
+    const double dw = displayWidth > 0 ? displayWidth : (double)codedWidth;
+    const double dh = displayHeight > 0 ? displayHeight : (double)codedHeight;
+    const double sx = (double)outputWidth / dw, sy = (double)outputHeight / dh;
+    const double scale = fill ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
+    // The part of the display picture that is seen, centred.
+    const double visW = fill && dw * scale > outputWidth ? outputWidth / scale : dw;
+    const double visH = fill && dh * scale > outputHeight ? outputHeight / scale : dh;
+    int cw = (int)lround(visW * codedWidth / dw), ch = (int)lround(visH * codedHeight / dh);
+    if (cw < 1) cw = 1;
+    if (cw > codedWidth) cw = codedWidth;
+    if (ch < 1) ch = 1;
+    if (ch > codedHeight) ch = codedHeight;
+    int ow = (int)lround(visW * scale), oh = (int)lround(visH * scale);
+    if (ow < 1) ow = 1;
+    if (ow > outputWidth) ow = outputWidth;
+    if (oh < 1) oh = 1;
+    if (oh > outputHeight) oh = outputHeight;
+    r.srcX = (codedWidth - cw) / 2;  r.srcY = (codedHeight - ch) / 2;
+    r.srcWidth = cw;                 r.srcHeight = ch;
+    r.dstX = (outputWidth - ow) / 2; r.dstY = (outputHeight - oh) / 2;
+    r.dstWidth = ow;                 r.dstHeight = oh;
+    return r;
+}
+
 /// Output pixel format the user can choose, independent of the source. Maps to a
 /// BMDPixelFormat in the bridge. RGB formats are full 4:4:4; YUV are 4:2:2.
 typedef NS_ENUM(NSInteger, ASDeckLinkPixelFormat) {
@@ -176,6 +222,11 @@ typedef NS_ENUM(NSInteger, ASDeckLinkColorSpace) {
 /// aspect. Pass 0×0 to fall back to the coded buffer dimensions. Safe to update
 /// live (the presentation size can arrive after output is enabled).
 - (void)setSourceDisplayWidth:(int)width height:(int)height;
+
+/// Fill the raster instead of fitting the whole picture: no black bars, and
+/// whatever overhangs the raster is cropped (see `ASDeckLinkPictureFit`).
+/// Off by default. Safe to change live; applies from the next composed frame.
+- (void)setFillsFrame:(BOOL)fills;
 
 /// Enqueues one composited BGRA (kCVPixelFormatType_32BGRA) frame for genlocked
 /// scheduled playback. The bridge owns a small frame pool and the output

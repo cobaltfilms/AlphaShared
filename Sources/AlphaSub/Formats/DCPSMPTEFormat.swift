@@ -1108,12 +1108,16 @@ public enum DCPOverlayGeometry {
     /// 2048×1080 container leaves 25 px pillarboxes a projector never shows).
     /// Without it, fall back to the bare display aspect (PAR-corrected), and
     /// without that, the whole bounds.
+    ///
+    /// `fills`: the picture covers `size` and overhangs it, as an SDI output
+    /// set to fill the raster shows it (`DeckLinkOutputting.setFillsFrame`).
     public static func pictureRect(in size: CGSize,
                                    storedPictureSize: CGSize? = nil,
                                    activePictureSize: CGSize? = nil,
-                                   videoAspect: CGFloat? = nil) -> CGRect {
-        let storedRect = aspectFit(size: size, aspect: storedAspect(storedPictureSize: storedPictureSize,
-                                                                    videoAspect: videoAspect))
+                                   videoAspect: CGFloat? = nil,
+                                   fills: Bool = false) -> CGRect {
+        let aspect = storedAspect(storedPictureSize: storedPictureSize, videoAspect: videoAspect)
+        let storedRect = fills ? aspectFill(size: size, aspect: aspect) : aspectFit(size: size, aspect: aspect)
         guard let active = activePictureSize, active.width > 1, active.height > 1,
               let stored = storedPictureSize, stored.width > 1, stored.height > 1
         else { return storedRect }
@@ -1134,6 +1138,20 @@ public enum DCPOverlayGeometry {
             return stored.width / stored.height
         }
         return videoAspect
+    }
+
+    /// The rect that covers `size` at `aspect`, centred and overhanging it on
+    /// one axis; nil aspect = whole bounds.
+    private static func aspectFill(size: CGSize, aspect: CGFloat?) -> CGRect {
+        guard let ar = aspect, ar > 0, size.width > 1, size.height > 1 else {
+            return CGRect(origin: .zero, size: size)
+        }
+        if size.width / size.height > ar {
+            let h = size.width / ar
+            return CGRect(x: 0, y: (size.height - h) / 2, width: size.width, height: h)
+        }
+        let w = size.height * ar
+        return CGRect(x: (size.width - w) / 2, y: 0, width: w, height: size.height)
     }
 
     /// The letterboxed rect for a PAR-corrected aspect (same aspect-fit the

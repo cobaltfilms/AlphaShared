@@ -452,6 +452,25 @@ final class DCPPerLinePositionTests: XCTestCase {
         XCTAssertEqual(DCPOverlayGeometry.pictureRect(in: view), CGRect(origin: .zero, size: view))
     }
 
+    /// Filling the raster (SDI output with Fill Frame on), the picture covers
+    /// the view and overhangs it: a Flat on 1080p is 1080 tall and 39 px wider
+    /// than the raster on each side, so a centred line stays centred and a
+    /// bottom line sits on the raster's bottom edge.
+    func testPictureRectFillingCoversTheViewAndOverhangs() {
+        let view = CGSize(width: 1920, height: 1080)
+        let flat = CGSize(width: 1998, height: 1080)
+        let fill = DCPOverlayGeometry.pictureRect(in: view, storedPictureSize: flat, fills: true)
+        XCTAssertEqual(fill, CGRect(x: -39, y: 0, width: 1998, height: 1080))
+        let fit = DCPOverlayGeometry.pictureRect(in: view, storedPictureSize: flat)
+        XCTAssertEqual(fit.height, 1920 / (1998.0 / 1080), accuracy: 1e-6)
+        XCTAssertEqual(fit.width, 1920, accuracy: 1e-6)
+        // Narrower than the view: overhangs top and bottom instead.
+        let tall = DCPOverlayGeometry.pictureRect(in: view, videoAspect: 4.0 / 3.0, fills: true)
+        XCTAssertEqual(tall.width, 1920, accuracy: 1e-6)
+        XCTAssertEqual(tall.height, 1440, accuracy: 1e-6)
+        XCTAssertEqual(tall.midY, 540, accuracy: 1e-6)
+    }
+
     func testVerticalPlacementAnchors() {
         // Model convention: 0 = bottom, 100 = top. At or below 50 the line is
         // bottom-anchored (inset = p up from the bottom edge); above 50 it is

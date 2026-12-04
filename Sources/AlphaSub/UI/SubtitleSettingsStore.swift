@@ -13,6 +13,7 @@ public struct SubtitleSettingsStore {
     public static let activePictureKeyPrefix = "alphasub.activePicture."
     public static let deckLinkDeviceKey    = "alphasub.deckLinkDeviceID"
     public static let deckLinkCleanFeedKey = "alphasub.deckLinkCleanFeed"
+    public static let deckLinkFillsFrameKey = "alphasub.deckLinkFillsFrame"
     public static let deckLinkEmbedAudioKey = "alphasub.deckLinkEmbedAudio"
     public static let deckLinkModeIDKey    = "alphasub.deckLinkModeID"
     public static let deckLinkPixelFormatKey = "alphasub.deckLinkPixelFormat"
@@ -70,6 +71,13 @@ public struct SubtitleSettingsStore {
     public var deckLinkCleanFeed: Bool {
         get { defaults.bool(forKey: Self.deckLinkCleanFeedKey) }
         nonmutating set { defaults.set(newValue, forKey: Self.deckLinkCleanFeedKey) }
+    }
+
+    /// Fill the output raster and crop the overhang instead of fitting the
+    /// whole picture between black bars (`DeckLinkFillFrameToggle`). Default OFF.
+    public var deckLinkFillsFrame: Bool {
+        get { defaults.bool(forKey: Self.deckLinkFillsFrameKey) }
+        nonmutating set { defaults.set(newValue, forKey: Self.deckLinkFillsFrameKey) }
     }
 
     /// Embed downmixed stereo audio in the DeckLink output. Default ON.
