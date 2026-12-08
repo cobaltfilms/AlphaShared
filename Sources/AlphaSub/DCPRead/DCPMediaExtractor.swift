@@ -69,11 +69,61 @@ public final class DCPMediaExtractor {
     /// Owner-only (0700): it holds sound decrypted from encrypted packages.
     /// Created that way, and an existing one repaired once per run.
     public static func cacheDirectory(for composition: DCPComposition) -> URL {
-        let root = AppPaths.applicationSupportDirectory
-            .appendingPathComponent("DCPMedia", isDirectory: true)
+        let root = cacheRoot
         try? PrivateFiles.ensureDirectory(root)
         PrivateFiles.repairOnce(root)
         return root.appendingPathComponent(composition.uuid.uuidString.lowercased(), isDirectory: true)
+    }
+
+    /// `~/Library/Application Support/AlphaSub/DCPMedia`, one folder per
+    /// composition. Both apps write it.
+    public static var cacheRoot: URL {
+        AppPaths.applicationSupportDirectory.appendingPathComponent("DCPMedia", isDirectory: true)
+    }
+
+    /// Keep the cache from growing for ever (see `DiskCacheJanitor`): the
+    /// scratch a crash or a force quit left in a composition's folder, then
+    /// folders unused for `policy.maxAge`, then the least recently used until
+    /// the whole is under `policy.maxBytes`. Everything here is extracted
+    /// again on the next play: a DCP project in either app finds its sound by
+    /// composition, never by a path saved into the project.
+    ///
+    /// Call at launch, and after an extraction (with `keeping` that
+    /// composition), from a background queue: it walks the folder.
+    @discardableResult
+    public static func sweepCache(policy: DiskCacheJanitor.Policy = .mediaDefault,
+                                  keeping composition: DCPComposition? = nil,
+                                  now: Date = Date(),
+                                  root: URL? = nil) -> DiskCacheJanitor.Result {
+        let root = root ?? cacheRoot
+        let kept = composition.map { $0.uuid.uuidString.lowercased() }
+        var result = DiskCacheJanitor.Result()
+        let folders = (try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil)) ?? []
+        for folder in folders where folder.lastPathComponent != kept {
+            // Raw PCM and decrypted sound are removed by the pass that made
+            // them, unless it never got to: a crash leaves a feature-sized
+            // file, and in the decrypted case plaintext essence. A day keeps
+            // a pass running in the other app out of reach.
+            let leftovers = DiskCacheJanitor.removeLeftovers(in: folder, olderThan: 86_400, now: now) { name in
+                (name.hasPrefix("audio") && name.hasSuffix(".raw"))
+                    || name.hasPrefix("decrypt-") || name.hasPrefix("proxy-partial")
+            }
+            result.removedEntries += leftovers.removedEntries
+            result.freedBytes += leftovers.freedBytes
+        }
+        // A folder an interrupted first extraction left empty.
+        let empties = DiskCacheJanitor.removeLeftovers(in: root, olderThan: 86_400, now: now) { name in
+            guard name != kept else { return false }
+            let entries = (try? FileManager.default.contentsOfDirectory(
+                atPath: root.appendingPathComponent(name).path)) ?? ["?"]
+            return entries.isEmpty
+        }
+        result.removedEntries += empties.removedEntries
+        let swept = DiskCacheJanitor.sweep(root, policy: policy, now: now) { $0.lastPathComponent == kept }
+        result.removedEntries += swept.removedEntries
+        result.freedBytes += swept.freedBytes + empties.freedBytes
+        return result
     }
 
     /// File name of the monitoring WAV for `monitor` and this composition's
@@ -117,7 +167,9 @@ public final class DCPMediaExtractor {
                                       monitor: DCPAudioMonitor = .default) -> URL? {
         let url = cacheDirectory(for: composition)
             .appendingPathComponent(audioCacheFilename(for: composition, monitor: monitor))
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        DiskCacheJanitor.markUsed(url)
+        return url
     }
 
     /// Delete monitoring WAVs for this composition that no longer describe its
@@ -279,7 +331,9 @@ public final class DCPMediaExtractor {
         let url = cacheDirectory(for: composition)
             .appendingPathComponent(discreteAudioCacheFilename(for: composition,
                                                                channelLimit: channelLimit))
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        DiskCacheJanitor.markUsed(url)
+        return url
     }
 
     /// The width is part of the NAME. Without it a six-channel extraction and
@@ -541,6 +595,9 @@ public final class DCPMediaExtractor {
         let pcm = try Data(contentsOf: rawURL, options: .mappedIfSafe)
         try writeWAV(pcm: pcm, channels: channels, sampleRate: 48_000, bitsPerSample: 16, to: wavURL)
         Self.pruneStaleAudioCaches(for: composition)
+        // A new feature-length WAV is the moment the cache grows: hold it to
+        // its limits now rather than at the next launch.
+        DispatchQueue.global(qos: .utility).async { Self.sweepCache(keeping: composition) }
         return wavURL
     }
 
@@ -697,6 +754,11 @@ public final class DCPMediaExtractor {
         let dir = Self.cacheDirectory(for: composition)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let proxyURL = dir.appendingPathComponent("proxy.mp4")
+        // Written under another name and moved into place: `cachedProxyURL`
+        // only asks whether the file exists, so a proxy cut short by a cancel
+        // or a failure was handed back as finished from then on.
+        let partialURL = dir.appendingPathComponent("proxy-partial.mp4")
+        try? FileManager.default.removeItem(at: partialURL)
 
         var args = ["-y", "-hide_banner", "-nostdin",
                     "-i", picturePath]
@@ -715,11 +777,12 @@ public final class DCPMediaExtractor {
                  "-movflags", "+faststart",
                  "-progress", "pipe:1", "-v", "error"]
         if let limitSeconds { args += ["-t", String(limitSeconds)] }
-        args += [proxyURL.path]
+        args += [partialURL.path]
 
         var totalSeconds = Double(composition.reels[0].durationEditUnits) / composition.editRate
         if let limitSeconds { totalSeconds = min(totalSeconds, limitSeconds) }
         var buffer = Data()
+        defer { try? FileManager.default.removeItem(at: partialURL) }
         try runStreaming(ffmpeg: ffmpeg, args: args) { chunk in
             buffer.append(chunk)
             // -progress emits key=value lines; out_time_us tracks position.
@@ -733,6 +796,8 @@ public final class DCPMediaExtractor {
                 }
             }
         }
+        try? FileManager.default.removeItem(at: proxyURL)
+        try FileManager.default.moveItem(at: partialURL, to: proxyURL)
         progress(1)
         return proxyURL
     }
