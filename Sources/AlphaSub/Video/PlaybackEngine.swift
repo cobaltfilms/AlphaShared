@@ -234,6 +234,24 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         didSet { scheduleApplyAudioMix() }
     }
 
+    /// Plays every channel on a chosen interface through a routing matrix,
+    /// instead of AVPlayer's own output (see `MultichannelMonitorOutput`).
+    /// While it routes — forward, at normal speed — AVPlayer's copy of the
+    /// sound is silenced in the tap; at any other speed AVPlayer is heard as
+    /// before. Nil is AVPlayer's output alone, as it always was.
+    public var monitorOutput: MultichannelMonitorOutput? {
+        didSet {
+            guard monitorOutput !== oldValue else { return }
+            monitorOutput?.setTimebase(player.currentItem?.timebase)
+            monitorOutput?.setDelayMilliseconds(localAudioDelayMilliseconds)
+            monitorOutput?.isMuted = player.isMuted
+            // A tap built for the old output still holds it: rebuild now,
+            // playing or not, or the new interface stays silent until a pause.
+            pendingAudioMixRebuild = false
+            applyAudioMix()
+        }
+    }
+
     /// Holds the Mac's own audio back so it lines up with an SDI picture.
     ///
     /// For the rig where sound leaves by a USB interface and only picture goes
@@ -252,6 +270,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
                 return
             }
             localAudioDelay?.delayMilliseconds = clamped
+            monitorOutput?.setDelayMilliseconds(clamped)
             // Going from none to some has to build a tap that may not exist.
             if (clamped > 0) != (oldValue > 0) { scheduleApplyAudioMix() }
         }
@@ -274,7 +293,10 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     /// takes the local speakers out without taking the SDI with them.
     public var localOutputMuted: Bool {
         get { player.isMuted }
-        set { player.isMuted = newValue }
+        set {
+            player.isMuted = newValue
+            monitorOutput?.isMuted = newValue
+        }
     }
 
     public init() {
@@ -354,6 +376,8 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
 
             self.audioTapInstalled = false
             self.player.replaceCurrentItem(with: playerItem)
+            // The item's clock is what the routed output follows.
+            self.monitorOutput?.setTimebase(playerItem.timebase)
 
             // Re-attach the DeckLink video tap to the new item if one is active.
             if self.videoFrameSink != nil { self.attachVideoOutput() }
@@ -381,6 +405,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
             || audioTapSink != nil
             || audioMeterSink != nil
             || audioProgramSink != nil
+            || monitorOutput != nil
             || localAudioDelayMilliseconds > 0
     }
 
@@ -448,7 +473,9 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
                                         sink: audioTapSink,
                                         meterSink: audioMeterSink,
                                         programSink: audioProgramSink,
-                                        delay: localAudioDelay)
+                                        delay: localAudioDelay,
+                                        routed: monitorOutput)
+        monitorOutput?.setTimebase(item.timebase)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: UnsafeMutableRawPointer(Unmanaged.passRetained(context).toOpaque()),
@@ -459,15 +486,20 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
                 Unmanaged<DownmixTapContext>.fromOpaque(
                     MTAudioProcessingTapGetStorage(tap)).release()
             },
-            prepare: nil,
+            prepare: { tap, _, format in
+                Unmanaged<DownmixTapContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap))
+                    .takeUnretainedValue().sampleRate = format.pointee.mSampleRate
+            },
             unprepare: nil,
             process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
+                var range = CMTimeRange.invalid
                 let status = MTAudioProcessingTapGetSourceAudio(
-                    tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut)
+                    tap, numberFrames, bufferListInOut, flagsOut, &range, numberFramesOut)
                 guard status == noErr else { return }
                 let context = Unmanaged<DownmixTapContext>.fromOpaque(
                     MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
-                context.process(bufferList: bufferListInOut, frameCount: Int(numberFramesOut.pointee))
+                context.process(bufferList: bufferListInOut, frameCount: Int(numberFramesOut.pointee),
+                                timeRange: range)
             }
         )
 
@@ -946,6 +978,11 @@ final class DownmixTapContext {
     /// the SDI capture above leaves undelayed — the card has its own trim, and
     /// delaying both would move the two apart again.
     let delay: AudioDelayLine?
+    /// The multichannel output, when the sound is routed rather than played
+    /// by AVPlayer. Handed every channel with its media position.
+    let routed: MultichannelMonitorOutput?
+    /// The tap's processing rate, from `prepare`.
+    var sampleRate: Double = 0
     /// Reused channel-pointer array, so the real-time path builds no array.
     private var channelPointers: [UnsafeMutablePointer<Float>] = []
 
@@ -954,8 +991,10 @@ final class DownmixTapContext {
          sink: ((UnsafePointer<Float>, Int, Int) -> Void)? = nil,
          meterSink: ((UnsafePointer<Float>, Int, Int) -> Void)? = nil,
          programSink: ((UnsafePointer<Float>, Int, Int) -> Void)? = nil,
-         delay: AudioDelayLine? = nil) {
+         delay: AudioDelayLine? = nil,
+         routed: MultichannelMonitorOutput? = nil) {
         coefficients = DownmixMatrix.coefficients(channelCount: channelCount)
+        self.routed = routed
         self.foldInPlace = foldInPlace
         self.sink = sink
         self.meterSink = meterSink
@@ -1011,7 +1050,7 @@ final class DownmixTapContext {
     /// package.
     private func forwardProgram(nonInterleaved channels: [UnsafeMutablePointer<Float>],
                                 frameCount: Int) {
-        guard let programSink, !channels.isEmpty else { return }
+        guard programSink != nil || routed != nil, !channels.isEmpty else { return }
         let nCh = channels.count
         let needed = frameCount * nCh
         if programScratch.count < needed {
@@ -1023,8 +1062,18 @@ final class DownmixTapContext {
                 let row = frame * nCh
                 for ch in 0..<nCh { base[row + ch] = channels[ch][frame] }
             }
-            programSink(base, nCh, frameCount)
+            programSink?(base, nCh, frameCount)
         }
+    }
+
+    /// Hands the channels to the routed output; true when it will play them,
+    /// in which case AVPlayer's own copy must be silenced.
+    private func route(_ interleaved: UnsafePointer<Float>, channels: Int, frameCount: Int,
+                       timeRange: CMTimeRange) -> Bool {
+        guard let routed, sampleRate > 0, timeRange.start.isNumeric else { return false }
+        let start = Int64((timeRange.start.seconds * sampleRate).rounded())
+        return routed.accept(interleaved, channels: channels, frames: frameCount,
+                             startSample: start, sampleRate: sampleRate)
     }
 
     private func forwardProgram(interleaved data: UnsafeMutablePointer<Float>,
@@ -1033,7 +1082,8 @@ final class DownmixTapContext {
         programSink?(data, nCh, frameCount)
     }
 
-    func process(bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
+    func process(bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int,
+                 timeRange: CMTimeRange = .invalid) {
         let abl = UnsafeMutableAudioBufferListPointer(bufferList)
         guard frameCount > 0 else { return }
         let capturing = sink != nil
@@ -1042,6 +1092,20 @@ final class DownmixTapContext {
         }
 
         if abl.count == 1, Int(abl[0].mNumberChannels) > 1 {
+            if let data = abl[0].mData?.assumingMemoryBound(to: Float.self), routed != nil {
+                let nCh = Int(abl[0].mNumberChannels)
+                forwardMeter(interleaved: data, channelCount: nCh, frameCount: frameCount)
+                forwardProgram(interleaved: data, channelCount: nCh, frameCount: frameCount)
+                if route(data, channels: nCh, frameCount: frameCount, timeRange: timeRange) {
+                    data.update(repeating: 0, count: frameCount * nCh)
+                    return
+                }
+                // Not routing (shuttle, a rate the output was not opened at):
+                // AVPlayer plays as before. Meter and program already went.
+                processInterleaved(buffer: abl[0], frameCount: frameCount, forwarded: true)
+                forwardScratch(frameCount)
+                return
+            }
             processInterleaved(buffer: abl[0], frameCount: frameCount)
             forwardScratch(frameCount)
             return
@@ -1056,6 +1120,17 @@ final class DownmixTapContext {
 
         forwardMeter(nonInterleaved: channels, frameCount: frameCount)
         forwardProgram(nonInterleaved: channels, frameCount: frameCount)
+
+        if routed != nil {
+            let routedNow = programScratch.withUnsafeBufferPointer { buffer -> Bool in
+                guard let base = buffer.baseAddress else { return false }
+                return route(base, channels: channels.count, frameCount: frameCount, timeRange: timeRange)
+            }
+            if routedNow {
+                for buffer in channels { buffer.update(repeating: 0, count: frameCount) }
+                return
+            }
+        }
 
         // With neither a fold nor a capture to do, the tap exists only to hold
         // the sound back (or to meter it) — so skip the matrix entirely rather
@@ -1086,7 +1161,7 @@ final class DownmixTapContext {
     }
 
     /// Interleaved layout: a single buffer holding frames of `nCh` samples.
-    private func processInterleaved(buffer: AudioBuffer, frameCount: Int) {
+    private func processInterleaved(buffer: AudioBuffer, frameCount: Int, forwarded: Bool = false) {
         let nCh = Int(buffer.mNumberChannels)
         guard nCh == coefficients.count,
               let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
@@ -1101,8 +1176,10 @@ final class DownmixTapContext {
             delay.process(channelPointers, frameCount: frameCount, stride: nCh)
         }
 
-        forwardMeter(interleaved: data, channelCount: nCh, frameCount: frameCount)
-        forwardProgram(interleaved: data, channelCount: nCh, frameCount: frameCount)
+        if !forwarded {
+            forwardMeter(interleaved: data, channelCount: nCh, frameCount: frameCount)
+            forwardProgram(interleaved: data, channelCount: nCh, frameCount: frameCount)
+        }
 
         guard capturing || foldInPlace else {
             applyDelay()

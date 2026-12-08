@@ -1,0 +1,322 @@
+import Foundation
+import AudioToolbox
+import CoreAudio
+import CoreMedia
+import os
+import AlphaSubCore
+
+// MARK: - Every channel, on the interface you chose
+//
+// AVPlayer plays to one device and decides itself how a file's channels meet
+// that device's: a 5.1 file on a 16-channel interface comes out however
+// AVFoundation thinks best, and there is no way to say "LFE on 3, centre on
+// 4". So, while it plays at normal speed, the player is kept as the clock and
+// nothing else: its sound is taken off at the tap, stamped with the media time
+// it belongs to, and played here by an output unit opened on the chosen
+// interface with as many channels as the routing has outputs.
+//
+// The routing matrix is applied HERE, at the moment of playing, not when the
+// tap runs: the tap runs ahead of what is heard by however much AVPlayer
+// buffers, and a routing change applied there would be heard that much later.
+//
+// Synchronisation is by media time, not by arrival. Each render asks the
+// player's timebase what media time will be audible when this buffer reaches
+// the speakers (the interface's latency included) and reads the samples for
+// exactly that time. AVPlayer's own picture/sound alignment is therefore kept,
+// whatever its buffering; a seek, a stall or a drift shows up as a jump in the
+// wanted position and is followed at once.
+//
+// At any other speed — shuttle, reverse, a still frame — this outputs silence
+// and the tap leaves AVPlayer's own sound alone, so JKL is still heard.
+
+public final class MultichannelMonitorOutput: @unchecked Sendable {
+
+    public enum Failure: LocalizedError {
+        case noSuchDevice
+        case audioUnit(String, OSStatus)
+
+        public var errorDescription: String? {
+            switch self {
+            case .noSuchDevice:
+                return String(localized: "The audio interface chosen for monitoring is not connected.")
+            case .audioUnit(let step, let status):
+                return String(localized: "The audio interface could not be opened (\(step), \(Int(status))).")
+            }
+        }
+    }
+
+    /// Output channels the unit was opened with.
+    public let outputChannels: Int
+    public let deviceID: AudioDeviceID
+    /// The UID it was asked for; nil for the system default.
+    public let deviceUID: String?
+
+    private var unit: AudioUnit?
+    private let lock = OSAllocatedUnfairLock()
+
+    // Shared with the render thread, under `lock`.
+    private var matrix: AudioRoutingMatrix
+    private var masterGain: Float = 1
+    private var muted = false
+    private var delayFrames: Int64 = 0
+    private var timebase: CMTimebase?
+    private var ring: SourceRing?
+    private let sampleRate: Double
+    /// Where the last render left off, to read on without a seam while the
+    /// wanted position agrees with it.
+    private var nextRead: Int64 = .min
+    private var presentationLatency: Double = 0
+    private var mixScratch: [Float]
+    private var readScratch: [Float]
+
+    private static let maximumFrames = 8_192
+
+    /// Opens `deviceUID` (nil: the system's default output) for `outputs`
+    /// channels — fewer if the interface has fewer.
+    public init(deviceUID: String?, outputs: Int, matrix: AudioRoutingMatrix,
+                sampleRate: Double = 48_000) throws {
+        self.sampleRate = sampleRate > 0 ? sampleRate : 48_000
+        guard let device = deviceUID.flatMap(AudioOutputDevices.deviceID(forUID:))
+                ?? AudioOutputDevices.defaultOutputDevice() else {
+            throw Failure.noSuchDevice
+        }
+        deviceID = device
+        self.deviceUID = deviceUID
+        let available = max(1, AudioOutputDevices.outputChannelCount(of: device))
+        outputChannels = max(1, min(outputs, available))
+        var fitted = matrix
+        fitted.resize(outputs: outputChannels, sources: matrix.sources)
+        self.matrix = fitted
+        mixScratch = [Float](repeating: 0, count: Self.maximumFrames * outputChannels)
+        readScratch = [Float](repeating: 0, count: Self.maximumFrames * AudioRoutingMatrix.maximumChannels)
+        presentationLatency = AudioOutputDevices.presentationLatency(of: device)
+        try open()
+    }
+
+    deinit {
+        if let unit {
+            AudioOutputUnitStop(unit)
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+        }
+    }
+
+    // MARK: Settings, from any thread
+
+    public func setMatrix(_ new: AudioRoutingMatrix) {
+        var fitted = new
+        fitted.resize(outputs: outputChannels, sources: new.sources)
+        lock.lock(); matrix = fitted; lock.unlock()
+    }
+
+    public func setMasterGainDB(_ dB: Double) {
+        let linear = Float(pow(10, dB / 20))
+        lock.withLock { masterGain = linear }
+    }
+
+    /// Holds the sound back, to meet a picture that arrives late (an SDI
+    /// chain, a projector). Positive only.
+    public func setDelayMilliseconds(_ ms: Int) {
+        lock.withLock { delayFrames = Int64(Double(max(0, ms)) / 1000 * sampleRate) }
+    }
+
+    /// Silences the interface without giving the sound back to AVPlayer —
+    /// for while the sound leaves by another output (SDI).
+    public var isMuted: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return muted }
+        set { lock.lock(); muted = newValue; lock.unlock() }
+    }
+
+    /// The player item's clock. Replaced on every load.
+    public func setTimebase(_ timebase: CMTimebase?) {
+        lock.withLock {
+            self.timebase = timebase
+            nextRead = .min
+        }
+    }
+
+    // MARK: From the tap
+
+    /// Whether the routed path is the one being heard: playing forward at
+    /// normal speed. The tap asks before silencing AVPlayer's own sound.
+    public var isRouting: Bool {
+        lock.withLock {
+            guard let timebase else { return false }
+            return CMTimebaseGetRate(timebase) == 1
+        }
+    }
+
+    /// Source samples, interleaved `channels` wide, that start at media
+    /// sample `start`. Returns true when they will be heard from here — the
+    /// caller then silences the player's own copy.
+    @discardableResult
+    public func accept(_ samples: UnsafePointer<Float>, channels: Int, frames: Int,
+                       startSample start: Int64, sampleRate rate: Double) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            guard let timebase, CMTimebaseGetRate(timebase) == 1, channels > 0, frames > 0 else {
+                return false
+            }
+            // The unit was opened at one rate; a source at another is left to
+            // AVPlayer rather than played at the wrong speed. The owner opens
+            // a new output for the new item's rate.
+            guard rate == sampleRate else { return false }
+            if ring?.channels != channels {
+                // Rare (a new item): allocating here is accepted once rather
+                // than a ring sized for sixteen channels on every Mac.
+                ring = SourceRing(channels: channels, capacityFrames: Int(rate * 6))
+                nextRead = .min
+            }
+            ring?.write(samples, frames: frames, at: start)
+            return true
+        }
+    }
+
+    // MARK: Rendering
+
+    private func open() throws {
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0, componentFlagsMask: 0)
+        guard let component = AudioComponentFindNext(nil, &description) else {
+            throw Failure.audioUnit("find", -1)
+        }
+        var created: AudioUnit?
+        try check(AudioComponentInstanceNew(component, &created), "new")
+        guard let unit = created else { throw Failure.audioUnit("new", -1) }
+        self.unit = unit
+
+        var device = deviceID
+        try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+                                       kAudioUnitScope_Global, 0, &device,
+                                       UInt32(MemoryLayout<AudioDeviceID>.size)), "device")
+        var format = AudioStreamBasicDescription(
+            mSampleRate: sampleRate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(4 * outputChannels), mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(4 * outputChannels), mChannelsPerFrame: UInt32(outputChannels),
+            mBitsPerChannel: 32, mReserved: 0)
+        try check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat,
+                                       kAudioUnitScope_Input, 0, &format,
+                                       UInt32(MemoryLayout<AudioStreamBasicDescription>.size)), "format")
+        var maxFrames = UInt32(Self.maximumFrames)
+        AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice,
+                             kAudioUnitScope_Global, 0, &maxFrames, UInt32(MemoryLayout<UInt32>.size))
+        var callback = AURenderCallbackStruct(
+            inputProc: { refCon, _, timeStamp, _, frames, ioData in
+                let output = Unmanaged<MultichannelMonitorOutput>.fromOpaque(refCon).takeUnretainedValue()
+                output.render(timeStamp: timeStamp.pointee, frames: Int(frames), into: ioData)
+                return noErr
+            },
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+        try check(AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback,
+                                       kAudioUnitScope_Input, 0, &callback,
+                                       UInt32(MemoryLayout<AURenderCallbackStruct>.size)), "callback")
+        try check(AudioUnitInitialize(unit), "initialize")
+        try check(AudioOutputUnitStart(unit), "start")
+    }
+
+    private func check(_ status: OSStatus, _ step: String) throws {
+        if status != noErr { throw Failure.audioUnit(step, status) }
+    }
+
+    /// The rate the unit was opened at, which the source must match.
+    public var openedSampleRate: Double { sampleRate }
+
+    private func render(timeStamp: AudioTimeStamp, frames: Int,
+                        into ioData: UnsafeMutablePointer<AudioBufferList>?) {
+        guard let ioData else { return }
+        let buffers = UnsafeMutableAudioBufferListPointer(ioData)
+        guard let out = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
+        let width = outputChannels
+        let count = min(frames, Self.maximumFrames)
+        out.update(repeating: 0, count: frames * width)
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard !muted, let timebase, let ring, CMTimebaseGetRate(timebase) == 1,
+              timeStamp.mFlags.contains(.hostTimeValid) else {
+            nextRead = .min
+            return
+        }
+        // The media time that will be audible when this buffer is.
+        let host = CMClockMakeHostTimeFromSystemUnits(timeStamp.mHostTime)
+        let heard = CMTimeAdd(host, CMTime(seconds: presentationLatency, preferredTimescale: 1_000_000_000))
+        let media = CMSyncConvertTime(heard, from: CMClockGetHostTimeClock(), to: timebase)
+        guard media.isNumeric else { return }
+        let wanted = Int64((media.seconds * sampleRate).rounded()) - delayFrames
+        // Read on from where the last buffer stopped unless that has drifted
+        // more than 10 ms from where the clock says: a seam every buffer from
+        // rounding is worse than one correction after a seek.
+        let tolerance = Int64(sampleRate / 100)
+        let start = (nextRead != .min && abs(wanted - nextRead) <= tolerance) ? nextRead : wanted
+        nextRead = start + Int64(count)
+
+        let channels = ring.channels
+        readScratch.withUnsafeMutableBufferPointer { read in
+            guard let readBase = read.baseAddress else { return }
+            ring.read(into: readBase, frames: count, at: start)
+            matrix.apply(source: readBase, sourceChannels: channels, frameCount: count,
+                         into: out, masterGain: masterGain)
+        }
+    }
+}
+
+// MARK: - Source samples by media position
+
+/// Interleaved source frames, kept by the media sample they belong to, for
+/// the last few seconds. Not thread-safe on its own: the owner's lock guards it.
+final class SourceRing {
+    let channels: Int
+    let capacity: Int
+    private var storage: [Float]
+    /// Media samples [validStart, validEnd) are held.
+    private(set) var validStart: Int64 = 0
+    private(set) var validEnd: Int64 = 0
+
+    init(channels: Int, capacityFrames: Int) {
+        self.channels = max(1, channels)
+        self.capacity = max(1, capacityFrames)
+        storage = [Float](repeating: 0, count: self.capacity * self.channels)
+    }
+
+    /// Frames that do not follow on from what is held (a seek, a loop) start
+    /// the ring again from `start`.
+    func write(_ samples: UnsafePointer<Float>, frames: Int, at start: Int64) {
+        guard frames > 0 else { return }
+        if start != validEnd || validEnd - validStart == 0 {
+            validStart = start
+            validEnd = start
+        }
+        storage.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for frame in 0..<frames {
+                let slot = Int((start + Int64(frame)) % Int64(capacity))
+                (base + slot * channels).update(from: samples + frame * channels, count: channels)
+            }
+        }
+        validEnd = start + Int64(frames)
+        if validEnd - validStart > Int64(capacity) { validStart = validEnd - Int64(capacity) }
+    }
+
+    /// Fills `frames` frames from media sample `start`; what is not held is
+    /// silence.
+    func read(into destination: UnsafeMutablePointer<Float>, frames: Int, at start: Int64) {
+        storage.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for frame in 0..<frames {
+                let position = start + Int64(frame)
+                let target = destination + frame * channels
+                if position >= validStart, position < validEnd, position >= 0 {
+                    let slot = Int(position % Int64(capacity))
+                    target.update(from: base + slot * channels, count: channels)
+                } else {
+                    target.update(repeating: 0, count: channels)
+                }
+            }
+        }
+    }
+}

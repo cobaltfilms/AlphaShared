@@ -1,0 +1,83 @@
+import XCTest
+@testable import AlphaSubCore
+
+final class AudioRoutingMatrixTests: XCTestCase {
+
+    private func mix(_ matrix: AudioRoutingMatrix, _ frame: [Float], master: Float = 1) -> [Float] {
+        var out = [Float](repeating: .nan, count: matrix.outputs)
+        frame.withUnsafeBufferPointer { s in
+            out.withUnsafeMutableBufferPointer { d in
+                matrix.apply(source: s.baseAddress!, sourceChannels: frame.count, frameCount: 1,
+                             into: d.baseAddress!, masterGain: master)
+            }
+        }
+        return out
+    }
+
+    func testDirectCarriesEachSourceToItsOutput() {
+        let m = AudioRoutingMatrix.direct(outputs: 6, sources: 6)
+        XCTAssertEqual(mix(m, [1, 2, 3, 4, 5, 6]), [1, 2, 3, 4, 5, 6])
+    }
+
+    /// The case that started this: a chain that wants LFE on 3 and centre on 4.
+    func testSwappingTwoOutputs() {
+        var m = AudioRoutingMatrix.direct(outputs: 6, sources: 6)
+        m.swapOutputs(2, 3)
+        XCTAssertEqual(mix(m, [1, 2, 3, 4, 5, 6]), [1, 2, 4, 3, 5, 6])
+    }
+
+    func testAnOutputSumsItsSourcesAtTheirGains() {
+        var m = AudioRoutingMatrix(outputs: 2, sources: 6)
+        m.setGain(1, output: 0, source: 0)
+        m.setGainDB(-6, output: 0, source: 2)
+        let out = mix(m, [0.5, 0, 0.5, 0, 0, 0])
+        XCTAssertEqual(out[0], 0.5 + 0.5 * 0.501, accuracy: 0.001)
+        XCTAssertEqual(out[1], 0, "unrouted outputs are written as silence, never left as they were")
+    }
+
+    func testMutingKeepsTheRouting() {
+        var m = AudioRoutingMatrix.direct(outputs: 2, sources: 2)
+        m.mutedOutputs = [1]
+        XCTAssertEqual(mix(m, [1, 1]), [1, 0])
+        m.mutedOutputs = []
+        XCTAssertEqual(mix(m, [1, 1]), [1, 1])
+    }
+
+    func testASourceTheStreamHasNotGotIsSilence() {
+        let m = AudioRoutingMatrix.direct(outputs: 8, sources: 8)
+        XCTAssertEqual(mix(m, [1, 1]), [1, 1, 0, 0, 0, 0, 0, 0])
+    }
+
+    func testRequiredSourceChannelsIsTheHighestHeard() {
+        var m = AudioRoutingMatrix(outputs: 2, sources: 16)
+        XCTAssertEqual(m.requiredSourceChannels, 0)
+        m.setGain(1, output: 0, source: 6)
+        XCTAssertEqual(m.requiredSourceChannels, 7)
+        m.mutedOutputs = [0]
+        XCTAssertEqual(m.requiredSourceChannels, 0, "a muted output is not heard")
+    }
+
+    func testResizeKeepsWhatFits() {
+        var m = AudioRoutingMatrix.direct(outputs: 6, sources: 6)
+        m.resize(outputs: 16, sources: 8)
+        XCTAssertEqual(m.gain(output: 5, source: 5), 1)
+        XCTAssertEqual(m.gain(output: 6, source: 6), 0, "new crosspoints are never invented")
+        m.resize(outputs: 2, sources: 8)
+        XCTAssertEqual(mix(m, [1, 2, 3, 4, 5, 6, 7, 8]), [1, 2])
+    }
+
+    func testMasterGainScalesEverything() {
+        let m = AudioRoutingMatrix.direct(outputs: 2, sources: 2)
+        XCTAssertEqual(mix(m, [1, 0.5], master: 0.5), [0.5, 0.25])
+    }
+
+    func testRoundTripsAndRefusesAMalformedFile() throws {
+        var m = AudioRoutingMatrix.direct(outputs: 6, sources: 6)
+        m.swapOutputs(2, 3)
+        m.mutedOutputs = [5]
+        let data = try JSONEncoder().encode(m)
+        XCTAssertEqual(try JSONDecoder().decode(AudioRoutingMatrix.self, from: data), m)
+        let bad = Data(#"{"outputs":4,"sources":4,"gains":[1,0,0]}"#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(AudioRoutingMatrix.self, from: bad))
+    }
+}

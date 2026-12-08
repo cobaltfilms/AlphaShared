@@ -1342,6 +1342,11 @@ public enum DCPPackageWriter {
         """
 
         // 5. Write everything (documents from memory, MXFs cloned/copied).
+        //    A copy across volumes is the long part of a "Copy MXF" export,
+        //    so it reports by bytes, over every file it has to copy.
+        let copies = (files + [pklFile]).filter { $0.data == nil && $0.sourceURL != nil }
+        let copyTotal = max(1, copies.reduce(Int64(0)) { $0 + Int64($1.size) })
+        var copiedSoFar: Int64 = 0
         for file in files + [pklFile] {
             try throwIfCancelled()
             let dest = packageURL.appendingPathComponent(file.filename)
@@ -1356,7 +1361,14 @@ public enum DCPPackageWriter {
                 if FileManager.default.fileExists(atPath: dest.path) {
                     try FileManager.default.removeItem(at: dest)
                 }
-                try FileManager.default.copyItem(at: source, to: dest)
+                let size = Int64(file.size)
+                let base = copiedSoFar
+                let label = String(localized: "Copying \(file.filename)")
+                progress?(label, Double(base) / Double(copyTotal))
+                try ProgressCopy.copy(source, to: dest, progress: { fraction in
+                    progress?(label, Double(base + Int64(Double(size) * fraction)) / Double(copyTotal))
+                }, isCancelled: { request.isCancelled?() ?? false })
+                copiedSoFar += size
             }
         }
         // Trailing newline: some validators (easyDCP) warn when the XML doesn't
