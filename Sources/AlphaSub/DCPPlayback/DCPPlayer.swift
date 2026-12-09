@@ -35,6 +35,18 @@ public final class DCPPlayer: ObservableObject {
     /// added, like `externalClock`.
     public var externalRate: (@Sendable () -> Double)?
 
+    /// The master clock's own timebase — `AVPlayerItem.timebase` — thread-safe,
+    /// for a host that can supply it. Optional. With it, forward playback hands
+    /// the screen each frame a little ahead, stamped with its time, and the
+    /// layer shows it at the refresh that matches the clock; without it a frame
+    /// goes up at the first tick of the display loop after it became current,
+    /// a timer that knows nothing of the display's refresh, and the cadence
+    /// wobbles by up to a refresh. Read on every tick, so a replaced item is
+    /// followed. Set before the first layer is added, like `externalClock`.
+    public var externalTimebase: (@Sendable () -> CMTimebase?)? {
+        didSet { loop?.setTimebaseSource(externalTimebase) }
+    }
+
     private let source: DCPFrameSource
     private let clock: DCPPlaybackClock
     private var loop: DCPDisplayLoop?
@@ -160,6 +172,7 @@ public final class DCPPlayer: ObservableObject {
         loop = l
         for (key, hook) in frameObservers { l.setFrameObserver(hook, for: key) }
         l.setPresentationObserver(onFramePresented)
+        l.setTimebaseSource(externalTimebase)
         l.start()
     }
 }

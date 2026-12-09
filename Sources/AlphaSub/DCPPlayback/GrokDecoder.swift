@@ -111,8 +111,8 @@ public struct GrokDecoder: Sendable {
     public static let maxPlanarBytes = 512 << 20
 
     /// FAST PATH (~15 ms for a 2K frame at preview reduce): decode a J2K
-    /// codestream to planar raw samples via `--out-fmt rawl` on stdout — no
-    /// TIFF/PNG encode, no temp output file. The geometry comes from the
+    /// codestream to planar raw samples via `--out-fmt rawl` — no TIFF/PNG
+    /// encode. The geometry comes from the
     /// codestream's own SIZ, so the returned buffer is fully described.
     /// Multithreaded (`-H threadCount`); on a crash-by-signal, retries once
     /// single-threaded (the historical DCI segfault mode).
@@ -127,32 +127,53 @@ public struct GrokDecoder: Sendable {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("alphasub-dcp", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        let inURL = tmp.appendingPathComponent("\(UUID().uuidString).j2k")
-        defer { try? FileManager.default.removeItem(at: inURL) }
+        let stem = UUID().uuidString
+        let inURL = tmp.appendingPathComponent("\(stem).j2k")
+        // `.rawl`, not `.raw`: Grok takes the format from the extension and
+        // `.raw` is big-endian whatever `--out-fmt` says.
+        let outURL = tmp.appendingPathComponent("\(stem).rawl")
+        defer {
+            try? FileManager.default.removeItem(at: inURL)
+            try? FileManager.default.removeItem(at: outURL)
+        }
         try codestream.write(to: inURL)
 
-        // rawl = little-endian planar; stdout requires NO -o. `-r` decodes at a
-        // reduced resolution (each level halves the canvas) for fast preview.
-        var args = ["-i", inURL.path, "--out-fmt", "rawl"]
+        // rawl = little-endian planar, written to a file rather than stdout.
+        // A pipe was the obvious channel and the wrong one: Grok writes its
+        // output in small pieces, and on some Macs each write into a pipe is
+        // dear once several decoders run — on one M4 Max, ten parallel 2K
+        // decodes took 5.7 s through pipes against 0.9 s to files, so playback
+        // decoded at 16 fps and showed none (2026-12-09). The file is read
+        // straight back and deleted, normally before it ever leaves the cache.
+        // `-r` decodes at a reduced resolution (each level halves the canvas)
+        // for fast preview.
+        var args = ["-i", inURL.path, "--out-fmt", "rawl", "-o", outURL.path]
         if reduce > 0 { args += ["-r", String(reduce)] }
 
-        // Never more of stdout than the frame can be: past that the decode is
-        // wrong anyway, and the rest is not kept.
-        var run = try runGrok(grok, arguments: args, threads: threadCount, maxOutput: info.planarByteCount)
+        // stdout carries only Grok's own messages now; keep a little.
+        var run = try runGrok(grok, arguments: args, threads: threadCount, maxOutput: 1 << 20)
         if run.crashed && threadCount > 1 {
-            run = try runGrok(grok, arguments: args, threads: 1, maxOutput: info.planarByteCount)
+            try? FileManager.default.removeItem(at: outURL)
+            run = try runGrok(grok, arguments: args, threads: 1, maxOutput: 1 << 20)
         }
 
-        guard run.status == 0 || run.outputCapped else {
+        guard run.status == 0 else {
             throw DecodeError.decodeFailed(run.errorTail.isEmpty
                 ? "grk_decompress exited \(run.status)" : run.errorTail)
         }
-        guard !run.outputCapped, run.output.count == info.planarByteCount else {
+        // Never read more than the frame can be: past that the decode is
+        // wrong anyway (L-1).
+        let written = (try? outURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
+        guard written == info.planarByteCount else {
             throw DecodeError.decodeFailed(
-                "raw output \(run.output.count) B ≠ expected \(info.planarByteCount) B "
+                "raw output \(max(0, written)) B ≠ expected \(info.planarByteCount) B "
                 + "(\(info.width)×\(info.height)×\(info.componentCount)@\(info.precision)b)")
         }
-        return DecodedFrame(info: info, planarData: run.output)
+        let planar = try Data(contentsOf: outURL)
+        guard planar.count == info.planarByteCount else {
+            throw DecodeError.decodeFailed("raw output changed while it was read")
+        }
+        return DecodedFrame(info: info, planarData: planar)
     }
 
     /// One `grk_decompress` invocation. Drains stdout and stderr on dedicated

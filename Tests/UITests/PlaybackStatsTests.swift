@@ -116,6 +116,33 @@ final class PlaybackStatsTests: XCTestCase {
         XCTAssertEqual(meter.update(sample(output: 25), at: 2).outputFPS ?? 0, 25, accuracy: 0.001)
     }
 
+    func testATimerFiringEarlyOrLateDoesNotReadAsACadenceChange() {
+        // A steady 24 fps sampled every half second by a timer that is ±2 ms
+        // out: twelve frames each time. Measured over one interval this read
+        // 23.9, 24.1, 23.9…
+        let meter = PlaybackStatsMeter()
+        var time = 0.0, presented = 0
+        var readings: [Double] = []
+        for i in 0..<12 {
+            if let fps = meter.update(sample(presented: presented, expected: 24), at: time).pictureFPS,
+               i > 4 { readings.append(fps) }
+            presented += 12
+            time += i.isMultiple(of: 2) ? 0.498 : 0.502
+        }
+        XCTAssertFalse(readings.isEmpty)
+        for fps in readings { XCTAssertEqual(fps, 24, accuracy: 0.05) }
+    }
+
+    func testTheRateCoversTheWindowNotTheWholeHistory() {
+        let meter = PlaybackStatsMeter(window: 2)
+        _ = meter.update(sample(presented: 0), at: 0)
+        _ = meter.update(sample(presented: 0), at: 1)      // stalled
+        _ = meter.update(sample(presented: 24), at: 2)
+        _ = meter.update(sample(presented: 48), at: 3)
+        let stats = meter.update(sample(presented: 72), at: 4)
+        XCTAssertEqual(stats.pictureFPS ?? 0, 24, accuracy: 0.001)
+    }
+
     func testBufferedDepthIsPassedThroughUnchanged() {
         let meter = PlaybackStatsMeter()
         let stats = meter.update(sample(buffered: 4), at: 0)

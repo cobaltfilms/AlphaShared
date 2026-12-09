@@ -91,6 +91,30 @@ final class DCPDisplayLoop: @unchecked Sendable {
     /// on `queue`, for the same reason `observers` is.
     private var presentationObserver: (@Sendable (Double) -> Void)?
 
+    // MARK: Timed presentation (forward playback with a master timebase)
+    //
+    // Without a timebase a frame reaches the screen at the first tick after it
+    // became current: a 60 Hz timer with no relation to the display's refresh,
+    // so a frame is up for one refresh more or less than its neighbours and
+    // the cadence wobbles. With one, the layers follow the master clock's own
+    // timebase and are handed each frame a little AHEAD, stamped with its
+    // time: the layer shows it at the refresh that matches the clock, which is
+    // the cadence the material has. Paused, scrubbing or in reverse, frames
+    // still go up immediately — there is no steady clock to follow there.
+    //
+    // Everything below is touched only on `queue`.
+    private var timebaseSource: (@Sendable () -> CMTimebase?)?
+    /// The timebase the layers follow now.
+    private var attachedTimebase: CMTimebase?
+    /// While timed: the last frame handed to the layers. Nil when not timed.
+    private var timedThrough: Int?
+    /// The frame being fetched for an early hand-off, one at a time so the
+    /// layers receive frames in order.
+    private var aheadFetch: Int?
+    /// How many frames past the playhead to hand over early. Two covers a
+    /// late tick; more only lengthens what a pause has to throw away.
+    private let timedLead = 2
+
     init(source: DCPFrameSource,
          clock: DCPPlaybackClock,
          hz: Double,
@@ -107,14 +131,27 @@ final class DCPDisplayLoop: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.layers.contains(where: { $0 === layer }) else { return }
             self.layers.append(layer)
+            if let timebase = self.attachedTimebase { layer.controlTimebase = timebase }
+            // The frames already queued went to the other layers only: start
+            // the timed hand-off again so this one is fed too.
+            self.leaveTimed()
             self.presentation.invalidate()   // force a fresh frame into the new layer
         }
     }
 
     func removeLayer(_ layer: AVSampleBufferDisplayLayer) {
         queue.async { [weak self] in
-            self?.layers.removeAll { $0 === layer }
+            guard let self else { return }
+            if self.layers.contains(where: { $0 === layer }), self.attachedTimebase != nil {
+                layer.flush()
+                layer.controlTimebase = nil
+            }
+            self.layers.removeAll { $0 === layer }
         }
+    }
+
+    func setTimebaseSource(_ source: (@Sendable () -> CMTimebase?)?) {
+        queue.async { [weak self] in self?.timebaseSource = source }
     }
 
     /// Install (or clear) the per-frame hook.
@@ -174,8 +211,14 @@ final class DCPDisplayLoop: @unchecked Sendable {
     private func tick() { render(force: false) }
 
     private func render(force: Bool) {
+        let clockStart = DispatchTime.now().uptimeNanoseconds
         let (t, playing) = clockSource()
         let frame = clock.frameIndex(at: min(max(0, t), clock.duration))
+        let trace = DCPPlaybackTrace.shared
+        if !force { trace.tick(clockReadMs: DCPPlaybackTrace.ms(since: clockStart)) }
+        trace.flushIfDue(playing: playing, clockTime: t, frame: frame)
+        var jumped = false
+        defer { updateTimedPresentation(frame: frame, playing: playing, jumped: jumped) }
 
         // Keep a modest buffer in front of the playhead — enough to smooth a
         // slow decode, but not so deep that filling it bursts CPU and starves
@@ -192,6 +235,8 @@ final class DCPDisplayLoop: @unchecked Sendable {
         // kill the window it just queued.
         if let window = planner.plan(frame: frame, lastClaimed: presentation.current,
                                      playing: playing, rate: rateSource?()) {
+            if playing { trace.frameChanged(jumped: window.cancelStale) }
+            jumped = window.cancelStale
             Task {
                 await source.reposition(to: frame, ahead: window.ahead, behind: window.behind,
                                         cancelStale: window.cancelStale,
@@ -204,7 +249,7 @@ final class DCPDisplayLoop: @unchecked Sendable {
             guard let self else { return }
             guard let f = try? await self.source.frame(at: frame) else {
                 self.queue.async {
-                    if playing { self.counters.recordDropped() }
+                    if playing { self.counters.recordDropped(); trace.fetchFailed() }
                     // Nothing reached the screen, so the picture still shows
                     // the PREVIOUS frame. Reopen this one for another attempt
                     // unless the playhead has already moved on (a newer target
@@ -217,7 +262,9 @@ final class DCPDisplayLoop: @unchecked Sendable {
             // moved on. Only present it if it's still the current frame — this
             // prevents an out-of-order stale frame flashing (a perceived drop).
             self.queue.async {
+                let now = self.clock.frameIndex(at: min(max(0, self.clockSource().time), self.clock.duration))
                 guard self.presentation.isCurrent(frame) else {
+                    if playing { trace.late(lag: now - frame) }
                     // Decoded too late to be of use. While playing that is a
                     // genuine dropped frame; while scrubbing it is the loop
                     // discarding work the operator has already moved past, and
@@ -225,8 +272,19 @@ final class DCPDisplayLoop: @unchecked Sendable {
                     if playing { self.counters.recordDropped() }
                     return
                 }
-                self.enqueue(f.pixelBuffer)
+                if let through = self.timedThrough {
+                    // Normally already handed over ahead of time; this frame
+                    // only goes up here when the early fetch did not make it.
+                    if frame > through {
+                        self.enqueueToLayers(f.pixelBuffer, timedAt: frame)
+                        self.timedThrough = frame
+                    }
+                } else {
+                    self.enqueueToLayers(f.pixelBuffer, timedAt: nil)
+                }
+                self.notifyObservers(f.pixelBuffer)
                 self.counters.recordPresented()
+                if playing { trace.presented(lag: now - frame) }
                 self.presentation.notePresented(frame)
                 // Announce the picture AFTER it has been handed to the layers,
                 // so a consumer that redraws in response (the subtitle
@@ -236,17 +294,96 @@ final class DCPDisplayLoop: @unchecked Sendable {
         }
     }
 
-    private func enqueue(_ pixelBuffer: CVPixelBuffer) {
+    // MARK: Timed presentation (runs on `queue`)
+
+    /// Enters, keeps up or leaves timed presentation after each render.
+    private func updateTimedPresentation(frame: Int, playing: Bool, jumped: Bool) {
+        let timebase = timebaseSource?()
+        if timebase !== attachedTimebase {
+            leaveTimed()
+            for layer in layers { layer.controlTimebase = timebase }
+            attachedTimebase = timebase
+        }
+        let timed = playing && !layers.isEmpty
+            && timebase.map { CMTimebaseGetRate($0) > 0 } == true
+        guard timed else { leaveTimed(); return }
+
+        // A seek while playing, or a playhead that has run far past what was
+        // handed over: what is queued belongs to another place.
+        if let through = timedThrough,
+           jumped || frame < through - timedLead - 1 || frame > through + 8 {
+            leaveTimed()
+        }
+        if timedThrough == nil {
+            for layer in layers { layer.flush() }
+            timedThrough = frame - 1
+            aheadFetch = nil
+        }
+        scheduleAhead(playhead: frame)
+    }
+
+    /// Back to immediate presentation: drop the frames queued for later, keep
+    /// the one on screen, and have the current frame shown again at once.
+    private func leaveTimed() {
+        guard timedThrough != nil else { return }
+        timedThrough = nil
+        aheadFetch = nil
+        for layer in layers { layer.flush() }
+        presentation.invalidate()
+    }
+
+    /// Fetches the next frame not yet handed over, if it is within the lead,
+    /// and queues it on the layers at its own time; then the one after.
+    private func scheduleAhead(playhead: Int) {
+        guard aheadFetch == nil, let through = timedThrough else { return }
+        // Never a frame the playhead has already left.
+        let next = max(through + 1, playhead)
+        guard next <= playhead + timedLead, next < clock.frameCount else { return }
+        aheadFetch = next
+        Task { [weak self] in
+            guard let self else { return }
+            let fetched = try? await self.source.frame(at: next)
+            self.queue.async {
+                guard self.aheadFetch == next, let through = self.timedThrough else { return }
+                self.aheadFetch = nil
+                let now = self.clock.frameIndex(at: min(max(0, self.clockSource().time), self.clock.duration))
+                if next > through {
+                    // A frame that failed, or that the playhead passed while
+                    // it decoded, is skipped: the current-frame path counts it.
+                    if let fetched, next >= now {
+                        self.enqueueToLayers(fetched.pixelBuffer, timedAt: next)
+                    }
+                    self.timedThrough = next
+                }
+                self.scheduleAhead(playhead: now)
+            }
+        }
+    }
+
+    // MARK: Hand-off
+
+    /// Puts a frame on every layer: at once, or — `timedAt` a frame index — at
+    /// that frame's time on the layers' timebase (at once if already due).
+    private func enqueueToLayers(_ pixelBuffer: CVPixelBuffer, timedAt frame: Int?) {
         if !layers.isEmpty, let format = formatCache.format(for: pixelBuffer) {
             var timing = CMSampleTimingInfo(duration: .invalid,
                                             presentationTimeStamp: .invalid,
                                             decodeTimeStamp: .invalid)
+            var immediately = true
+            if let frame, let timebase = attachedTimebase {
+                let pts = CMTime(value: CMTimeValue(frame) * 1_000_000,
+                                 timescale: CMTimeScale((clock.fps * 1_000_000).rounded()))
+                timing.presentationTimeStamp = pts
+                timing.duration = CMTime(value: 1_000_000, timescale: pts.timescale)
+                immediately = CMTimeCompare(pts, CMTimebaseGetTime(timebase)) <= 0
+            }
             var sample: CMSampleBuffer?
             let status = CMSampleBufferCreateReadyWithImageBuffer(
                 allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
                 formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample)
             if status == noErr, let sample {
-                if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+                if immediately,
+                   let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
                    CFArrayGetCount(attachments) > 0 {
                     let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
                     CFDictionarySetValue(dict,
@@ -259,8 +396,13 @@ final class DCPDisplayLoop: @unchecked Sendable {
                 }
             }
         }
-        // Observers run AFTER the on-screen enqueue: a slow DeckLink feed or a
-        // scope raster must never delay the picture the operator is looking at.
+    }
+
+    /// Hands the frame now current to the observers (SDI, scopes). Called after
+    /// the on-screen enqueue: a slow DeckLink feed or a scope raster must never
+    /// delay the picture the operator is looking at. Always at the moment the
+    /// frame becomes current, never early: the card keeps its own schedule.
+    private func notifyObservers(_ pixelBuffer: CVPixelBuffer) {
         for observer in observers.values { observer(pixelBuffer) }
     }
 }

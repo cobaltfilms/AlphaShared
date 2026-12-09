@@ -571,7 +571,26 @@ public actor DCPFrameSource {
     public func reposition(to index: Int, ahead: Int = 16, behind: Int = 2,
                            cancelStale: Bool = false, descending: Bool = false) {
         if cancelStale { seek(to: index, behind: behind, ahead: ahead) }
+        dropPassed(index: index, behind: behind, descending: descending)
         prefetch(around: index, ahead: ahead, behind: behind, descending: descending)
+    }
+
+    /// Gives up the decodes the playhead has already left behind.
+    ///
+    /// A machine that decodes a little slower than the material used to fall
+    /// further behind for ever: every frame still queued was decoded, in turn,
+    /// after the playhead had passed it, so each one arrived late and nothing
+    /// at all reached the screen — 0 fps with every decoder busy, the wait for
+    /// a slot growing past ten seconds (2026-12-09). Dropping what has been
+    /// passed turns that into what it should be: some frames skipped, the
+    /// rest shown on time. A decode already running finishes; one still
+    /// waiting for a slot never takes it.
+    func dropPassed(index: Int, behind: Int, descending: Bool) {
+        let lo = index - max(0, behind), hi = index + max(0, behind)
+        for (i, entry) in inFlight where descending ? i > hi : i < lo {
+            entry.task.cancel()
+            inFlight[i] = nil
+        }
     }
 
     /// Frames with a decode queued or running, lowest first. Test hook.
@@ -644,12 +663,16 @@ public actor DCPFrameSource {
         let work = self.work(at: index)
         let id = UUID()
         let task = Task<DisplayFrame, Error>.detached(priority: .userInitiated) {
+          do {
+            let started = DispatchTime.now().uptimeNanoseconds
             guard let work else { throw MXFPictureReader.ReaderError.frameOutOfRange(index) }
             // A track file's codestream is awaited before a decode slot is
             // taken: no slot is held while a file server takes its time.
             var codestream: Data?
             if case .codestream(let read) = work { codestream = try await read.value() }
+            let readMs = DCPPlaybackTrace.ms(since: started)
             try Task.checkCancellation()
+            let gateStart = DispatchTime.now().uptimeNanoseconds
             // A task cancelled while waiting on the gate resumes WITHOUT a
             // slot — bail before the matching release unbalances the count.
             // Conversely, once a slot is held the release must be installed
@@ -659,6 +682,8 @@ public actor DCPFrameSource {
             guard await gate.acquire() else { throw CancellationError() }
             defer { Task { await gate.release() } }
             try Task.checkCancellation()
+            let gateMs = DCPPlaybackTrace.ms(since: gateStart)
+            let grokStart = DispatchTime.now().uptimeNanoseconds
             let decoded: GrokDecoder.DecodedFrame
             if let codestream {
                 decoded = try decoder.decodeToPlanar(codestream, reduce: reduce)
@@ -673,6 +698,8 @@ public actor DCPFrameSource {
             } else {
                 throw MXFPictureReader.ReaderError.frameOutOfRange(index)
             }
+            let grokMs = DCPPlaybackTrace.ms(since: grokStart)
+            let convertStart = DispatchTime.now().uptimeNanoseconds
             // Favour the GPU for the colour conversion; fall back to CPU.
             let pb: CVPixelBuffer
             if let gpu = MetalXYZConverter.shared, let parameters,
@@ -682,8 +709,15 @@ public actor DCPFrameSource {
             } else {
                 pb = try converter.pixelBuffer(from: decoded)
             }
+            DCPPlaybackTrace.shared.decoded(read: readMs, gate: gateMs, grok: grokMs,
+                                            convert: DCPPlaybackTrace.ms(since: convertStart),
+                                            total: DCPPlaybackTrace.ms(since: started))
             return DisplayFrame(pixelBuffer: pb,
                                 width: decoded.info.width, height: decoded.info.height)
+          } catch {
+            DCPPlaybackTrace.shared.decodeFailed(error)
+            throw error
+          }
         }
         inFlight[index] = (id, task)
         let generation = colorGeneration

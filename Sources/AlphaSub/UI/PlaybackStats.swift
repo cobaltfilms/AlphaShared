@@ -111,14 +111,21 @@ public struct PlaybackStats: Equatable, Sendable {
 /// Not thread-safe and not meant to be: the sampling timer runs on the main
 /// actor, and everything it reads is either an atomic counter or a plain load.
 public final class PlaybackStatsMeter {
-    private var previous: (sample: PlaybackStatsSample, time: TimeInterval)?
+    /// Recent readings, oldest first, reaching back about `window`.
+    private var history: [(sample: PlaybackStatsSample, time: TimeInterval)] = []
 
-    public init() {}
+    /// How far back a rate is measured. Over half a second a steady 24 fps
+    /// read as 23.9 then 24.1: twelve frames each time, divided by a UI timer
+    /// that fires a couple of milliseconds early or late (2026-12-09). Over two
+    /// seconds the same jitter is a quarter as large, and the panel says 24.0.
+    public let window: TimeInterval
+
+    public init(window: TimeInterval = 2) { self.window = window }
 
     /// Forget the history, so the next sample starts a fresh interval. Call
     /// when playback restarts or the source changes — otherwise the first
     /// reading after the gap is divided by however long the gap was.
-    public func reset() { previous = nil }
+    public func reset() { history = [] }
 
     /// Folds a reading into the meter and returns what to display.
     ///
@@ -126,7 +133,11 @@ public final class PlaybackStatsMeter {
     /// source, a reset the caller forgot) restart the interval rather than
     /// producing a negative rate.
     public func update(_ sample: PlaybackStatsSample, at time: TimeInterval) -> PlaybackStats {
-        defer { previous = (sample, time) }
+        // Keep one reading at or beyond the window's start, so the window is
+        // spanned in full once there is enough history.
+        while history.count > 1, time - history[1].time >= window { history.removeFirst() }
+        defer { history.append((sample, time)) }
+        let previous = history.last
 
         var stats = PlaybackStats(droppedTotal: sample.droppedFrames,
                                   outputDroppedTotal: sample.outputDroppedFrames,
@@ -146,22 +157,33 @@ public final class PlaybackStatsMeter {
         guard (presented ?? 0) >= 0, (output ?? 0) >= 0, dropped >= 0, outputDropped >= 0 else {
             // A counter went backwards: the source was replaced. Report totals,
             // no rates, and let the next interval be the first real one.
-            self.previous = nil
+            history = []
             return stats
         }
 
-        if let presented {
-            stats.pictureFPS = Double(presented) / elapsed
-            if sample.expectedFPS > 0 {
-                stats.speed = (Double(presented) / elapsed) / sample.expectedFPS
-            }
+        if let pictureFPS = rate(\.presentedFrames, now: sample, at: time) {
+            stats.pictureFPS = pictureFPS
+            if sample.expectedFPS > 0 { stats.speed = pictureFPS / sample.expectedFPS }
         }
-        if let output {
-            stats.outputFPS = Double(output) / elapsed
-        }
+        stats.outputFPS = rate(\.outputFrames, now: sample, at: time)
         stats.droppedRecently = dropped
         stats.outputDroppedRecently = outputDropped
         return stats
+    }
+
+    /// A counter's rate from the oldest reading in the window back to which it
+    /// was counted without a gap: a path that starts counting mid-window is
+    /// measured from its first reading, not divided by time it was not there.
+    private func rate(_ counter: KeyPath<PlaybackStatsSample, Int?>,
+                      now sample: PlaybackStatsSample, at time: TimeInterval) -> Double? {
+        guard let current = sample[keyPath: counter] else { return nil }
+        var from: (count: Int, time: TimeInterval)?
+        for entry in history.reversed() {
+            guard let count = entry.sample[keyPath: counter] else { break }
+            from = (count, entry.time)
+        }
+        guard let from, time > from.time else { return nil }
+        return Double(current - from.count) / (time - from.time)
     }
 
     private func delta(_ now: Int?, _ before: Int?) -> Int? {
