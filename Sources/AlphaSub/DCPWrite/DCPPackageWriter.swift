@@ -1085,9 +1085,23 @@ public enum DCPPackageWriter {
                         let filename = asset.packagePath.map {
                             URL(fileURLWithPath: $0).lastPathComponent
                         } ?? sourceURL.lastPathComponent
+                        // The PKL needs every shipped file's hash. A ref read
+                        // from its package has it; one placed from the Bin does
+                        // not, and the PKL beside the MXF usually does. Only
+                        // when neither has it is the file read whole — and
+                        // that read reports, because on a network share it
+                        // takes minutes and used to look like a hung export.
+                        var hash = asset.hashB64
+                            ?? DCPPackageReader.siblingPackingListHash(forAsset: asset.uuid, file: sourceURL)
+                        if hash == nil {
+                            let suffix = asset.kind == .picture ? "video" : "audio"
+                            let label = String(localized: "Hashing \(suffix) reel \(reelIndex + 1)")
+                            progress?(label, 0)
+                            hash = try Self.fileHashB64(sourceURL) { progress?(label, $0) }
+                        }
                         files.append(PackagedFile(
                             uuid: asset.uuid, filename: filename,
-                            data: nil, sourceURL: sourceURL, knownHash: asset.hashB64,
+                            data: nil, sourceURL: sourceURL, knownHash: hash,
                             mimeType: mime, annotation: filename))
                     } else {
                         let newUUID = UUID()
@@ -1171,8 +1185,9 @@ public enum DCPPackageWriter {
                         newRef.keyID = mediaCrypto?.keyID
                         // Hash now: the CPL requires a Hash on encrypted assets
                         // and the PKL reuses it (one streaming pass).
-                        progress?(String(localized: "Hashing \(suffix) reel \(reelIndex + 1)"), 0)
-                        let hash = try Self.fileHashB64(destURL)
+                        let hashLabel = String(localized: "Hashing \(suffix) reel \(reelIndex + 1)")
+                        progress?(hashLabel, 0)
+                        let hash = try Self.fileHashB64(destURL) { progress?(hashLabel, $0) }
                         newRef.hashB64 = hash
                         rewrappedRefs[asset.uuid] = newRef
                         files.append(PackagedFile(
@@ -2118,9 +2133,14 @@ public enum DCPPackageWriter {
     }
 
     /// Streaming SHA-1 (base64) of a file on disk — the DCP asset hash.
-    static func fileHashB64(_ url: URL) throws -> String {
+    /// `progress`, when given, hears the fraction read every 64 MB.
+    static func fileHashB64(_ url: URL, progress: ((Double) -> Void)? = nil) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        let total = progress == nil ? 0
+            : ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0)
+        var done: Int64 = 0
+        var chunks = 0
         var hasher = Insecure.SHA1()
         // autoreleasepool per chunk: FileHandle's reads are autoreleased
         // Objective-C objects, and a background export has no runloop to
@@ -2131,6 +2151,11 @@ public enum DCPPackageWriter {
         }), !chunk.isEmpty {
             try throwIfCancelled()
             hasher.update(data: chunk)
+            done += Int64(chunk.count)
+            chunks += 1
+            if let progress, total > 0, chunks % 8 == 0 {
+                progress(min(1, Double(done) / Double(total)))
+            }
         }
         return Data(hasher.finalize()).base64EncodedString()
     }

@@ -304,6 +304,42 @@ public enum DCPPackageReader {
         return path
     }
 
+    /// The hash a packing list beside `file` records for asset `uuid`, or nil.
+    ///
+    /// For a track file that reached the composition without its package — a
+    /// Bin asset, a linked MXF — so a copy-mode export doesn't read a 60 GB
+    /// picture over the network just to learn a hash its own PKL states. The
+    /// PKL is believed only when it lists the same byte count and the file has
+    /// not been written since the PKL was: anything else is hashed.
+    public static func siblingPackingListHash(forAsset uuid: UUID, file: URL) -> String? {
+        let fm = FileManager.default
+        guard let fileAttrs = try? fm.attributesOfItem(atPath: file.path),
+              let fileSize = (fileAttrs[.size] as? NSNumber)?.int64Value,
+              let fileDate = fileAttrs[.modificationDate] as? Date else { return nil }
+        let folder = file.deletingLastPathComponent()
+        guard let names = try? fm.contentsOfDirectory(atPath: folder.path) else { return nil }
+        for name in names.sorted() where name.lowercased().hasSuffix(".xml") {
+            let url = folder.appendingPathComponent(name)
+            // A PKL is a few KB; anything large is not one, and not worth parsing.
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let size = (attrs[.size] as? NSNumber)?.intValue, size < 4 << 20,
+                  let pklDate = attrs[.modificationDate] as? Date,
+                  fileDate.timeIntervalSince(pklDate) <= 2,
+                  let doc = try? UntrustedXML.document(contentsOf: url),
+                  doc.rootElement()?.localName == "PackingList" else { continue }
+            for asset in descendants(of: doc.rootElement(), local: "Asset") {
+                guard firstText(asset, local: "Id").flatMap(parseURNUUID) == uuid,
+                      firstText(asset, local: "Size")
+                        .flatMap({ Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) == fileSize,
+                      let hash = firstText(asset, local: "Hash")?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !hash.isEmpty else { continue }
+                return hash
+            }
+        }
+        return nil
+    }
+
     /// Asset hashes from the source package's PKL (base64 SHA-1) so copy-mode
     /// exports don't re-hash multi-GB MXFs.
     static func parsePKLHashes(root: URL, assetPaths: [UUID: String]) -> [UUID: String] {
