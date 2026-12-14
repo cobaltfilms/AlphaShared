@@ -220,6 +220,9 @@ final class DCPDisplayLoop: @unchecked Sendable {
         trace.flushIfDue(playing: playing, clockTime: t, frame: frame)
         var jumped = false
         defer { updateTimedPresentation(frame: frame, playing: playing, jumped: jumped) }
+        // A refinement belongs to a parked frame: playing, or anywhere else,
+        // it must not keep a decode slot from the frames now wanted.
+        if playing || frame != parkedFrame { cancelRefinement() }
 
         // Keep a modest buffer in front of the playhead — enough to smooth a
         // slow decode, but not so deep that filling it bursts CPU and starves
@@ -391,6 +394,13 @@ final class DCPDisplayLoop: @unchecked Sendable {
     static let refineSettle: TimeInterval = 0.15
     /// The size of the last refined frame put on the layers. Test hook.
     private(set) var lastRefinedSize: CGSize?
+    /// The frame it was. Test hook.
+    private(set) var lastRefinedFrame: Int?
+    /// The refinement scheduled or decoding, if any.
+    private var refineTask: Task<Void, Never>?
+    private var refinePending = false
+    /// Refinements given up before they landed. Test hook.
+    private(set) var refinementsCancelled = 0
 
     func setViewport(_ size: CGSize, for layer: AVSampleBufferDisplayLayer) {
         queue.async { [weak self] in
@@ -400,7 +410,9 @@ final class DCPDisplayLoop: @unchecked Sendable {
             self.viewports[key] = size
             // A window made larger, or moved to a Retina screen, over a
             // parked frame: refine it for the new size.
-            if let parked = self.parkedFrame { self.scheduleRefinement(of: parked) }
+            if let parked = self.parkedFrame, self.isParked(on: parked) {
+                self.scheduleRefinement(of: parked)
+            }
         }
     }
 
@@ -419,21 +431,38 @@ final class DCPDisplayLoop: @unchecked Sendable {
             && clock.frameIndex(at: min(max(0, t), clock.duration)) == frame
     }
 
-    private func scheduleRefinement(of frame: Int) {
-        parkedFrame = frame
+    /// Gives up the refinement scheduled or decoding: the playhead moved,
+    /// playback started, or the viewer changed size.
+    private func cancelRefinement() {
+        guard refinePending || refineTask != nil else { return }
         refineToken &+= 1
+        refineTask?.cancel()
+        refineTask = nil
+        refinePending = false
+        refinementsCancelled += 1
+    }
+
+    private func scheduleRefinement(of frame: Int) {
+        cancelRefinement()
+        parkedFrame = frame
         let token = refineToken
         let viewport = largestViewport
         guard viewport.width > 0, viewport.height > 0 else { return }
+        refinePending = true
         queue.asyncAfter(deadline: .now() + Self.refineSettle) { [weak self] in
-            guard let self, self.refineToken == token, self.isParked(on: frame) else { return }
+            guard let self, self.refineToken == token else { return }
+            guard self.isParked(on: frame) else { self.refinePending = false; return }
             let source = self.source
-            Task { [weak self] in
-                guard let refined = try? await source.refinedFrame(at: frame, toCover: viewport) else { return }
+            self.refineTask = Task { [weak self] in
+                let refined = try? await source.refinedFrame(at: frame, toCover: viewport)
                 self?.queue.async {
-                    guard let self, self.refineToken == token, self.isParked(on: frame) else { return }
+                    guard let self, self.refineToken == token else { return }
+                    self.refineTask = nil
+                    self.refinePending = false
+                    guard let refined, self.isParked(on: frame) else { return }
                     self.enqueueToLayers(refined.pixelBuffer, timedAt: nil)
                     self.lastRefinedSize = CGSize(width: refined.width, height: refined.height)
+                    self.lastRefinedFrame = frame
                 }
             }
         }
@@ -441,6 +470,12 @@ final class DCPDisplayLoop: @unchecked Sendable {
 
     /// Reads `lastRefinedSize` on the loop's queue. Test hook.
     func refinedSizeForTesting() -> CGSize? { queue.sync { lastRefinedSize } }
+
+    /// What the refinement machinery is doing, read on the loop's queue.
+    /// Test hook.
+    func refinementStateForTesting() -> (inFlight: Bool, cancelled: Int, lastFrame: Int?, lastSize: CGSize?) {
+        queue.sync { (refineTask != nil, refinementsCancelled, lastRefinedFrame, lastRefinedSize) }
+    }
 
     // MARK: Hand-off
 

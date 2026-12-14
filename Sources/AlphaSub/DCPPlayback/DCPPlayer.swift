@@ -120,6 +120,10 @@ public final class DCPPlayer: ObservableObject {
     /// The size of the last parked frame refined for the viewer. Test hook.
     func refinedSizeForTesting() -> CGSize? { loop?.refinedSizeForTesting() }
 
+    func refinementStateForTesting() -> (inFlight: Bool, cancelled: Int, lastFrame: Int?, lastSize: CGSize?)? {
+        loop?.refinementStateForTesting()
+    }
+
     /// Attaches a per-frame observer under `key`, replacing any previous one
     /// with that key. Nil detaches. Called on the display queue with the
     /// display-resolution buffer.

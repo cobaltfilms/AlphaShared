@@ -107,6 +107,65 @@ final class ParkedFrameResolutionTests: XCTestCase {
         playing.removeLayer(playingLayer)
     }
 
+    /// A parked player whose refinement is held in flight for `hold` seconds.
+    @MainActor
+    private func playerRefining(clock: ManualClock, hold: Double = 3) async throws
+        -> (DCPPlayer, AVSampleBufferDisplayLayer, DCPFrameSource) {
+        let url = try pictureTrack()
+        try XCTSkipIf(!GrokDecoder().isAvailable, "grk_decompress not available")
+        let source = try DCPFrameSource(pictureURL: url, reduceLevel: 1)
+        await source.setRefineDelayForTesting(nanoseconds: UInt64(hold * 1e9))
+        clock.set(10.0 / 24, playing: false)
+        let player = DCPPlayer(source: source, fps: 24)
+        player.externalClock = { clock.read() }
+        let layer = player.addLayer()
+        player.setViewportPixelSize(CGSize(width: 2880, height: 1520), for: layer)
+        try await waitFor { player.refinementStateForTesting()?.inFlight == true }
+        return (player, layer, source)
+    }
+
+    @MainActor
+    func testPlayCancelsARefinementInFlight() async throws {
+        let clock = ManualClock()
+        let (player, layer, _) = try await playerRefining(clock: clock)
+        defer { player.removeLayer(layer) }
+        clock.set(10.0 / 24, playing: true)
+        try await waitFor { player.refinementStateForTesting()?.inFlight == false }
+        XCTAssertGreaterThanOrEqual(player.refinementStateForTesting()?.cancelled ?? 0, 1)
+        clock.set(20.0 / 24, playing: false)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        // Held three seconds in flight; had it not been cancelled it would
+        // land now, on a frame the playhead has left.
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        XCTAssertNotEqual(player.refinementStateForTesting()?.lastFrame, 10)
+    }
+
+    @MainActor
+    func testASeekCancelsTheRefinementAndRefinesTheNewFrame() async throws {
+        let clock = ManualClock()
+        let (player, layer, source) = try await playerRefining(clock: clock)
+        defer { player.removeLayer(layer) }
+        await source.setRefineDelayForTesting(nanoseconds: 0)
+        clock.set(50.0 / 24, playing: false)
+        try await waitFor { player.refinementStateForTesting()?.lastFrame == 50 }
+        XCTAssertGreaterThanOrEqual(player.refinementStateForTesting()?.cancelled ?? 0, 1)
+        XCTAssertEqual(player.refinementStateForTesting()?.lastSize?.width, 2048)
+    }
+
+    @MainActor
+    func testAResizeCancelsTheRefinementForTheOldSize() async throws {
+        let clock = ManualClock()
+        let (player, layer, source) = try await playerRefining(clock: clock)
+        defer { player.removeLayer(layer) }
+        await source.setRefineDelayForTesting(nanoseconds: 0)
+        // Smaller than the playback decode: nothing to refine any more.
+        player.setViewportPixelSize(CGSize(width: 1000, height: 540), for: layer)
+        try await waitFor { player.refinementStateForTesting()?.inFlight == false }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertNil(player.refinementStateForTesting()?.lastSize)
+        XCTAssertGreaterThanOrEqual(player.refinementStateForTesting()?.cancelled ?? 0, 1)
+    }
+
     @MainActor
     private func waitFor(_ condition: () -> Bool, timeout: TimeInterval = 10) async throws {
         let deadline = Date().addingTimeInterval(timeout)
