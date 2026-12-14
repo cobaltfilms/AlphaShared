@@ -329,7 +329,11 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    public func load(url: URL) async {
+    /// Returns false only when a newer load or an `unload()` superseded this
+    /// one before it mounted; a file that cannot be read returns true, as
+    /// the caller then goes on exactly as it did before there was an answer.
+    @discardableResult
+    public func load(url: URL) async -> Bool {
         let request = await MainActor.run { () -> Int in
             self.loadRequest &+= 1
             return self.loadRequest
@@ -341,15 +345,15 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
             duration = try await asset.load(.duration)
         } catch {
             print("PlaybackEngine: Failed to load duration: \(error)")
-            return
+            return true
         }
 
         let linearPCMOnly = await Self.isLinearPCMAudioOnly(asset)
 
-        await MainActor.run {
+        return await MainActor.run { () -> Bool in
             // Superseded while it read the file — another load, or an unload
             // that emptied the player on purpose: this item must not land.
-            guard self.loadRequest == request else { return }
+            guard self.loadRequest == request else { return false }
             let playerItem = AVPlayerItem(asset: asset)
             self.stopReverseShuttle()
             self.isLinearPCMAudioOnly = linearPCMOnly
@@ -427,6 +431,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
                     }
                 }
             }
+            return true
         }
     }
 

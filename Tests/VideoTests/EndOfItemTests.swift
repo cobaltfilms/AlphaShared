@@ -331,7 +331,8 @@ final class EndOfItemTests: XCTestCase {
         // unload comes in the same turn, before it can mount.
         while engine.loadRequest == before { await Task.yield() }
         engine.unload()
-        await loading.value
+        let mounted = await loading.value
+        XCTAssertFalse(mounted, "it says it was superseded")
         XCTAssertEqual(engine.loadToken, engine.loadRequest, "the unload is the current one")
         XCTAssertNil(engine.playerView?.currentItem, "the superseded load did not mount")
         XCTAssertFalse(engine.isVideoLoaded)
@@ -347,8 +348,10 @@ final class EndOfItemTests: XCTestCase {
         let before = engine.loadRequest
         let older = Task { await engine.load(url: first) }
         while engine.loadRequest == before { await Task.yield() }
-        await engine.load(url: second)
-        await older.value
+        let newer = await engine.load(url: second)
+        let olderMounted = await older.value
+        XCTAssertTrue(newer)
+        XCTAssertFalse(olderMounted)
         for _ in 0..<100 where !engine.isVideoLoaded { try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertEqual(engine.duration, 1, accuracy: 0.05, "the newer load's item")
     }
