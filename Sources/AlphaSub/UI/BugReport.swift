@@ -20,6 +20,17 @@ enum ReportingApp {
     static var productID: String {
         Bundle.main.bundleIdentifier == "be.cobaltfilms.alphadcp" ? "alphadcp" : "alphasub"
     }
+
+    /// The public repository whose tracker takes this app's reports. AlphaDCP
+    /// has its own: its reports used to land in AlphaSUB's tracker, where
+    /// they outnumbered AlphaSUB's. Anything unrecognised reports to AlphaSUB.
+    static var issueRepository: String {
+        issueRepository(forBundleIdentifier: Bundle.main.bundleIdentifier)
+    }
+
+    static func issueRepository(forBundleIdentifier identifier: String?) -> String {
+        identifier == "be.cobaltfilms.alphadcp" ? "cobaltfilms/AlphaDCP" : "cobaltfilms/AlphaSub"
+    }
 }
 
 /// Collects a short report plus automatic diagnostics and lets the user send
@@ -27,8 +38,13 @@ enum ReportingApp {
 enum BugReport {
 
     static let contactEmail = "issues@alpha-sub.com"
-    /// Every feature is free, so there is one tracker and it is the public one.
-    static let newIssueURL = "https://github.com/cobaltfilms/AlphaSub/issues/new"
+    /// Every feature is free, so each app has one tracker and it is the
+    /// public one, in the app's own repository.
+    static var newIssueURL: String { newIssueURL(repository: ReportingApp.issueRepository) }
+
+    static func newIssueURL(repository: String) -> String {
+        "https://github.com/\(repository)/issues/new"
+    }
 
     /// Open the new-issue page on GitHub, pre-filled with the report.
     static func openIssue(title: String, body: String) {
