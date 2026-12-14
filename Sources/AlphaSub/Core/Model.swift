@@ -876,15 +876,27 @@ public struct TextBlock: Codable, Equatable {
 /// **The model.** An anchor is a record of one line of one imported file. It
 /// is written once, when the import is complete (`Track.sealDCPAnchors()`),
 /// and nothing changes it afterwards. It describes its line only while the
-/// line is what, where and when the file said, in the track it was imported
-/// into — and `seal` is how that is known: a digest of the track, the cue,
-/// its timing, the line's place among the cue's lines, its text, styles,
-/// colours and positions, and the cue's alignment. `Track.dcpFileAnchors(for:)`
-/// compares it. Any change to any of those — typing, a style toggled, a
-/// retiming, a line added, the cue pasted into another track — voids the
-/// anchors of the whole cue without any code having to drop them, and
-/// undoing the change makes them good again. The line's language and the
-/// cue's flags are not in it: a player draws nothing from them.
+/// line is placed and worded as the file had it — and `seal` is how that is
+/// known: a digest of exactly what places a line on the picture.
+///
+/// In the seal:
+///   * the line's place among the cue's lines (its index, and how many);
+///   * its text, with each run's style and colour, in order;
+///   * its vertical and horizontal positions (the cue's, for a line with
+///     none of its own);
+///   * the cue's alignment.
+///
+/// Not in the seal, because none of it moves a line on the screen: the
+/// track's and the cue's identity, and the cue's in and out. A track that
+/// is copied, shifted from reel time to composition time, conformed to
+/// another frame rate, or whose cues are given new identifiers is still
+/// judged from its file — at the times the cues have now. Nor the line's
+/// language or the cue's flags: a player draws nothing from them.
+///
+/// `Track.dcpFileAnchors(for:)` compares the seal. A change to anything in
+/// it — typing, a style toggled, a line moved, added or removed, the cue
+/// re-aligned — voids the anchors of the whole cue without any code having
+/// to drop them, and undoing the change makes them good again.
 ///
 /// Every number is finite and within `positionRange` / `sizeRange` /
 /// `aspectRange`: a file can say `Vposition="nan"`, and a project holding
@@ -1013,12 +1025,14 @@ extension Track {
     }
 
     /// What an anchor on line `line` of `sub` must have been sealed with to
-    /// describe it still: everything a player draws that line from, and
-    /// where it belongs — this track, this cue, its in and out, the line's
-    /// place among the cue's lines, its text, styles and colours in order,
-    /// its positions (the cue's, for a line with none of its own) and the
-    /// cue's alignment. FNV-1a over a fixed spelling, so a project saved by
-    /// one run is read the same by the next.
+    /// describe it still: what places that line on the picture and nothing
+    /// else (the list is on `DCPLineAnchor`). FNV-1a over a fixed spelling,
+    /// so a project saved by one run is read the same by the next.
+    ///
+    /// The text is spelled canonically: runs next to each other with one
+    /// style and colour are one run, an empty run is none, and characters
+    /// are composed (NFC) — two lines that compare equal, or differ only in
+    /// how one styled stretch is cut into runs, have one seal.
     func dcpSeal(of sub: Subtitle, line: Int) -> String {
         let block = sub.textBlocks[line]
         let cue = effectivePosition(for: sub)
@@ -1027,21 +1041,28 @@ extension Track {
             for byte in word.utf8 { hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
             hash = (hash ^ 0x1f) &* 0x0000_0100_0000_01b3
         }
-        feed(id.uuidString)
-        feed(sub.id.uuidString)
-        feed("\(sub.startTime.totalFrames)@\(sub.startTime.frameRate.rawValue)")
-        feed("\(sub.endTime.totalFrames)@\(sub.endTime.frameRate.rawValue)")
         feed("\(line)/\(sub.textBlocks.count)")
         feed((block.verticalPosition ?? cue.vertical).sealWord)
         feed(block.verticalPosition == nil ? "cue" : "own")
         feed((block.horizontalPosition ?? cue.horizontal).sealWord)
         feed(block.horizontalPosition == nil ? "cue" : "own")
         feed(cue.alignment.rawValue)
-        for segment in block.segments {
-            feed(segment.text)
-            feed("\(segment.style.rawValue)")
-            feed(segment.color?.hexString ?? "-")
+        var run: (text: String, style: TextStyle, color: TextColor?)?
+        func close() {
+            guard let done = run else { return }
+            feed("\(done.style.rawValue)")
+            feed(done.color?.hexString ?? "-")
+            feed(done.text.precomposedStringWithCanonicalMapping)
         }
+        for segment in block.segments where !segment.text.isEmpty {
+            if let open = run, open.style == segment.style, open.color == segment.color {
+                run?.text += segment.text
+            } else {
+                close()
+                run = (segment.text, segment.style, segment.color)
+            }
+        }
+        close()
         return String(hash, radix: 16)
     }
 
@@ -1058,11 +1079,16 @@ extension Track {
         }
     }
 
-    /// The anchors of `sub`'s lines as its DCP file wrote them, one per line —
-    /// or `nil` as soon as the cue is not what was imported into this track:
-    /// a track that is not from a DCP, a line without an anchor, or a seal
-    /// that no longer matches (see `DCPLineAnchor`). All or nothing, so a cue
-    /// is never read half from its file and half from an edit.
+    /// The anchors of `sub`'s lines as a DCP file wrote them, one per line —
+    /// or `nil` as soon as the cue is not placed and worded as it was
+    /// imported: a track that is not from a DCP, a line without an anchor,
+    /// or a seal that no longer matches (see `DCPLineAnchor`). All or
+    /// nothing, so a cue is never read half from its file and half from an
+    /// edit.
+    ///
+    /// A cue copied here from another DCP import keeps its record: it is
+    /// placed where its own file put it. (An anchor with no `fontSize` is
+    /// measured at this track's document size.)
     public func dcpFileAnchors(for sub: Subtitle) -> [DCPLineAnchor]? {
         guard isOfDCPOrigin, !sub.textBlocks.isEmpty else { return nil }
         var anchors: [DCPLineAnchor] = []
@@ -1076,9 +1102,9 @@ extension Track {
         return anchors
     }
 
-    /// Whether this track is a DCP import and every cue in it is still as
-    /// the file wrote it: the track is the file, not an edit of it. (A cue
-    /// deleted since leaves no trace here.)
+    /// Whether this track is a DCP import and every cue in it is still
+    /// placed and worded as a file wrote it. Timing and identity are not
+    /// asked about, and a cue deleted since leaves no trace here.
     public var isAsImportedFromDCP: Bool {
         isOfDCPOrigin && !subtitles.isEmpty && subtitles.allSatisfy { dcpFileAnchors(for: $0) != nil }
     }

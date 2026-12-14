@@ -24,11 +24,12 @@ import AlphaSubCore
 //     file is not read.
 //   * `checkFile` — a DCP subtitle file as it is: a package being checked, an
 //     imported track nothing has edited. Each line is placed where THE FILE
-//     puts it (`TextBlock.dcpAnchor`, kept at import). A cue that is not
-//     what its file said — edited, retimed, pasted from elsewhere, or never
-//     from a DCP — has no anchors, as a whole (`Track.dcpFileAnchors(for:)`),
-//     and is left out: silence, never a guess at where it might be.
-//     `Report.cuesWithoutFileAnchors` counts them, and
+//     puts it (`TextBlock.dcpAnchor`, kept at import), at the time the cue
+//     has now. A cue that is not placed and worded as its file had it —
+//     its text, a style or a position edited, or never from a DCP — has no
+//     anchors, as a whole (`Track.dcpFileAnchors(for:)`), and is left out:
+//     never a guess at where it might be. `Report.cuesNotJudged` lists
+//     them, the findings end with one line saying how many, and
 //     `Track.isAsImportedFromDCP` tells before asking.
 //
 // A projector does not wrap a line, so neither question wraps one.
@@ -74,12 +75,15 @@ import AlphaSubCore
 //     against at most the 64 most recent — when more than that are on screen
 //     together a closing finding says where; a cue's finding names at most
 //     three others, and the check stops after 200 cues with findings.
-//   * One thing is not a collision to move or retime: the exporters write
-//     every line of a cue that has no line positions of its own at ONE
-//     height when the cue sits at the default bottom position with three
-//     lines or more, or at a row or line-shift position. Those cues are
-//     counted (`Report.unstackedCues`) and reported once for the track, as
-//     what they are, with what avoids it.
+//   * One thing is not a collision to move or retime: lines of ONE cue that
+//     the exporter placed itself — they had no position of their own — and
+//     wrote at one height. Why is read from what the placement function
+//     returned, never assumed (`UnstackedCause`): the cue sits at a row or
+//     a line shift, or at the default bottom position, and the placement
+//     did not stack it; or the export's line height is 0. Those cues are
+//     counted (`Report.unstacked`) and reported once per cause for the
+//     track, with advice that holds for that cause. Where the placement
+//     stacks the lines there is nothing to say, and nothing is said.
 
 public enum SubtitleOverlapCheck {
 
@@ -234,16 +238,50 @@ public enum SubtitleOverlapCheck {
         /// together: from there on a cue was compared with the most recent
         /// ones only, so an overlap with an older one may be missing.
         public var crowdedAt: Timecode?
-        /// `checkFile` only: the cues that are not as their file wrote them
-        /// (edited since, or never from a DCP). Nothing is said about them:
-        /// they take no part in the check.
-        public var cuesWithoutFileAnchors = 0
-        /// `checkExport` only: 0-based positions of the cues whose lines
-        /// this export writes all at one height because it does not stack
-        /// them (see the header) — every one in the track, whatever the
-        /// limits above. They are not among `collisions` for that; a
-        /// collision of such a cue with another cue is.
-        public var unstackedCues: [Int] = []
+        /// `checkFile` only: 0-based positions of the cues that are not
+        /// placed and worded as a file wrote them (edited since, or never
+        /// from a DCP). They take no part in the check, so "no collision"
+        /// says nothing about them — a caller must say so, as
+        /// `ConformanceValidator.onScreenOverlaps(inFile:)` does.
+        public var cuesNotJudged: [Int] = []
+        public var cuesWithoutFileAnchors: Int { cuesNotJudged.count }
+        /// `checkExport` only: the cues whose lines this export writes at
+        /// one height because the exporter, placing them itself, did not
+        /// keep them apart — every one in the track, whatever the limits
+        /// above, grouped by why. They are not among `collisions` for that;
+        /// a collision of such a cue with another cue is.
+        public var unstacked: [Unstacked] = []
+        /// All of them, in track order.
+        public var unstackedCues: [Int] { unstacked.flatMap(\.cues).sorted() }
+    }
+
+    /// Why an export wrote lines of one cue at one height. Read from what
+    /// the placement function returned for that cue, not from a rule about
+    /// what it is thought to do.
+    public enum UnstackedCause: String, Equatable, CaseIterable {
+        /// The export's line height is 0: with any other, the placement
+        /// keeps these lines apart.
+        case zeroLineHeight
+        /// The cue is at a teletext row, and the placement did not stack it.
+        case row
+        /// The cue is at a line shift, and the placement did not stack it.
+        case lineShift
+        /// The cue is at the default bottom position, and the placement did
+        /// not stack it.
+        case bottom
+    }
+
+    /// The cues one cause puts at one height.
+    public struct Unstacked: Equatable {
+        public let cause: UnstackedCause
+        /// 0-based positions in the track, in order.
+        public var cues: [Int]
+        /// The fewest lines any of them has.
+        public var fewestLines: Int
+        /// True when every one of them follows the track's position, so
+        /// that changing the track's position moves them; false as soon as
+        /// one has a position of its own.
+        public var allFollowTheTrack: Bool
     }
 
     /// The limits that keep a pathological track (every cue on screen at
@@ -402,7 +440,7 @@ public enum SubtitleOverlapCheck {
         let measurer = Measurer(question: question)
         report.isEstimate = measurer.isEstimate
         if question.judgement == .file {
-            report.cuesWithoutFileAnchors = subs.filter { track.dcpFileAnchors(for: $0) == nil }.count
+            report.cuesNotJudged = subs.indices.filter { track.dcpFileAnchors(for: subs[$0]) == nil }
         }
         let starts = subs.map(\.startTime.seconds)
         let ends = subs.map(\.endTime.seconds)
@@ -436,18 +474,25 @@ public enum SubtitleOverlapCheck {
 
         func isOnScreen(_ i: Int) -> Bool { ends[i] - starts[i] > timeEpsilon && !rows[i].isEmpty }
 
-        // Lines of one cue over each other. Where that is the exporter not
-        // stacking lines it placed itself, the cue is counted — every one,
-        // before any limit — and not reported as a collision.
+        // Lines of one cue over each other. Where the exporter placed both
+        // itself and wrote them at one height, the cue is counted under the
+        // reason — every one, before any limit — and is not a collision.
         var within = [(Row, Row, Hit)?](repeating: nil, count: subs.count)
+        var unstacked: [UnstackedCause: Unstacked] = [:]
         for i in subs.indices where isOnScreen(i) && rows[i].count > 1 {
             guard let hit = firstHit(i, i) else { continue }
-            if let height = hit.0.unstackedAt, height == hit.1.unstackedAt {
-                report.unstackedCues.append(i)
-            } else {
+            guard let cause = measurer.unstackedCause(hit.0, hit.1, of: subs[i], in: track) else {
                 within[i] = hit
+                continue
             }
+            var group = unstacked[cause] ?? Unstacked(cause: cause, cues: [], fewestLines: .max,
+                                                      allFollowTheTrack: true)
+            group.cues.append(i)
+            group.fewestLines = min(group.fewestLines, rows[i].count)
+            if subs[i].useCustomPosition { group.allFollowTheTrack = false }
+            unstacked[cause] = group
         }
+        report.unstacked = UnstackedCause.allCases.compactMap { unstacked[$0] }
 
         // Sweep: in start order, against the cues still on screen. Those are
         // kept as a list in start order, so the most recent are at its end;
@@ -529,13 +574,12 @@ public enum SubtitleOverlapCheck {
         let capHeight: CGFloat
         /// Ascent to descent at the first baseline, for reporting.
         let box: CGRect
-        /// The height an export wrote this line at (`Valign` and
-        /// `Vposition`, as written) when the exporter placed it itself from
-        /// a cue position it does not stack lines at — the default bottom
-        /// position, a row, a line shift. `nil` for every other line: one
-        /// with a position of its own, one stacked from a percentage, top or
-        /// centre position, and every line of the file judgement.
-        var unstackedAt: String?
+        /// For a line the exporter placed itself — it had no position of
+        /// its own: the height it was written at (`Valign`, and `Vposition`
+        /// as a number — "-0.0" and "0.0" are one height) and the cue
+        /// position it was placed from. `nil` for a line with a position of
+        /// its own, and for every line of the file judgement.
+        var placed: (valign: String, vposition: Double, from: VerticalPosition)?
     }
 
     struct Hit { let rect: CGRect; let fraction: Double }
@@ -660,15 +704,45 @@ public enum SubtitleOverlapCheck {
                                     aspect: layout.aspectAdjust)
                 else { continue }
                 if !line.ownsPosition {
-                    switch line.cueVertical {
-                    case .percentage, .safeArea(.top), .safeArea(.center): break
-                    case .safeArea(.bottom), .row, .lineShift:
-                        row.unstackedAt = line.valign + " " + line.vposition
-                    }
+                    row.placed = (line.valign, vposition, line.cueVertical)
                 }
                 out.append(row)
             }
             return out
+        }
+
+        /// Why two colliding lines of `sub` are at one height, when the
+        /// exporter put them there itself; `nil` when it did not (a line
+        /// has its own position, or the two were written at different
+        /// heights) and when the placement did stack the cue and the stack
+        /// ran into the edge of the picture — collisions like any other.
+        ///
+        /// Nothing here knows which positions the exporters stack: the
+        /// answer is what `DCPWrittenPlacement.lines` returned for this cue,
+        /// and, when the line height is 0, what it returns with one.
+        func unstackedCause(_ a: Row, _ b: Row, of sub: Subtitle, in track: Track) -> UnstackedCause? {
+            guard let written = question.written,
+                  let first = a.placed, let second = b.placed,
+                  first.valign == second.valign, first.vposition == second.vposition
+            else { return nil }
+            if written.settings.lineHeight == 0 {
+                // The exporters' own default pitch: does the placement keep
+                // these two apart once it has one?
+                var withPitch = written.settings
+                withPitch.lineHeight = 7.0
+                let lines = DCPWrittenPlacement.lines(of: sub, in: track, settings: withPitch,
+                                                      dialect: written.dialect)
+                if a.line < lines.count, b.line < lines.count,
+                   Double(lines[a.line].vposition) != Double(lines[b.line].vposition) {
+                    return .zeroLineHeight
+                }
+            }
+            switch first.from {
+            case .row: return .row
+            case .lineShift: return .lineShift
+            case .safeArea(.bottom): return .bottom
+            case .percentage, .safeArea(.top), .safeArea(.center): return nil
+            }
         }
 
         static func align(_ word: String) -> DCPLineAnchor.Align {
@@ -724,7 +798,7 @@ public enum SubtitleOverlapCheck {
             let box = CGRect(x: minX, y: baselines[0] - face.ascent, width: w,
                              height: face.ascent + face.descent)
             return Row(line: line, valign: valign, baselines: baselines, minX: minX, maxX: minX + w,
-                       em: face.em, capHeight: face.capHeight, box: box, unstackedAt: nil)
+                       em: face.em, capHeight: face.capHeight, box: box, placed: nil)
         }
 
         /// The overlap of two rows' cap bands when it exceeds the tolerances
@@ -789,26 +863,64 @@ public enum SubtitleOverlapCheck {
             issues.append(ConformanceIssue(severity: .warning, kind: .overlapOnScreen, cueNumbers: [],
                                            title: title, detail: note, fix: fix))
         }
-        if let unstacked = unstackedIssue(report, in: track) { issues.append(unstacked) }
+        issues += unstackedIssues(report, in: track)
         return issues
     }
 
-    /// One finding for the track, however many cues it concerns: the cues
-    /// of several lines this export writes with every line at one height.
-    /// It is the exporter's placement, not something to move or retime, so
-    /// it says what avoids it.
-    static func unstackedIssue(_ report: Report, in track: Track) -> ConformanceIssue? {
-        guard let first = report.unstackedCues.first else { return nil }
-        let countText = String(report.unstackedCues.count)
-        let firstNumberText = String(first + 1)
-        let firstTimecode = track.subtitles[first].startTime.smpteString
-        let detail = String(localized: "Subtitles of several lines that this export writes with all their lines at the same height, one over the other: \(countText). First: subtitle \(firstNumberText) (\(firstTimecode)). The preview shows them stacked, the file will not be: the export does not stack the lines of a subtitle at the default bottom position when it has three lines or more, nor of one placed by row or line shift.")
+    /// One finding per cause for the track, however many cues it concerns:
+    /// the cues whose lines this export writes at one height. It is the
+    /// exporter's placement, not something to move or retime, so each says
+    /// why — as read from the placement — and what clears that cause.
+    static func unstackedIssues(_ report: Report, in track: Track) -> [ConformanceIssue] {
+        report.unstacked.compactMap { group in
+            guard let first = group.cues.first else { return nil }
+            let countText = String(group.cues.count)
+            let firstNumberText = String(first + 1)
+            let firstTimecode = track.subtitles[first].startTime.smpteString
+            let lead = String(localized: "Subtitles written with all their lines at the same height, one over the other: \(countText). First: subtitle \(firstNumberText) (\(firstTimecode)).")
+            let why: String
+            var fix: String
+            // A position given to the track reaches only the cues that
+            // follow it; the export's own layout reaches every cue.
+            let byTrackOrSettings = String(localized: "Give the track a vertical position in percent (DCP Subtitle Settings), or export with the layout taken from the export settings, which places every subtitle: both stack the lines.")
+            let bySettingsOnly = String(localized: "Export with the layout taken from the export settings, which places every subtitle and stacks its lines. A vertical position given to the track does not reach these subtitles: they have a position of their own.")
+            fix = group.allFollowTheTrack ? byTrackOrSettings : bySettingsOnly
+            switch group.cause {
+            case .zeroLineHeight:
+                why = String(localized: "The line height of this export is 0, so the lines of a subtitle are not kept apart.")
+                fix = String(localized: "Set a line height above 0 in the export settings.")
+            case .row:
+                why = String(localized: "They are placed by teletext row, and this export wrote the lines of each at one height.")
+            case .lineShift:
+                why = String(localized: "They are placed by line shift, and this export wrote the lines of each at one height.")
+            case .bottom:
+                let linesText = String(group.fewestLines)
+                why = String(localized: "They are at the default bottom position and have \(linesText) lines or more, and this export wrote the lines of each at one height.")
+            }
+            return ConformanceIssue(
+                severity: .warning, kind: .overlapOnScreen,
+                cueNumbers: group.cues.map { $0 + 1 },
+                title: String(localized: "Lines written at the same height"),
+                detail: lead + " " + why, fix: fix)
+        }
+    }
+
+    /// The closing line of a file judgement that left cues out: how many
+    /// could not be compared, and which. Information, not a fault
+    /// (`ConformanceKind.notComparedWithFile`): without it "no overlap" and
+    /// "nothing could be judged" would read the same. `nil` for a track
+    /// that is not a DCP import — it has no file to be compared with — and
+    /// when every cue was judged.
+    static func notComparedIssue(_ report: Report, in track: Track) -> ConformanceIssue? {
+        guard report.judgement == .file, track.isOfDCPOrigin, !report.cuesNotJudged.isEmpty else { return nil }
+        let countText = String(report.cuesNotJudged.count)
+        let totalText = String(track.subtitles.count)
         return ConformanceIssue(
-            severity: .warning, kind: .overlapOnScreen,
-            cueNumbers: report.unstackedCues.map { $0 + 1 },
-            title: String(localized: "Lines written at the same height"),
-            detail: detail,
-            fix: String(localized: "Give the track a vertical position in percent (DCP Subtitle Settings), or export with the layout taken from the export settings, which places every subtitle: both stack the lines."))
+            severity: .warning, kind: .notComparedWithFile,
+            cueNumbers: report.cuesNotJudged.map { $0 + 1 },
+            title: String(localized: "Not compared with the file"),
+            detail: String(localized: "\(countText) of \(totalText) subtitles could not be compared with the file's own positions: their text, style or position is not what the file had. Nothing is said about them here."),
+            fix: String(localized: "To check the file as it is, import it again and check that track. An export of this track is checked separately, when it is exported."))
     }
 
     /// One finding for the whole track, counting the cues drawn over another.
