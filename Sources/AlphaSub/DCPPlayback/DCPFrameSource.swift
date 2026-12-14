@@ -632,6 +632,7 @@ public actor DCPFrameSource {
         // generation that is no longer current.
         cache.removeAll()
         lru.removeAll()
+        refined = nil
     }
 
     /// Full reset — cancels everything and drops the cache (~2 MB per frame,
@@ -642,6 +643,99 @@ public actor DCPFrameSource {
         inFlight.removeAll()
         cache.removeAll()
         lru.removeAll()
+        refined = nil
+    }
+
+    // MARK: The parked frame at the viewer's resolution
+
+    /// The last frame refined, kept so that showing it again (a new layer, a
+    /// window moved back) does not decode it again.
+    private var refined: (index: Int, level: Int, generation: Int,
+                          info: J2KCodestreamInfo, frame: DisplayFrame)?
+
+    /// Frame `index` decoded finely enough for a viewer `viewport` device
+    /// pixels in size, or nil when the frame playback decodes is already that
+    /// fine (or finer), or the frame is not a track file's.
+    ///
+    /// For the frame a PARKED playhead shows, and only that (GitHub issue
+    /// cobaltfilms/AlphaSub#42). `reduceLevel` is chosen for real-time
+    /// playback — one wavelet level down when the decoders cannot hold the
+    /// rate at full resolution, and always for 4K — and a still frame decoded
+    /// that way is half the resolution of a Retina viewer. Nothing about
+    /// playback changes: this decodes one more frame, through the same reader
+    /// queue, decode gate and colour conversion, and keeps it out of the
+    /// playback cache.
+    public func refinedFrame(at index: Int, toCover viewport: CGSize) async throws -> DisplayFrame? {
+        guard reduceLevel > 0, let location = map.locate(index),
+              segments[location.segment].reader != nil else { return nil }
+        let generation = colorGeneration
+        if let refined, refined.index == index, refined.generation == generation,
+           refined.info.reduceLevel(toCover: viewport) == refined.level {
+            return refined.frame
+        }
+        let codestream = try await reader.request(index).value()
+        try Task.checkCancellation()
+        let info = try J2KCodestreamInfo(codestream: codestream)
+        guard let level = info.reduceLevel(toCover: viewport), level < reduceLevel else { return nil }
+
+        let decoder = self.decoder
+        let conversion = self.conversion
+        let gate = self.gate
+        let delay = refineDelayForTesting
+        // Cancelling the caller cancels the decode: a refinement waiting for a
+        // decode slot gives it up, so Play right after parking is not kept
+        // waiting by it. A decode already running finishes, as in playback.
+        let work = Task.detached(priority: .userInitiated) { () -> DisplayFrame in
+            if delay > 0 { try await Task.sleep(nanoseconds: delay) }
+            try Task.checkCancellation()
+            guard await gate.acquire() else { throw CancellationError() }
+            defer { Task { await gate.release() } }
+            try Task.checkCancellation()
+            return try conversion.displayFrame(from: try decoder.decodeToPlanar(codestream, reduce: level))
+        }
+        let frame = try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        // Converted under a treatment since replaced: not this picture.
+        guard generation == colorGeneration else { return nil }
+        refined = (index, level, generation, info, frame)
+        return frame
+    }
+
+    /// Hold every refinement this long before it takes a decode slot, so a
+    /// test can catch one in flight.
+    private var refineDelayForTesting: UInt64 = 0
+    func setRefineDelayForTesting(nanoseconds: UInt64) { refineDelayForTesting = nanoseconds }
+
+    /// Everything that turns decoded X'Y'Z' into the frame shown, captured at
+    /// one moment: playback and the parked-frame refinement both go through
+    /// it, so the two cannot disagree on the colour treatment.
+    private struct Conversion: Sendable {
+        let converter: XYZColorConverter
+        let parameters: ColorKernelParameters?
+        let target: ColorSpace
+        let managed: Bool
+
+        func displayFrame(from decoded: GrokDecoder.DecodedFrame) throws -> DisplayFrame {
+            // Favour the GPU for the colour conversion; fall back to CPU.
+            let pb: CVPixelBuffer
+            if let gpu = MetalXYZConverter.shared, let parameters,
+               let g = gpu.pixelBuffer(from: decoded, parameters: parameters,
+                                       target: target, isColorManaged: managed) {
+                pb = g
+            } else {
+                pb = try converter.pixelBuffer(from: decoded)
+            }
+            return DisplayFrame(pixelBuffer: pb,
+                                width: decoded.info.width, height: decoded.info.height)
+        }
+    }
+
+    private var conversion: Conversion {
+        Conversion(converter: converter, parameters: kernelParameters,
+                   target: treatment.target, managed: treatment.isColorManaged)
     }
 
     // MARK: Internals
@@ -651,10 +745,7 @@ public actor DCPFrameSource {
             return existing.task
         }
         let decoder = self.decoder            // Sendable struct
-        let converter = self.converter        // Sendable struct
-        let target = self.treatment.target
-        let managed = self.treatment.isColorManaged
-        let parameters = self.kernelParameters
+        let conversion = self.conversion      // Sendable struct
         let gate = self.gate                  // actor
         let reduce = self.reduceLevel
         // A track file's read is queued here, in the order frames are armed,
@@ -700,20 +791,11 @@ public actor DCPFrameSource {
             }
             let grokMs = DCPPlaybackTrace.ms(since: grokStart)
             let convertStart = DispatchTime.now().uptimeNanoseconds
-            // Favour the GPU for the colour conversion; fall back to CPU.
-            let pb: CVPixelBuffer
-            if let gpu = MetalXYZConverter.shared, let parameters,
-               let g = gpu.pixelBuffer(from: decoded, parameters: parameters,
-                                       target: target, isColorManaged: managed) {
-                pb = g
-            } else {
-                pb = try converter.pixelBuffer(from: decoded)
-            }
+            let frame = try conversion.displayFrame(from: decoded)
             DCPPlaybackTrace.shared.decoded(read: readMs, gate: gateMs, grok: grokMs,
                                             convert: DCPPlaybackTrace.ms(since: convertStart),
                                             total: DCPPlaybackTrace.ms(since: started))
-            return DisplayFrame(pixelBuffer: pb,
-                                width: decoded.info.width, height: decoded.info.height)
+            return frame
           } catch {
             DCPPlaybackTrace.shared.decodeFailed(error)
             throw error

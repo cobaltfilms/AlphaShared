@@ -438,10 +438,14 @@ public final class DCPMediaExtractor {
             monitor.map { Self.audioCacheFilename(for: composition, monitor: $0) }
                 ?? Self.discreteAudioCacheFilename(for: composition,
                                                    channelLimit: channelLimit))
-        // Scratch name carries the slug too: two monitors extracting at once
-        // (the UI lets you switch mid-extraction) must not share one raw file.
+        // A scratch file of this pass's own. The slug alone kept two monitors
+        // apart, but not two passes for the same one (a reload while the
+        // first extraction runs, or the other app): they wrote one file, and
+        // one could move the other's half-written file into the cache. The
+        // `audio…raw` shape is what the cache sweep clears after a crash.
         let discreteSlug = channelLimit.map { "discrete-\($0)ch" } ?? "discrete"
-        let rawURL = dir.appendingPathComponent("audio-\(monitor?.cacheSlug ?? discreteSlug).raw")
+        let rawURL = dir.appendingPathComponent(
+            "audio-\(monitor?.cacheSlug ?? discreteSlug)-\(UUID().uuidString.lowercased()).raw")
 
         // How many channels this pass writes. A monitor always yields two. A
         // discrete pass writes what the source has — probed from the first reel
@@ -471,8 +475,12 @@ public final class DCPMediaExtractor {
         defer { try? rawHandle?.close() }
         defer { if sink == nil { try? FileManager.default.removeItem(at: rawURL) } }
 
+        /// PCM bytes that have left so far: in the caching path, what follows
+        /// the header in the scratch file.
+        var emitted = 0
         /// One place the PCM leaves by, whichever mode this is.
         func emit(_ data: Data) {
+            emitted += data.count
             if let sink { sink(data) } else { rawHandle?.write(data) }
         }
 
@@ -497,6 +505,19 @@ public final class DCPMediaExtractor {
         onFormat?(channels,
                   Double(DCPAudioTimeline.sampleRate),
                   Double(plan.reduce(0) { $0 + $1.sampleFrames }) / Double(DCPAudioTimeline.sampleRate))
+
+        // The caching path writes the WAV itself, header first: every reel is
+        // padded or cut to exactly its planned length below, so the size of the
+        // data is known before a sample is read. The scratch file is then
+        // moved into place, where it used to be read back whole and copied
+        // behind a header — for a 75-minute 5.1 feature a second pass over
+        // 2.6 GB, between "Play this CPL" and the first sound (GitHub issue
+        // cobaltfilms/AlphaSub#6).
+        let plannedBytes = plan.reduce(0) {
+            $0 + DCPAudioTimeline.byteCount(frames: $1.sampleFrames, channels: channels)
+        }
+        rawHandle?.write(Self.wavHeader(dataBytes: plannedBytes, channels: channels,
+                                        sampleRate: 48_000, bitsPerSample: 16))
 
         /// Silence, in whole sample frames, written in blocks so a long
         /// picture-only reel does not build a multi-megabyte Data first.
@@ -592,8 +613,16 @@ public final class DCPMediaExtractor {
         try rawHandle?.close()
         rawHandle = nil
 
-        let pcm = try Data(contentsOf: rawURL, options: .mappedIfSafe)
-        try writeWAV(pcm: pcm, channels: channels, sampleRate: 48_000, bitsPerSample: 16, to: wavURL)
+        // A header that promised another length would play the wrong sound
+        // with no error: refuse it rather than cache it.
+        guard emitted == plannedBytes else {
+            throw ExtractError.failed("audio extraction wrote \(emitted) bytes, planned \(plannedBytes)")
+        }
+        // rename(2) replaces in one step: no moment without a cache file, and
+        // a second pass finishing at the same time replaces rather than fails.
+        guard rename(rawURL.path, wavURL.path) == 0 else {
+            throw ExtractError.failed("could not move the extracted sound into the cache (errno \(errno))")
+        }
         Self.pruneStaleAudioCaches(for: composition)
         // A new feature-length WAV is the moment the cache grows: hold it to
         // its limits now rather than at the next launch.
@@ -711,24 +740,46 @@ public final class DCPMediaExtractor {
         return nil
     }
 
-    private func writeWAV(pcm: Data, channels: Int, sampleRate: Int,
-                          bitsPerSample: Int, to url: URL) throws {
+    /// The largest PCM payload a plain RIFF WAV can describe: its size
+    /// fields are 32 bits and the RIFF size counts 36 bytes of header too.
+    static let plainWAVDataLimit = Int(UInt32.max) - 36
+
+    /// The header of a PCM WAV holding `dataBytes` of samples: plain RIFF (44
+    /// bytes) up to `plainWAVDataLimit`, RF64 (EBU Tech 3306, 80 bytes) past
+    /// it.
+    ///
+    /// Past 4 GiB a RIFF header can only lie. Clamped, AVFoundation read a
+    /// 5.0 GB 5.1 file as 7456 s instead of 8681 s, so sound and transport
+    /// stopped without a word at 4 GiB — past about 124 minutes of 5.1 or 93
+    /// of 7.1. RF64 carries the true sizes in a `ds64` chunk and is read at
+    /// full length.
+    static func wavHeader(dataBytes: Int, channels: Int, sampleRate: Int,
+                          bitsPerSample: Int) -> Data {
         var header = Data()
+        func append64(_ v: UInt64) { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
         func append32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
         func append16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
-        let byteRate = sampleRate * channels * bitsPerSample / 8
-        header.append(contentsOf: Array("RIFF".utf8)); append32(UInt32(36 + pcm.count))
-        header.append(contentsOf: Array("WAVE".utf8))
+        let blockAlign = channels * bitsPerSample / 8
+        let byteRate = sampleRate * blockAlign
+        let rf64 = dataBytes > plainWAVDataLimit
+        if rf64 {
+            header.append(contentsOf: Array("RF64".utf8)); append32(.max)
+            header.append(contentsOf: Array("WAVE".utf8))
+            // ds64: RIFF size (the file less 8 bytes), data size, sample
+            // frames, and an empty table.
+            header.append(contentsOf: Array("ds64".utf8)); append32(28)
+            append64(UInt64(72 + dataBytes)); append64(UInt64(dataBytes))
+            append64(UInt64(blockAlign > 0 ? dataBytes / blockAlign : 0)); append32(0)
+        } else {
+            header.append(contentsOf: Array("RIFF".utf8)); append32(UInt32(36 + dataBytes))
+            header.append(contentsOf: Array("WAVE".utf8))
+        }
         header.append(contentsOf: Array("fmt ".utf8)); append32(16)
         append16(1); append16(UInt16(channels)); append32(UInt32(sampleRate))
-        append32(UInt32(byteRate)); append16(UInt16(channels * bitsPerSample / 8))
+        append32(UInt32(byteRate)); append16(UInt16(blockAlign))
         append16(UInt16(bitsPerSample))
-        header.append(contentsOf: Array("data".utf8)); append32(UInt32(pcm.count))
-        try header.write(to: url)
-        let handle = try FileHandle(forWritingTo: url)
-        try handle.seekToEnd()
-        handle.write(pcm)
-        try handle.close()
+        header.append(contentsOf: Array("data".utf8)); append32(rf64 ? .max : UInt32(dataBytes))
+        return header
     }
 
     // MARK: Viewing proxy
