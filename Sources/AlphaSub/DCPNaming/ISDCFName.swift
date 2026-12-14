@@ -16,6 +16,14 @@ import AlphaSubCore
 /// territory, extra sub-fields): anchors on the unambiguous fields — the
 /// 8-digit date, the IOP/SMPTE standard, the OV/VF package — and pattern-
 /// matches the rest.
+///
+/// Known limits, where a name with a field missing cannot be read without
+/// guessing (pinned by `ISDCFLanguageFieldParseTests`):
+/// - a lone language field with a code outside the ISDCF registry and no
+///   territory after it (`JP-EN`) reads as territory `JP`, rating `EN`;
+/// - a lone territory-rating field whose two halves are both registry
+///   language codes (`HU-KN`: Hungarian, Kannada) reads as a language field;
+/// - a rating with no territory (`EN-FR_PG`) reads as territory `PG`.
 public struct ISDCFNameParser {
     public var title: String?
     public var contentType: String?
@@ -303,17 +311,31 @@ public struct ISDCFNameParser {
         // first. With two candidates there, the first is the language field
         // whatever its codes — an unknown code (`EN-CZ`, `JP-EN`) is kept as
         // written, never reread as a territory, which is how the registry-only
-        // test lost the real territory after it. Only a lone candidate needs
-        // telling apart, and the registry decides that: `US-PG` and `BE-AL`
-        // are a territory, `EN-FR` a language.
+        // test lost the real territory after it — unless the registry says the
+        // two were written the other way round (`BE-AL_EN-FR`: the first is no
+        // language field, the second is one). A lone candidate is told apart
+        // by the registry: `US-PG` and `BE-AL` are a territory, `EN-FR` a
+        // language. When nothing sits before the audio configuration
+        // (`…_51_EN-NL_BE_…`), the fields after it are read the same way.
         // Fields before the content type are part of the title that was
         // split on an underscore, not fields.
-        let upperBound = audioIndex.flatMap { $0 > leadingEnd ? $0 : nil } ?? remaining.count
-        let candidates = remaining.indices
-            .filter { $0 > leadingEnd && $0 < upperBound && !claimed.contains($0) }
-            .map { remaining[$0] }
+        func unclaimed(_ range: Range<Int>) -> [String] {
+            range.filter { !claimed.contains($0) }.map { remaining[$0] }
+        }
+        let start = leadingEnd + 1
+        var candidates: [String]
+        if let audioIndex, audioIndex >= start {
+            candidates = unclaimed(start..<audioIndex)
+            if candidates.isEmpty { candidates = unclaimed((audioIndex + 1)..<remaining.count) }
+        } else {
+            candidates = unclaimed(min(start, remaining.count)..<remaining.count)
+        }
 
-        if candidates.count >= 2, Self.isLanguageShaped(candidates[0]) {
+        if candidates.count >= 2, Self.languageField(candidates[0]) == nil,
+           Self.languageField(candidates[1]) != nil {
+            parsed.readLanguageField(candidates[1], strict: true)
+            parsed.readTerritoryField(candidates[0])
+        } else if candidates.count >= 2, Self.isLanguageShaped(candidates[0]) {
             parsed.readLanguageField(candidates[0], strict: false)
             parsed.readTerritoryField(candidates[1])
         } else {

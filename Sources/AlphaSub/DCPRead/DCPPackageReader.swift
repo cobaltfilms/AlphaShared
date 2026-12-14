@@ -438,9 +438,10 @@ public enum DCPPackageReader {
         // adding an English subtitle to it still exported as `IT-XX`, silently
         // contradicting the name field the operator had typed. What a package
         // calls itself is a claim to be checked, not a decision to inherit.
-        if let lang = ISDCFNameParser.parse(composition.title).subtitleLanguage,
-           !lang.isEmpty {
+        let parsedTitle = ISDCFNameParser.parse(composition.title)
+        if let lang = parsedTitle.subtitleLanguage, !lang.isEmpty {
             composition.titleLanguage = lang
+            composition.titleSubtitleLanguages = parsedTitle.subtitleLanguages
         }
         composition.metadata = parseCompositionMetadata(rootElem)
         return composition

@@ -102,7 +102,40 @@ final class ISDCFLanguageFieldParseTests: XCTestCase {
              territory: "US", rating: "13"),
         Case(middle: "EN-FR", languageField: "EN-FR", audio: "EN", subtitle: "FR", field: "FR",
              codes: ["FR"], territory: nil),
+        // Territory written before the language: the registry says so.
+        Case(middle: "BE-AL_EN-FR", languageField: "EN-FR", audio: "EN", subtitle: "FR", field: "FR",
+             codes: ["FR"], territory: "BE", rating: "AL"),
+        Case(middle: "UK-PG_EN-FR", languageField: "EN-FR", audio: "EN", subtitle: "FR", field: "FR",
+             codes: ["FR"], territory: "UK", rating: "PG"),
     ]
+
+    /// The audio configuration written before the language and territory.
+    func testFieldsAfterTheAudioConfiguration() {
+        let p = ISDCFNameParser.parse("AQuietSea_FTR_F_51_EN-NL_BE_2K_XYZ_20260726_DEMO_SMPTE_VF")
+        XCTAssertEqual(p.languageField, "EN-NL")
+        XCTAssertEqual(p.territory, "BE")
+        XCTAssertEqual(p.audioConfig, "51")
+        XCTAssertEqual(p.resolution, "2K")
+    }
+
+    /// Names with a field missing that cannot be read without guessing —
+    /// documented on `ISDCFNameParser`. Pinned so a change is deliberate.
+    func testKnownLimits() {
+        // A lone language field with codes outside the registry.
+        var p = ISDCFNameParser.parse(Self.name("JP-EN"))
+        XCTAssertNil(p.languageField)
+        XCTAssertEqual(p.territory, "JP")
+        XCTAssertEqual(p.rating, "EN")
+        // A lone territory-rating whose halves are both registry languages.
+        p = ISDCFNameParser.parse(Self.name("HU-KN"))
+        XCTAssertEqual(p.languageField, "HU-KN")
+        XCTAssertNil(p.territory)
+        // A rating with no territory.
+        p = ISDCFNameParser.parse(Self.name("EN-FR_PG"))
+        XCTAssertEqual(p.languageField, "EN-FR")
+        XCTAssertEqual(p.territory, "PG")
+        XCTAssertNil(p.rating)
+    }
 
     func testEveryForm() {
         for c in Self.cases {
@@ -182,7 +215,9 @@ final class ISDCFLanguageFieldParseTests: XCTestCase {
     /// field (the builder always writes all of them, as the convention asks)
     /// and writes its audio code and caption suffix upper-case.
     func testRoundTripThroughTheBuilder() throws {
-        let normalised = ["en-fr_FR", "EN-EN-ccap_US"]   // see the next test
+        // Rebuilt normalised (see the next test), or in the convention's
+        // order (language, then territory).
+        let normalised = ["en-fr_FR", "EN-EN-ccap_US", "BE-AL_EN-FR", "UK-PG_EN-FR"]
         for c in Self.cases where c.languageField != nil && c.territory != nil && c.field != nil
             && !normalised.contains(c.middle) {
             let name = Self.name(c.middle)
@@ -195,6 +230,7 @@ final class ISDCFLanguageFieldParseTests: XCTestCase {
     func testTheBuilderNormalisesAudioAndCaptions() throws {
         XCTAssertEqual(try rebuilt(Self.name("en-fr_FR")), Self.name("EN-fr_FR"))
         XCTAssertEqual(try rebuilt(Self.name("EN-EN-ccap_US")), Self.name("EN-EN-CCAP_US"))
+        XCTAssertEqual(try rebuilt(Self.name("BE-AL_EN-FR")), Self.name("EN-FR_BE-AL"))
     }
 
     /// The builder upper-cases the subtitle part unless told the case is
@@ -224,5 +260,19 @@ final class TitleLanguageForReadersTests: XCTestCase {
             XCTAssertEqual(c.subtitleDCNC { _ in nil }, expected, field)
             XCTAssertEqual(c.audioDCNC, "EN", field)
         }
+    }
+
+    /// The label carries every subtitle language the name claimed.
+    func testTheLabelCarriesEveryCode() {
+        let title = "AQuietSea_FTR_F_EN-FR-NL_BE_51_2K_XYZ_20260726_DEMO_SMPTE_VF"
+        var c = DCPComposition(standard: .smpte, title: title, editRateNum: 24, editRateDen: 1)
+        let parsed = ISDCFNameParser.parse(title)
+        c.titleLanguage = parsed.subtitleLanguage
+        c.titleSubtitleLanguages = parsed.subtitleLanguages
+        XCTAssertEqual(c.languageLabel { _ in nil }, "EN-FR-NL")
+        XCTAssertEqual(c.subtitleDCNC { _ in nil }, "FR")
+        // An explicit choice is labelled as chosen.
+        c.language = "FR"
+        XCTAssertEqual(c.languageLabel { _ in nil }, "EN-FR")
     }
 }
