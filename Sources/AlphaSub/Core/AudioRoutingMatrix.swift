@@ -154,6 +154,34 @@ public struct AudioRoutingMatrix: Equatable, Sendable {
         return (0..<min(count, sources)).filter { !used.contains($0) }
     }
 
+    /// Sources that reach at least one output that is not muted: what can be
+    /// heard of the programme through this routing.
+    public var heardSources: Set<Int> { Set(taps.map(\.source)) }
+
+    // MARK: Solo, for monitoring
+
+    /// This routing with only `soloed` heard: every crosspoint from any other
+    /// source is taken off, and the soloed ones keep their outputs and gains
+    /// (solo in place, as on a desk — the centre of a downmix is still heard
+    /// on both sides, at −3 dB). An empty set is the routing unchanged.
+    ///
+    /// A MONITORING transform. It is meant for what is handed to an output
+    /// while the operator listens, never for what is stored: the matrix a
+    /// destination keeps, a preset, a package and its hashes know nothing of
+    /// it. A soloed source that reaches no output is silence, not a new
+    /// connection — `heardSources` tells a caller which solos will be heard.
+    public func soloing(_ soloed: Set<Int>) -> AudioRoutingMatrix {
+        guard !soloed.isEmpty else { return self }
+        var result = self
+        for output in 0..<outputs {
+            for source in 0..<sources where !soloed.contains(source) {
+                result.gains[output * sources + source] = 0
+            }
+        }
+        result.compile()
+        return result
+    }
+
     private mutating func compile() {
         var compiled: [Tap] = []
         for output in 0..<outputs where !mutedOutputs.contains(output) {

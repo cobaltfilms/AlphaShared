@@ -81,3 +81,76 @@ final class AudioRoutingMatrixTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode(AudioRoutingMatrix.self, from: bad))
     }
 }
+
+/// Solo is a monitoring transform of the routing: what is handed to an output
+/// while listening, never what a destination keeps.
+final class AudioRoutingMatrixSoloTests: XCTestCase {
+
+    private func mix(_ matrix: AudioRoutingMatrix, _ frame: [Float]) -> [Float] {
+        var out = [Float](repeating: .nan, count: matrix.outputs)
+        frame.withUnsafeBufferPointer { s in
+            out.withUnsafeMutableBufferPointer { d in
+                matrix.apply(source: s.baseAddress!, sourceChannels: frame.count, frameCount: 1,
+                             into: d.baseAddress!)
+            }
+        }
+        return out
+    }
+
+    /// The ITU fold of a 5.1 bed: L, R at unity, C and the surrounds at −3 dB.
+    private func downmix() -> AudioRoutingMatrix {
+        var m = AudioRoutingMatrix(outputs: 2, sources: 6)
+        m.setGain(1, output: 0, source: 0)
+        m.setGain(1, output: 1, source: 1)
+        m.setGainDB(-3, output: 0, source: 2)
+        m.setGainDB(-3, output: 1, source: 2)
+        m.setGainDB(-3, output: 0, source: 4)
+        m.setGainDB(-3, output: 1, source: 5)
+        return m
+    }
+
+    func testSoloedSourcesPassAndTheOthersAreSilent() {
+        let m = AudioRoutingMatrix.direct(outputs: 6, sources: 6)
+        XCTAssertEqual(mix(m.soloing([2]), [1, 1, 1, 1, 1, 1]), [0, 0, 1, 0, 0, 0])
+        XCTAssertEqual(mix(m.soloing([0, 5]), [1, 2, 3, 4, 5, 6]), [1, 0, 0, 0, 0, 6],
+                       "several solos are heard together")
+    }
+
+    func testSoloIsInPlaceAndKeepsTheGains() {
+        let out = mix(downmix().soloing([2]), [1, 1, 1, 1, 1, 1])
+        XCTAssertEqual(out[0], 0.708, accuracy: 0.001, "the centre of a downmix stays at −3 dB on both sides")
+        XCTAssertEqual(out[1], 0.708, accuracy: 0.001)
+    }
+
+    func testNoSoloIsTheRoutingUnchanged() {
+        let m = downmix()
+        XCTAssertEqual(m.soloing([]), m)
+    }
+
+    func testSoloingNeverChangesTheMatrixItWasMadeFrom() throws {
+        let m = downmix()
+        let copy = m
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let stored = try encoder.encode(m)
+        _ = m.soloing([3])
+        XCTAssertEqual(m, copy, "the kept routing is a value, untouched")
+        XCTAssertEqual(try encoder.encode(m), stored)
+        XCTAssertEqual(m.requiredSourceChannels, 6)
+    }
+
+    func testASoloedSourceThatReachesNoOutputIsSilenceNotANewConnection() {
+        let m = downmix()
+        XCTAssertFalse(m.heardSources.contains(3), "the fold drops LFE")
+        let soloed = m.soloing([3])
+        XCTAssertEqual(mix(soloed, [1, 1, 1, 1, 1, 1]), [0, 0])
+        XCTAssertTrue(soloed.heardSources.isEmpty)
+    }
+
+    func testMutedOutputsStayMutedUnderSolo() {
+        var m = AudioRoutingMatrix.direct(outputs: 2, sources: 2)
+        m.mutedOutputs = [0]
+        XCTAssertEqual(mix(m.soloing([0, 1]), [1, 1]), [0, 1])
+        XCTAssertEqual(m.heardSources, [1])
+    }
+}

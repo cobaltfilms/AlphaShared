@@ -28,6 +28,11 @@ import AlphaSubCore
 //
 // At any other speed — shuttle, reverse, a still frame — this outputs silence
 // and the tap leaves AVPlayer's own sound alone, so JKL is still heard.
+//
+// The OUTPUT meters are taken here, on the rendered buffer, after the routing
+// and the trim: the tap's meters show the programme before routing, these
+// show what the interface was given. A solo is a routing too
+// (`AudioRoutingMatrix.soloing`), handed over with `setMatrix` like any other.
 
 public final class MultichannelMonitorOutput: @unchecked Sendable {
 
@@ -68,6 +73,15 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
     private var presentationLatency: Double = 0
     private var mixScratch: [Float]
     private var readScratch: [Float]
+    /// The largest absolute sample on each output since the meters last
+    /// took them, after the routing and the monitor trim: what left for the
+    /// interface. `outputChannels` wide, allocated once, under `lock`. A raw
+    /// buffer rather than an array: an array the main thread had copied would
+    /// be copied again on its next write here — an allocation on the render
+    /// thread.
+    private let outputPeaks: UnsafeMutablePointer<Float>
+    /// Whether anything was rendered into `outputPeaks` since they were taken.
+    private var outputPeaksWritten = false
 
     private static let maximumFrames = 8_192
 
@@ -89,16 +103,23 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
         self.matrix = fitted
         mixScratch = [Float](repeating: 0, count: Self.maximumFrames * outputChannels)
         readScratch = [Float](repeating: 0, count: Self.maximumFrames * AudioRoutingMatrix.maximumChannels)
+        outputPeaks = UnsafeMutablePointer<Float>.allocate(capacity: outputChannels)
+        outputPeaks.initialize(repeating: 0, count: outputChannels)
         presentationLatency = AudioOutputDevices.presentationLatency(of: device)
+        // Every stored property is set by now, so a throw here still runs
+        // `deinit`, which disposes of a half-opened unit and the peaks.
         try open()
     }
 
     deinit {
+        // The unit first: once it is disposed no render can still be
+        // writing into the peaks.
         if let unit {
             AudioOutputUnitStop(unit)
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
         }
+        outputPeaks.deallocate()
     }
 
     // MARK: Settings, from any thread
@@ -132,6 +153,52 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
         lock.withLock {
             self.timebase = timebase
             nextRead = .min
+        }
+    }
+
+    // MARK: Output meters, from the main thread
+
+    /// The largest absolute sample on each of the interface's outputs since
+    /// the last call — after the routing, any solo in it, and the monitor
+    /// trim: what was handed to the interface — and starts again from
+    /// silence. `peaks` is made `outputChannels` wide. Returns false when
+    /// nothing was played since (paused, shuttle, muted, or a rate the output
+    /// was not opened at), so a meter can fall rather than read a level.
+    ///
+    /// For a display timer: it takes the render thread's lock for a copy of
+    /// a few floats, as the settings above do.
+    @discardableResult
+    public func takeOutputPeaks(into peaks: inout [Float]) -> Bool {
+        if peaks.count != outputChannels {
+            peaks = [Float](repeating: 0, count: outputChannels)
+        }
+        let width = outputChannels
+        // The buffer is made unique before the lock is taken, so no copy of
+        // it is ever made while the render thread waits.
+        return peaks.withUnsafeMutableBufferPointer { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return false }
+            lock.lock()
+            defer { lock.unlock() }
+            base.update(from: outputPeaks, count: width)
+            outputPeaks.update(repeating: 0, count: width)
+            let written = outputPeaksWritten
+            outputPeaksWritten = false
+            return written
+        }
+    }
+
+    /// Raises `peaks[c]` to the largest absolute sample of channel `c` in
+    /// `frames` interleaved frames `channels` wide. Real-time safe.
+    static func accumulatePeaks(of samples: UnsafePointer<Float>, channels: Int, frames: Int,
+                                into peaks: UnsafeMutablePointer<Float>) {
+        guard channels > 0, frames > 0 else { return }
+        var s = samples
+        for _ in 0..<frames {
+            for channel in 0..<channels {
+                let a = abs(s[channel])
+                if a > peaks[channel] { peaks[channel] = a }
+            }
+            s += channels
         }
     }
 
@@ -262,6 +329,10 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
             matrix.apply(source: readBase, sourceChannels: channels, frameCount: count,
                          into: out, masterGain: masterGain)
         }
+        // Metered after everything that changes what is heard, and on the
+        // buffer itself: the output meters read what the interface was given.
+        Self.accumulatePeaks(of: out, channels: width, frames: count, into: outputPeaks)
+        outputPeaksWritten = true
     }
 }
 
