@@ -338,6 +338,21 @@ final class EndOfItemTests: XCTestCase {
         XCTAssertFalse(engine.isVideoLoaded)
     }
 
+    /// A number reserved at the call: an unload asked after it, even before
+    /// the load has started, supersedes it.
+    @MainActor
+    func testAReservedLoadIsSupersededByAnUnloadAskedAfterIt() async throws {
+        let engine = PlaybackEngine()
+        engine.localOutputMuted = true
+        let url = try makeWAV(seconds: 2)
+        let request = engine.reserveLoad()
+        let loading = Task { await engine.load(url: url, reserved: request) }
+        engine.unload()
+        let mounted = await loading.value
+        XCTAssertFalse(mounted)
+        XCTAssertNil(engine.playerView?.currentItem)
+    }
+
     /// A newer load supersedes an older one still reading.
     @MainActor
     func testANewerLoadWins() async throws {

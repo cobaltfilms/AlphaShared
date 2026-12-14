@@ -334,10 +334,23 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     /// the caller then goes on exactly as it did before there was an answer.
     @discardableResult
     public func load(url: URL) async -> Bool {
-        let request = await MainActor.run { () -> Int in
-            self.loadRequest &+= 1
-            return self.loadRequest
-        }
+        let request = await MainActor.run { reserveLoad() }
+        return await load(url: url, reserved: request)
+    }
+
+    /// Takes the next load number now, on the main thread, at the moment the
+    /// host decides to load — so that an `unload()` or another load asked
+    /// after this point is numbered after it, which `load(url:)` cannot
+    /// promise: an async call starts after a hop, and its number is taken
+    /// then. Pass the number to `load(url:reserved:)`.
+    public func reserveLoad() -> Int {
+        loadRequest &+= 1
+        return loadRequest
+    }
+
+    /// `load(url:)` under a number taken with `reserveLoad()`.
+    @discardableResult
+    public func load(url: URL, reserved request: Int) async -> Bool {
         let asset = AVAsset(url: url)
 
         let duration: CMTime
