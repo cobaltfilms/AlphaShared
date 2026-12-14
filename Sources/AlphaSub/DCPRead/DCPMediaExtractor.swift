@@ -35,8 +35,10 @@ public final class DCPMediaExtractor {
         }
     }
 
-    private var process: Process?
-    private var cancelled = false
+    /// The running tool and the cancel flag, under one lock: `cancel()`
+    /// comes from another thread.
+    let running = RunningProcess()
+    private var cancelled: Bool { running.wasCancelled }
     /// Test hook: run against a specific ffmpeg binary (e.g. the bundled
     /// minimal build) instead of FFTool's resolution order.
     public var ffmpegOverride: String?
@@ -375,8 +377,12 @@ public final class DCPMediaExtractor {
     /// needs the samples, not a copy of them kept on disk.
     ///
     /// `onFormat` is called once, before any audio, with the channel count and
-    /// sample rate the chunks will arrive at. `chunk` is called on the calling
-    /// thread with whole frames only; the buffer is valid for the call.
+    /// sample rate the chunks will arrive at. `chunk` gets whole frames only,
+    /// in timeline order and one call at a time, but not on the calling
+    /// thread: decoded sound comes from the thread draining ffmpeg's stdout
+    /// (silence for a reel without sound from the calling thread, between
+    /// two decodes). All calls have returned when this returns. The buffer is
+    /// valid for the call.
     public func streamDiscreteAudio(
         composition: DCPComposition,
         onFormat: @escaping (_ channels: Int, _ sampleRate: Double, _ duration: Double) -> Void,
@@ -688,7 +694,10 @@ public final class DCPMediaExtractor {
     /// Decrypts a SMPTE 429-6 encrypted sound MXF to a plaintext WAV using
     /// the bundled asdcp-unwrap (2 s for a feature-length track — it's a
     /// straight AES pass, no transcode).
-    private func decryptSoundMXF(at path: String, key: Data, to output: URL) throws {
+    func decryptSoundMXF(at path: String, key: Data, to output: URL) throws {
+        // A cancelled or failed run leaves part of the plaintext behind.
+        var succeeded = false
+        defer { if !succeeded { try? FileManager.default.removeItem(at: output) } }
         guard let unwrap = resolvedAsdcpUnwrap else {
             throw ExtractError.failed(String(localized: "The sound track is encrypted but the bundled asdcp-unwrap tool is missing."))
         }
@@ -702,11 +711,10 @@ public final class DCPMediaExtractor {
         let err = Pipe()
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = err
-        process = proc
-        try proc.run()
+        try start(proc)
         let errorOutput = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        process = nil
+        running.finished(proc)
         if cancelled { throw ExtractError.cancelled }
         guard proc.terminationStatus == 0,
               FileManager.default.fileExists(atPath: output.path) else {
@@ -714,6 +722,7 @@ public final class DCPMediaExtractor {
                 .split(separator: "\n").suffix(3).joined(separator: "\n") ?? ""
             throw ExtractError.failed(String(localized: "Decrypting the sound track failed. \(tail)"))
         }
+        succeeded = true
     }
 
     /// Offset of the first byte AFTER the RIFF `data` chunk header — i.e.
@@ -856,12 +865,22 @@ public final class DCPMediaExtractor {
     // MARK: Process plumbing
 
     public func cancel() {
-        cancelled = true
-        if let process, process.isRunning { process.terminate() }
+        running.cancel()
     }
 
-    private func runStreaming(ffmpeg: String, args: [String],
-                              onStdout: @escaping (Data) -> Void) throws {
+    /// Launches `proc` unless a cancel came first, and ends it at once if one
+    /// lands while it is being launched.
+    private func start(_ proc: Process) throws {
+        do { try running.start(proc) } catch is CancellationError { throw ExtractError.cancelled }
+    }
+
+    /// Runs a tool and hands its stdout to `onStdout` as it comes: every byte
+    /// once, in order, from one thread at a time, and all of it before this
+    /// returns — the callers keep plain state in the closure. stdout is read
+    /// by a `PipeDrain`, stderr here to its end; both are read while the tool
+    /// runs, so neither pipe can fill and stop it.
+    func runStreaming(ffmpeg: String, args: [String],
+                      onStdout: @escaping (Data) -> Void) throws {
         if cancelled { throw ExtractError.cancelled }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: ffmpeg)
@@ -870,17 +889,16 @@ public final class DCPMediaExtractor {
         let err = Pipe()
         proc.standardOutput = out
         proc.standardError = err
-        out.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if !chunk.isEmpty { onStdout(chunk) }
-        }
-        process = proc
-        try proc.run()
+        try start(proc)
+        let stdout = PipeDrain(out.fileHandleForReading, onChunk: onStdout)
         let stderrData = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        out.fileHandleForReading.readabilityHandler = nil
-        if let rest = try? out.fileHandleForReading.readToEnd() { onStdout(rest) }
-        process = nil
+        running.finished(proc)
+        // Not a readabilityHandler cleared here and the rest read with
+        // readToEnd(): clearing it does not wait for a call already running,
+        // and the rest then reached onStdout on this thread while the last
+        // chunk still was on the handler's.
+        stdout.wait()
         if cancelled { throw ExtractError.cancelled }
         guard proc.terminationStatus == 0 else {
             let tail = String(data: stderrData, encoding: .utf8)?

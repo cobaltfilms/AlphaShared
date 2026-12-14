@@ -186,6 +186,10 @@ public struct J2KEncoder: Sendable {
         process.standardInput = input
         process.standardError = errors
         process.standardOutput = FileHandle.nullDevice
+        // A grk_compress that dies before reading the frame must turn the
+        // write into EPIPE (handled below), not SIGPIPE, which would end the
+        // app. This descriptor only.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
         try process.run()
 
