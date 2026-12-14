@@ -27,6 +27,9 @@ public enum ConformanceKind: String, Equatable, CaseIterable {
     case frameRateMismatch
     case emptyCues
     case styleNotCarried
+    /// Two subtitles on screen together, their text in the same place
+    /// (`SubtitleOverlapCheck`). DCP formats only.
+    case overlapOnScreen
 
     /// Whether `ConformanceValidator.applyFixes(_:to:)` can try to resolve
     /// issues of this kind automatically.
@@ -37,7 +40,7 @@ public enum ConformanceKind: String, Equatable, CaseIterable {
         case .readingSpeedTooHigh, .gapTooSmall, .overlap,
              .zeroHourStart, .stlUnrepresentable, .stlTextFieldOverflow,
              .unsupportedFrameRate, .frameRateMismatch, .emptyCues,
-             .styleNotCarried:
+             .styleNotCarried, .overlapOnScreen:
             return false
         }
     }
@@ -59,6 +62,7 @@ public enum ConformanceKind: String, Equatable, CaseIterable {
         case .frameRateMismatch:   return String(localized: "Frame rate mismatch")
         case .emptyCues:            return String(localized: "Empty cue")
         case .styleNotCarried:      return String(localized: "Styling not carried")
+        case .overlapOnScreen:      return String(localized: "Overlap on screen")
         }
     }
 
@@ -79,6 +83,7 @@ public enum ConformanceKind: String, Equatable, CaseIterable {
         case .frameRateMismatch:   return "speedometer"
         case .emptyCues:            return "text.bubble"
         case .styleNotCarried:      return "italic"
+        case .overlapOnScreen:      return "rectangle.on.rectangle"
         }
     }
 }
@@ -199,6 +204,9 @@ public enum ConformanceValidator {
         if let frIssue = frameRateIssue(formatID: formatID, track: track, options: options) {
             issues.insert(frIssue, at: 0)
         }
+        if let overlap = onScreenOverlapSummary(track: track, formatID: formatID, options: options) {
+            issues.append(overlap)
+        }
         // Track-vs-video mismatch is a whole-document warning that applies to
         // every format; surface it after the format allow-list error so the
         // blocker (if any) stays on top.
@@ -216,6 +224,27 @@ public enum ConformanceValidator {
             }
         }
         return issues
+    }
+
+    /// Subtitles drawn over each other on screen, for a DCP — the formats
+    /// whose every line carries its own position, and the only ones whose
+    /// layout (`DCPLineLayout`) this package draws the way a projector does.
+    /// A warning: text over text can be deliberate (a forced translation over
+    /// dialogue). GitHub issue cobaltfilms/AlphaSub#13.
+    private static func onScreenOverlapIssues(track: Track, formatID: FormatID,
+                                              options: ExportOptions?) -> [ConformanceIssue] {
+        guard formatID == .dcp_smpte || formatID == .dcp_interop else { return [] }
+        let found = SubtitleOverlapCheck.collisions(
+            in: track, layout: .dcp(track: track, options: options))
+        return SubtitleOverlapCheck.perCueIssues(found, in: track)
+    }
+
+    private static func onScreenOverlapSummary(track: Track, formatID: FormatID,
+                                               options: ExportOptions?) -> ConformanceIssue? {
+        guard formatID == .dcp_smpte || formatID == .dcp_interop else { return nil }
+        let found = SubtitleOverlapCheck.collisions(
+            in: track, layout: .dcp(track: track, options: options))
+        return SubtitleOverlapCheck.summaryIssue(found, in: track)
     }
 
     /// 1-based numbers of the cues whose styling the DaVinci Resolve TTML
@@ -351,6 +380,11 @@ public enum ConformanceValidator {
                 }
                 issues.sort(by: perCueOrder)
             }
+        }
+        let overlaps = onScreenOverlapIssues(track: track, formatID: formatID, options: options)
+        if !overlaps.isEmpty {
+            issues += overlaps
+            issues.sort(by: perCueOrder)
         }
         // Whole-document frame-rate mismatch warning, shown alongside the
         // per-cue rows so the panel surfaces it without a separate section.
