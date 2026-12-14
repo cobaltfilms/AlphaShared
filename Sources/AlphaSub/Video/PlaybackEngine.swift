@@ -417,6 +417,38 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Empties the transport: no item, nothing to play or hear, the clock at
+    /// zero. For a host whose next media cannot be loaded (nothing to play, a
+    /// missing key), so the previous media is not left playable under it.
+    /// Additive: nothing in the engine calls it, and `load(url:)` works after
+    /// it as after any other item.
+    public func unload() {
+        pause()
+        stopReverseShuttle()
+        statusObservation?.invalidate()
+        statusObservation = nil
+        durationObservation?.invalidate()
+        durationObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        presentationSizeObservation?.invalidate()
+        presentationSizeObservation = nil
+        // An end or a seek still reported by the item going away is not ours.
+        loadToken &+= 1
+        endedAt = nil
+        seekTarget = nil
+        if let observer = endObserver { NotificationCenter.default.removeObserver(observer) }
+        endObserver = nil
+        audioTapInstalled = false
+        player.replaceCurrentItem(with: nil)
+        monitorOutput?.setTimebase(nil)
+        isVideoLoaded = false
+        displaySize = .zero
+        duration = 0
+        rate = 1.0
+        updateTime(time: 0)
+    }
+
     /// Schedules an audio-mix rebuild to happen once playback is idle. Rebuilds
     /// are coalesced and deferred so they never block a play/pause/shuttle command.
     /// Every reason the item might need a processing tap, in one place — the

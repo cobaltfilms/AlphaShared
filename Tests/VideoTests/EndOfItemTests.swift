@@ -268,6 +268,23 @@ final class EndOfItemTests: XCTestCase {
         XCTAssertNil(engine.endedAt)
     }
 
+    // MARK: Unload
+
+    @MainActor
+    func testUnloadLeavesNothingToPlayAndALoadWorksAfterIt() async throws {
+        let engine = try await loadedEngine(try makeWAV(seconds: 2))
+        try await settle(engine, at: 1)
+        engine.play()
+        engine.unload()
+        XCTAssertNil(engine.playerView?.currentItem)
+        XCTAssertFalse(engine.isVideoLoaded)
+        XCTAssertEqual(engine.direction, .paused)
+        XCTAssertEqual(engine.duration, 0)
+        XCTAssertEqual(engine.currentTime, 0)
+        _ = try await loadedEngine(try makeWAV(seconds: 1, name: "next.wav"), engine: engine)
+        XCTAssertEqual(engine.duration, 1, accuracy: 0.01)
+    }
+
     // MARK: Pure rules
 
     func testOnlyTheEndIsShownAsTheLastFrame() {
