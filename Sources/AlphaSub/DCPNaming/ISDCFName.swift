@@ -38,8 +38,24 @@ public struct ISDCFNameParser {
     /// CPL's `ScreenAspectRatio` (which is the container). Its counterpart is
     /// ST 429-16's `MainPictureActiveAspectRatio`.
     public var imageAspectRatio: Int?
+    /// The language field exactly as written (`EN-FR`, `EN-EN-CCAP`,
+    /// `GSW-FR-IT`, `EN-FR+NL`), or nil when the name has none.
+    public var languageField: String?
+    /// The audio code, as written (`EN`; `XX` = no dialogue).
     public var audioLanguage: String?
+    /// The subtitle part of the language field, as written and without the
+    /// caption suffix: `FR`, `fr`, `XX`, `FR-NL`, `FR+NL`.
+    ///
+    /// Case is kept: by the convention an upper-case code is rendered by the
+    /// projection system and a lower-case one is burned into the picture, so
+    /// `fr` and `FR` are different claims.
     public var subtitleLanguage: String?
+    /// Each subtitle code of the field in order, as written (`["FR", "nl"]`
+    /// for `EN-FR+nl`; `["XX"]` for none).
+    public var subtitleLanguages: [String] = []
+    /// The caption suffix closing the language field — `CCAP`, `OCAP` or
+    /// `OPNCAP` — as written, or nil.
+    public var captions: String?
     public var territory: String?
     public var rating: String?
     public var audioConfig: String?
@@ -94,6 +110,67 @@ public struct ISDCFNameParser {
         if let r = take({ isDigits($0) }) { frameRate = Int(r) }
     }
 
+    /// The suffixes ISDCF writes at the end of the language field, after a
+    /// hyphen: `CCAP` (closed captions), `OCAP` / `OPNCAP` (open captions).
+    /// Source: ISDCF Digital Cinema Naming Convention, "Open and Closed
+    /// Captions". Sign language (`SL`), `HI` and `VI` are not here: the
+    /// convention puts them in the audio field (`51-VI-SL`), and `SL` in a
+    /// language field is the code for Slovenian.
+    public static let captionSuffixes = ["CCAP", "OCAP", "OPNCAP"]
+
+    /// Reads `field` as a DCNC language field, or nil when it is not one.
+    ///
+    /// The forms the convention allows:
+    ///
+    ///     Audio-Subtitle[-Subtitle2][-CCAP|-OCAP|-OPNCAP]
+    ///
+    /// where Audio is a language code or `XX` (no dialogue), each Subtitle is
+    /// a language code or a `+`-joined list of them, and the whole subtitle
+    /// part may instead be `XX` (no subtitles). Every code must be a code of
+    /// the ISDCF language registry (`ISDCFLanguageTable`, obsolete codes
+    /// included), so a territory-rating field such as `US-PG` or `BE-AL` is
+    /// not mistaken for a language field — which is what the old "two 2–4
+    /// letter halves" test did, losing the territory whenever the language
+    /// field was absent or in another form.
+    static func languageField(_ field: String)
+        -> (audio: String, subtitle: String, subtitleCodes: [String], captions: String?)? {
+        var parts = field.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+
+        var captions: String?
+        if parts.count >= 3, let last = parts.last,
+           captionSuffixes.contains(last.uppercased()) {
+            captions = last
+            parts.removeLast()
+        }
+        // Audio, then one or two subtitle positions.
+        guard (2...3).contains(parts.count) else { return nil }
+
+        func isNone(_ code: String) -> Bool {
+            code.uppercased() == ISDCFLanguageTable.noLanguageDCNC
+        }
+        func isLanguage(_ code: String) -> Bool {
+            code.allSatisfy { $0.isASCII && $0.isLetter } && ISDCFLanguageTable.isDCNCTag(code)
+        }
+
+        let audio = parts[0]
+        guard isNone(audio) || isLanguage(audio) else { return nil }
+
+        let subtitleParts = Array(parts.dropFirst())
+        var codes: [String] = []
+        if subtitleParts.count == 1, isNone(subtitleParts[0]) {
+            codes = [subtitleParts[0]]
+        } else {
+            for position in subtitleParts {
+                let joined = position.split(separator: "+", omittingEmptySubsequences: false)
+                    .map(String.init)
+                guard joined.allSatisfy(isLanguage) else { return nil }
+                codes += joined
+            }
+        }
+        return (audio, subtitleParts.joined(separator: "-"), codes, captions)
+    }
+
     public static func parse(_ name: String) -> ISDCFNameParser {
         var parsed = ISDCFNameParser()
         let fields = name.split(separator: "_").map(String.init)
@@ -146,13 +223,13 @@ public struct ISDCFNameParser {
                 parsed.aspect = upper
                 let parts = upper.split(separator: "-")
                 if parts.count == 2 { parsed.imageAspectRatio = Int(parts[1]) }
-            } else if parsed.audioLanguage == nil, field.contains("-"),
-                      field.split(separator: "-").count == 2,
-                      field.split(separator: "-").allSatisfy({ (2...4).contains($0.count) }),
-                      field.rangeOfCharacter(from: .decimalDigits) == nil {
-                let parts = field.split(separator: "-")
-                parsed.audioLanguage = String(parts[0]).uppercased()
-                parsed.subtitleLanguage = String(parts[1]).uppercased()
+            } else if parsed.audioLanguage == nil,
+                      let language = Self.languageField(field) {
+                parsed.languageField = field
+                parsed.audioLanguage = language.audio
+                parsed.subtitleLanguage = language.subtitle
+                parsed.subtitleLanguages = language.subtitleCodes
+                parsed.captions = language.captions
             } else if parsed.audioConfig == nil,
                       ISDCFNameBuilder.audioConfigs.contains(where: { $0.code == upper })
                         || ["51", "71", "20", "10", "MOS"].contains(head) {
@@ -205,7 +282,20 @@ public struct ISDCFNameBuilder {
     public var aspectRatio: String = ""
     /// Audio-language–SubtitleLanguage, e.g. "EN-FR".
     public var audioLanguage: String = "XX"
+    /// The subtitle part: one code, or several as the convention writes them
+    /// (`FR-NL`, `FR+NL`). Upper-cased on build unless `preservesSubtitleCase`.
     public var subtitleLanguage: String = "XX"
+    /// Keep `subtitleLanguage` as written instead of upper-casing it.
+    ///
+    /// By the convention a lower-case subtitle code means the subtitles are
+    /// burned into the picture (`EN-fr`). Off by default, so a code typed in
+    /// lower case by habit still names a projector-rendered subtitle as it
+    /// always did; set it when the value comes from a parsed name
+    /// (`ISDCFNameParser.subtitleLanguage`) whose case is meaningful.
+    public var preservesSubtitleCase = false
+    /// Caption suffix closing the language field — `CCAP`, `OCAP` or
+    /// `OPNCAP` (`ISDCFNameParser.captionSuffixes`); empty = none.
+    public var captions: String = ""
     public var territory: String = "INT"
     /// Local rating appended to the territory ("BE-12"); empty = none.
     public var rating: String = ""
@@ -504,7 +594,9 @@ public struct ISDCFNameBuilder {
             ? aspect.uppercased()
             : (aspect.contains("-") ? aspect.uppercased()
                : "\(aspect.uppercased())-\(ratioDigits)")
-        let lang = "\(audioLanguage.uppercased())-\(subtitleLanguage.uppercased())"
+        var lang = "\(audioLanguage.uppercased())-"
+            + (preservesSubtitleCase ? subtitleLanguage : subtitleLanguage.uppercased())
+        if !captions.isEmpty { lang += "-\(captions.uppercased())" }
         let territoryField = rating.isEmpty
             ? territory.uppercased()
             : "\(territory.uppercased())-\(rating)"
