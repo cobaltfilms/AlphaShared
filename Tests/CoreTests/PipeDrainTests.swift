@@ -56,7 +56,11 @@ final class PipeDrainTests: XCTestCase {
         XCTAssertEqual(received, total)
         guard measured else { throw XCTSkip("task_info failed during the stream") }
         let grownMB = Double(peak > before ? peak - before : 0) / 1_048_576
-        XCTAssertLessThan(grownMB, 64,
+        // A drain that keeps what it reads grows by the whole stream, about
+        // 1030 MB here; one that does not, by about 1 MB, 5 under Thread
+        // Sanitizer and 360 under Address Sanitizer, whose own bookkeeping
+        // grows with every allocation. The bound sits between the two.
+        XCTAssertLessThan(grownMB, 512,
                           "the drain held \(Int(grownMB)) MB while 1024 MB went through it")
     }
 

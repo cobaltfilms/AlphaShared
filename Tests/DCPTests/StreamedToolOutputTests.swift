@@ -218,10 +218,19 @@ final class StreamedToolOutputTests: XCTestCase {
     /// after the launch, so a cancel landing in that window was lost: the
     /// tool ran to its end and only then was `cancelled` thrown. Cancels
     /// here come from another thread 0 to 2 ms after the call, which walks
-    /// across the launch; the tool would take 3 s.
+    /// across the launch. The tool counts in shell builtins (no child that
+    /// could outlive it on the pipes) and leaves a marker if it gets to the
+    /// end, so what is checked is the outcome, not a time.
     func testACancelDuringTheLaunchIsNeverLost() throws {
-        var slow = 0
+        let marker = scratch.appendingPathComponent("ran-to-the-end")
+        let script = """
+            i=0
+            while [ $i -lt 300000 ]; do i=$((i+1)); done
+            echo done > "$0"
+            """
+        var completed = 0
         for i in 0..<40 {
+            try? FileManager.default.removeItem(at: marker)
             let extractor = DCPMediaExtractor()
             let go = DispatchSemaphore(value: 0)
             DispatchQueue.global(qos: .userInitiated).async {
@@ -229,20 +238,106 @@ final class StreamedToolOutputTests: XCTestCase {
                 usleep(useconds_t(i * 50))
                 extractor.cancel()
             }
-            let started = Date()
-            let outcome = returns(within: 20) { () throws -> Void in
+            let outcome = returns(within: 60) { () throws -> Void in
                 go.signal()
-                try extractor.runStreaming(ffmpeg: "/bin/sleep", args: ["3"]) { _ in }
+                try extractor.runStreaming(ffmpeg: "/bin/sh", args: ["-c", script, marker.path]) { _ in }
             }
-            let elapsed = Date().timeIntervalSince(started)
             XCTAssertThrowsError(try XCTUnwrap(outcome, "runStreaming did not return").get()) {
                 guard case DCPMediaExtractor.ExtractError.cancelled = $0 else {
                     return XCTFail("expected cancelled, got \($0)")
                 }
             }
-            if elapsed > 1.5 { slow += 1 }
+            if FileManager.default.fileExists(atPath: marker.path) { completed += 1 }
+            XCTAssertFalse(extractor.running.holdsProcess)
         }
-        XCTAssertEqual(slow, 0, "the cancel was lost and the tool ran to its end in \(slow)/40 runs")
+        XCTAssertEqual(completed, 0, "the cancel was lost and the tool ran to its end in \(completed)/40 runs")
+    }
+
+    /// The finished tool is let go of whatever the ending — success, failure
+    /// or cancel — so its pipes and arguments do not live as long as the
+    /// extractor.
+    func testTheToolIsReleasedOnceItHasExited() throws {
+        let succeeded = DCPMediaExtractor()
+        try succeeded.runStreaming(ffmpeg: "/bin/cat", args: [payload.path]) { _ in }
+        XCTAssertFalse(succeeded.running.holdsProcess, "kept after success")
+
+        let failed = DCPMediaExtractor()
+        XCTAssertThrowsError(try failed.runStreaming(ffmpeg: "/bin/sh", args: ["-c", "exit 3"]) { _ in })
+        XCTAssertFalse(failed.running.holdsProcess, "kept after a failure")
+
+        let cancelled = DCPMediaExtractor()
+        XCTAssertThrowsError(try cancelled.runStreaming(ffmpeg: "/bin/cat", args: ["/dev/zero"]) { _ in
+            cancelled.cancel()
+        })
+        XCTAssertFalse(cancelled.running.holdsProcess, "kept after a cancel")
+    }
+
+    // MARK: - Sound decryption (asdcp-unwrap)
+
+    /// A fake asdcp-unwrap that writes part of the plaintext to its last
+    /// argument, then does `rest`.
+    private func unwrapTool(_ rest: String) throws -> String {
+        let tool = scratch.appendingPathComponent("asdcp-unwrap-\(UUID().uuidString)")
+        try """
+            #!/bin/sh
+            for last; do :; done
+            printf 'RIFF partial plaintext' > "$last"
+            \(rest)
+            """.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        return tool.path
+    }
+
+    private func decryptedLeftovers() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: scratch.path)) ?? [])
+            .filter { $0.hasPrefix("decrypt-") }
+    }
+
+    func testAFailedOrCancelledDecryptLeavesNoPlaintext() throws {
+        let key = Data(repeating: 0x42, count: 16)
+        let mxf = payload.path
+
+        let failing = DCPMediaExtractor()
+        failing.asdcpUnwrapOverride = try unwrapTool("echo 'bad key' >&2; exit 1")
+        XCTAssertThrowsError(try failing.decryptSoundMXF(
+            at: mxf, key: key, to: scratch.appendingPathComponent("decrypt-a.wav")))
+        XCTAssertEqual(decryptedLeftovers(), [], "a failed decrypt left plaintext behind")
+        XCTAssertFalse(failing.running.holdsProcess)
+
+        let stopped = DCPMediaExtractor()
+        stopped.asdcpUnwrapOverride = try unwrapTool("exec sleep 30")
+        let output = scratch.appendingPathComponent("decrypt-b.wav")
+        DispatchQueue.global().async {
+            // Once the tool has started writing.
+            while !FileManager.default.fileExists(atPath: output.path) { usleep(1000) }
+            stopped.cancel()
+        }
+        let outcome = returns(within: 20) { try stopped.decryptSoundMXF(at: mxf, key: key, to: output) }
+        XCTAssertThrowsError(try XCTUnwrap(outcome, "the cancel did not stop asdcp-unwrap").get()) {
+            guard case DCPMediaExtractor.ExtractError.cancelled = $0 else {
+                return XCTFail("expected cancelled, got \($0)")
+            }
+        }
+        XCTAssertEqual(decryptedLeftovers(), [], "a cancelled decrypt left plaintext behind")
+        XCTAssertFalse(stopped.running.holdsProcess)
+
+        let working = DCPMediaExtractor()
+        working.asdcpUnwrapOverride = try unwrapTool("exit 0")
+        try working.decryptSoundMXF(at: mxf, key: key, to: scratch.appendingPathComponent("decrypt-c.wav"))
+        XCTAssertEqual(decryptedLeftovers(), ["decrypt-c.wav"], "a successful decrypt is the caller's to remove")
+        XCTAssertFalse(working.running.holdsProcess)
+    }
+
+    /// A process that died mid-decrypt leaves its file; the cache sweep at
+    /// the next launch is what removes it, and its pattern has to match.
+    func testTheCacheSweepTakesADecryptLeftByACrash() throws {
+        let root = scratch.appendingPathComponent("cache", isDirectory: true)
+        let folder = root.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let leftover = folder.appendingPathComponent("decrypt-\(UUID().uuidString.lowercased()).wav")
+        try Data("RIFF partial plaintext".utf8).write(to: leftover)
+        DCPMediaExtractor.sweepCache(now: Date().addingTimeInterval(2 * 86_400), root: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
     }
 
     // MARK: - RoutedSourcePrep (ffmpeg conversion, stderr only)

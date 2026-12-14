@@ -37,7 +37,7 @@ public final class DCPMediaExtractor {
 
     /// The running tool and the cancel flag, under one lock: `cancel()`
     /// comes from another thread.
-    private let running = RunningProcess()
+    let running = RunningProcess()
     private var cancelled: Bool { running.wasCancelled }
     /// Test hook: run against a specific ffmpeg binary (e.g. the bundled
     /// minimal build) instead of FFTool's resolution order.
@@ -665,7 +665,10 @@ public final class DCPMediaExtractor {
     /// Decrypts a SMPTE 429-6 encrypted sound MXF to a plaintext WAV using
     /// the bundled asdcp-unwrap (2 s for a feature-length track — it's a
     /// straight AES pass, no transcode).
-    private func decryptSoundMXF(at path: String, key: Data, to output: URL) throws {
+    func decryptSoundMXF(at path: String, key: Data, to output: URL) throws {
+        // A cancelled or failed run leaves part of the plaintext behind.
+        var succeeded = false
+        defer { if !succeeded { try? FileManager.default.removeItem(at: output) } }
         guard let unwrap = resolvedAsdcpUnwrap else {
             throw ExtractError.failed(String(localized: "The sound track is encrypted but the bundled asdcp-unwrap tool is missing."))
         }
@@ -682,6 +685,7 @@ public final class DCPMediaExtractor {
         try start(proc)
         let errorOutput = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
+        running.finished(proc)
         if cancelled { throw ExtractError.cancelled }
         guard proc.terminationStatus == 0,
               FileManager.default.fileExists(atPath: output.path) else {
@@ -689,6 +693,7 @@ public final class DCPMediaExtractor {
                 .split(separator: "\n").suffix(3).joined(separator: "\n") ?? ""
             throw ExtractError.failed(String(localized: "Decrypting the sound track failed. \(tail)"))
         }
+        succeeded = true
     }
 
     /// Offset of the first byte AFTER the RIFF `data` chunk header — i.e.
@@ -837,6 +842,7 @@ public final class DCPMediaExtractor {
         let stdout = PipeDrain(out.fileHandleForReading, onChunk: onStdout)
         let stderrData = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
+        running.finished(proc)
         // Not a readabilityHandler cleared here and the rest read with
         // readToEnd(): clearing it does not wait for a call already running,
         // and the rest then reached onStdout on this thread while the last
