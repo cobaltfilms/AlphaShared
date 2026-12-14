@@ -471,8 +471,12 @@ public final class DCPMediaExtractor {
         defer { try? rawHandle?.close() }
         defer { if sink == nil { try? FileManager.default.removeItem(at: rawURL) } }
 
+        /// PCM bytes that have left so far: in the caching path, what follows
+        /// the header in the scratch file.
+        var emitted = 0
         /// One place the PCM leaves by, whichever mode this is.
         func emit(_ data: Data) {
+            emitted += data.count
             if let sink { sink(data) } else { rawHandle?.write(data) }
         }
 
@@ -497,6 +501,19 @@ public final class DCPMediaExtractor {
         onFormat?(channels,
                   Double(DCPAudioTimeline.sampleRate),
                   Double(plan.reduce(0) { $0 + $1.sampleFrames }) / Double(DCPAudioTimeline.sampleRate))
+
+        // The caching path writes the WAV itself, header first: every reel is
+        // padded or cut to exactly its planned length below, so the size of the
+        // data is known before a sample is read. The scratch file is then
+        // moved into place, where it used to be read back whole and copied
+        // behind a header — for a 75-minute 5.1 feature a second pass over
+        // 2.6 GB, between "Play this CPL" and the first sound (GitHub issue
+        // cobaltfilms/AlphaSub#6).
+        let plannedBytes = plan.reduce(0) {
+            $0 + DCPAudioTimeline.byteCount(frames: $1.sampleFrames, channels: channels)
+        }
+        rawHandle?.write(Self.wavHeader(dataBytes: plannedBytes, channels: channels,
+                                        sampleRate: 48_000, bitsPerSample: 16))
 
         /// Silence, in whole sample frames, written in blocks so a long
         /// picture-only reel does not build a multi-megabyte Data first.
@@ -592,8 +609,13 @@ public final class DCPMediaExtractor {
         try rawHandle?.close()
         rawHandle = nil
 
-        let pcm = try Data(contentsOf: rawURL, options: .mappedIfSafe)
-        try writeWAV(pcm: pcm, channels: channels, sampleRate: 48_000, bitsPerSample: 16, to: wavURL)
+        // A header that promised another length would play the wrong sound
+        // with no error: refuse it rather than cache it.
+        guard emitted == plannedBytes else {
+            throw ExtractError.failed("audio extraction wrote \(emitted) bytes, planned \(plannedBytes)")
+        }
+        try? FileManager.default.removeItem(at: wavURL)
+        try FileManager.default.moveItem(at: rawURL, to: wavURL)
         Self.pruneStaleAudioCaches(for: composition)
         // A new feature-length WAV is the moment the cache grows: hold it to
         // its limits now rather than at the next launch.
@@ -711,24 +733,23 @@ public final class DCPMediaExtractor {
         return nil
     }
 
-    private func writeWAV(pcm: Data, channels: Int, sampleRate: Int,
-                          bitsPerSample: Int, to url: URL) throws {
+    /// The 44-byte RIFF header of a PCM WAV holding `dataBytes` of samples.
+    /// Sizes past 4 GB are clamped rather than trapped on: a RIFF size field
+    /// is 32 bits, and readers of such files go by the data that is there.
+    static func wavHeader(dataBytes: Int, channels: Int, sampleRate: Int,
+                          bitsPerSample: Int) -> Data {
         var header = Data()
         func append32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
         func append16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { header.append(contentsOf: $0) } }
         let byteRate = sampleRate * channels * bitsPerSample / 8
-        header.append(contentsOf: Array("RIFF".utf8)); append32(UInt32(36 + pcm.count))
+        header.append(contentsOf: Array("RIFF".utf8)); append32(UInt32(clamping: 36 + dataBytes))
         header.append(contentsOf: Array("WAVE".utf8))
         header.append(contentsOf: Array("fmt ".utf8)); append32(16)
         append16(1); append16(UInt16(channels)); append32(UInt32(sampleRate))
         append32(UInt32(byteRate)); append16(UInt16(channels * bitsPerSample / 8))
         append16(UInt16(bitsPerSample))
-        header.append(contentsOf: Array("data".utf8)); append32(UInt32(pcm.count))
-        try header.write(to: url)
-        let handle = try FileHandle(forWritingTo: url)
-        try handle.seekToEnd()
-        handle.write(pcm)
-        try handle.close()
+        header.append(contentsOf: Array("data".utf8)); append32(UInt32(clamping: dataBytes))
+        return header
     }
 
     // MARK: Viewing proxy
