@@ -147,6 +147,7 @@ final class DCPDisplayLoop: @unchecked Sendable {
                 layer.controlTimebase = nil
             }
             self.layers.removeAll { $0 === layer }
+            self.viewports[ObjectIdentifier(layer)] = nil
         }
     }
 
@@ -286,6 +287,9 @@ final class DCPDisplayLoop: @unchecked Sendable {
                 self.counters.recordPresented()
                 if playing { trace.presented(lag: now - frame) }
                 self.presentation.notePresented(frame)
+                // Parked: once the playhead has settled, show this frame again
+                // at the viewer's resolution. Playing, nothing changes.
+                if playing { self.parkedFrame = nil } else { self.scheduleRefinement(of: frame) }
                 // Announce the picture AFTER it has been handed to the layers,
                 // so a consumer that redraws in response (the subtitle
                 // overlay) is never ahead of the frame it belongs to.
@@ -359,6 +363,84 @@ final class DCPDisplayLoop: @unchecked Sendable {
             }
         }
     }
+
+    // MARK: Parked frame at the viewer's resolution (runs on `queue`)
+    //
+    // Playback decodes at the source's `reduceLevel`, chosen for real time: one
+    // wavelet level down when the decoders cannot hold the rate at full
+    // resolution, and always for 4K. That is the right trade while the picture
+    // moves, and the wrong one for the frame an operator stops on to look at:
+    // on a Retina viewer it is half the screen's resolution (GitHub issue
+    // cobaltfilms/AlphaSub#42). So when the playhead has stayed on a frame for
+    // `refineSettle`, that frame is decoded again at the level the viewer's
+    // device pixels need, and put on the layers in place of the playback one.
+    //
+    // Only then: nothing here runs while playing, and a scrub or a step that
+    // moves on before the settle time cancels it. The frame observers (SDI,
+    // scopes) and the presentation observer are not called again: the frame
+    // is the same one, already reported.
+
+    /// Each output layer's size in device pixels, as its host reports it.
+    private var viewports: [ObjectIdentifier: CGSize] = [:]
+    /// Bumped by every scheduled refinement, so only the latest lands.
+    private var refineToken = 0
+    /// The frame shown while parked, nil while playing.
+    private var parkedFrame: Int?
+    /// How long the playhead stays on a frame before it is refined: longer
+    /// than the gap between two steps of a held arrow key or a scrub's moves.
+    static let refineSettle: TimeInterval = 0.15
+    /// The size of the last refined frame put on the layers. Test hook.
+    private(set) var lastRefinedSize: CGSize?
+
+    func setViewport(_ size: CGSize, for layer: AVSampleBufferDisplayLayer) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let key = ObjectIdentifier(layer)
+            guard self.viewports[key] != size else { return }
+            self.viewports[key] = size
+            // A window made larger, or moved to a Retina screen, over a
+            // parked frame: refine it for the new size.
+            if let parked = self.parkedFrame { self.scheduleRefinement(of: parked) }
+        }
+    }
+
+    /// The largest viewer: the frame is decoded once for all of them.
+    private var largestViewport: CGSize {
+        viewports.values.reduce(.zero) {
+            CGSize(width: max($0.width, $1.width), height: max($0.height, $1.height))
+        }
+    }
+
+    /// True while `frame` is on screen with the clock parked on it.
+    private func isParked(on frame: Int) -> Bool {
+        let (t, playing) = clockSource()
+        return !playing && timedThrough == nil && !layers.isEmpty
+            && presentation.isCurrent(frame)
+            && clock.frameIndex(at: min(max(0, t), clock.duration)) == frame
+    }
+
+    private func scheduleRefinement(of frame: Int) {
+        parkedFrame = frame
+        refineToken &+= 1
+        let token = refineToken
+        let viewport = largestViewport
+        guard viewport.width > 0, viewport.height > 0 else { return }
+        queue.asyncAfter(deadline: .now() + Self.refineSettle) { [weak self] in
+            guard let self, self.refineToken == token, self.isParked(on: frame) else { return }
+            let source = self.source
+            Task { [weak self] in
+                guard let refined = try? await source.refinedFrame(at: frame, toCover: viewport) else { return }
+                self?.queue.async {
+                    guard let self, self.refineToken == token, self.isParked(on: frame) else { return }
+                    self.enqueueToLayers(refined.pixelBuffer, timedAt: nil)
+                    self.lastRefinedSize = CGSize(width: refined.width, height: refined.height)
+                }
+            }
+        }
+    }
+
+    /// Reads `lastRefinedSize` on the loop's queue. Test hook.
+    func refinedSizeForTesting() -> CGSize? { queue.sync { lastRefinedSize } }
 
     // MARK: Hand-off
 

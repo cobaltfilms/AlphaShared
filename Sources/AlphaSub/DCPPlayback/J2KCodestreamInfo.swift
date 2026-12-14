@@ -137,4 +137,33 @@ public struct J2KCodestreamInfo: Sendable, Equatable {
         if width >= 3600 { return 1 }
         return sustainsFullResolution ? 0 : 1
     }
+
+    /// The coarsest reduce level that still gives a viewer `viewport` device
+    /// pixels wide and high at least one decoded pixel per pixel of screen,
+    /// once the picture is aspect-fitted into it.
+    ///
+    /// For the frame a parked playhead shows (GitHub issue
+    /// cobaltfilms/AlphaSub#42): playback may decode one level
+    /// down to keep real time, but a still frame on a Retina viewer twice the
+    /// width of that decode is visibly soft. 0 when the viewer is as large as
+    /// the picture or larger; nil for an empty viewport.
+    public func reduceLevel(toCover viewport: CGSize) -> Int? {
+        guard viewport.width >= 1, viewport.height >= 1, width > 0, height > 0 else { return nil }
+        let scale = min(Double(viewport.width) / Double(width),
+                        Double(viewport.height) / Double(height))
+        guard scale < 1 else { return 0 }
+        // Rounded down, so a picture that lands a fraction of a pixel short
+        // of a level is not sent a level coarser than the screen.
+        let shown = (w: (Double(width) * scale).rounded(.down),
+                     h: (Double(height) * scale).rounded(.down))
+        var level = 0
+        // Grok accepts at most the codestream's decomposition levels; five
+        // is what DCI streams carry at 2K (six at 4K).
+        while level < 5 {
+            let next = reduced(by: level + 1)
+            guard Double(next.width) >= shown.w, Double(next.height) >= shown.h else { break }
+            level += 1
+        }
+        return level
+    }
 }

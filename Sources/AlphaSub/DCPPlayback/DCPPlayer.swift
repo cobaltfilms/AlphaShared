@@ -106,6 +106,20 @@ public final class DCPPlayer: ObservableObject {
         loop?.removeLayer(layer)
     }
 
+    /// The size of `layer`'s viewer in device pixels (points × the screen's
+    /// backing scale factor), from its host whenever it changes.
+    ///
+    /// A parked frame is shown again decoded at the resolution this needs
+    /// when playback decodes below it (GitHub issue cobaltfilms/AlphaSub#42);
+    /// playback itself is not affected. A host that never calls this gets
+    /// exactly the playback decode, as before.
+    public func setViewportPixelSize(_ size: CGSize, for layer: AVSampleBufferDisplayLayer) {
+        loop?.setViewport(size, for: layer)
+    }
+
+    /// The size of the last parked frame refined for the viewer. Test hook.
+    func refinedSizeForTesting() -> CGSize? { loop?.refinedSizeForTesting() }
+
     /// Attaches a per-frame observer under `key`, replacing any previous one
     /// with that key. Nil detaches. Called on the display queue with the
     /// display-resolution buffer.

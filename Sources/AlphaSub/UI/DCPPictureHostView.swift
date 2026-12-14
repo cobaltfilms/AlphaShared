@@ -41,6 +41,14 @@ public struct DCPPictureHostView: NSViewRepresentable {
         let layer = player.addLayer()
         context.coordinator.layer = layer
         view.host(layer: layer, background: viewerGuides.background.nsColor)
+        // The viewer's size in device pixels, so a parked frame can be shown
+        // at the resolution of the screen it is on (GitHub issue
+        // cobaltfilms/AlphaSub#42).
+        let player = self.player
+        view.onBackingSizeChange = { [weak player, weak layer] size in
+            guard let player, let layer else { return }
+            player.setViewportPixelSize(size, for: layer)
+        }
         return view
     }
 
@@ -64,6 +72,10 @@ public struct DCPPictureHostView: NSViewRepresentable {
 /// A layer-backed view that keeps the sample-buffer display layer sized to it.
 public final class DCPPictureNSView: NSView {
     private weak var sampleLayer: AVSampleBufferDisplayLayer?
+    /// Called with the view's size in device pixels whenever it changes:
+    /// a resize, or a move to a screen of another backing scale factor.
+    var onBackingSizeChange: (@MainActor (CGSize) -> Void)?
+    private var reportedBackingSize: CGSize = .zero
 
     func host(layer: AVSampleBufferDisplayLayer, background: NSColor = .black) {
         wantsLayer = true
@@ -86,5 +98,24 @@ public final class DCPPictureNSView: NSView {
     public override func layout() {
         super.layout()
         sampleLayer?.frame = bounds
+        reportBackingSize()
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        reportBackingSize()
+    }
+
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        reportBackingSize()
+    }
+
+    private func reportBackingSize() {
+        guard window != nil else { return }
+        let size = convertToBacking(bounds).size
+        guard size != reportedBackingSize else { return }
+        reportedBackingSize = size
+        onBackingSizeChange?(size)
     }
 }

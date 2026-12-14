@@ -632,6 +632,7 @@ public actor DCPFrameSource {
         // generation that is no longer current.
         cache.removeAll()
         lru.removeAll()
+        refined = nil
     }
 
     /// Full reset — cancels everything and drops the cache (~2 MB per frame,
@@ -642,6 +643,66 @@ public actor DCPFrameSource {
         inFlight.removeAll()
         cache.removeAll()
         lru.removeAll()
+        refined = nil
+    }
+
+    // MARK: The parked frame at the viewer's resolution
+
+    /// The last frame refined, kept so that showing it again (a new layer, a
+    /// window moved back) does not decode it again.
+    private var refined: (index: Int, level: Int, generation: Int,
+                          info: J2KCodestreamInfo, frame: DisplayFrame)?
+
+    /// Frame `index` decoded finely enough for a viewer `viewport` device
+    /// pixels in size, or nil when the frame playback decodes is already that
+    /// fine (or finer), or the frame is not a track file's.
+    ///
+    /// For the frame a PARKED playhead shows, and only that (GitHub issue
+    /// cobaltfilms/AlphaSub#42). `reduceLevel` is chosen for real-time
+    /// playback — one wavelet level down when the decoders cannot hold the
+    /// rate at full resolution, and always for 4K — and a still frame decoded
+    /// that way is half the resolution of a Retina viewer. Nothing about
+    /// playback changes: this decodes one more frame, through the same reader
+    /// queue, decode gate and colour conversion, and keeps it out of the
+    /// playback cache.
+    public func refinedFrame(at index: Int, toCover viewport: CGSize) async throws -> DisplayFrame? {
+        guard reduceLevel > 0, let location = map.locate(index),
+              segments[location.segment].reader != nil else { return nil }
+        let generation = colorGeneration
+        if let refined, refined.index == index, refined.generation == generation,
+           refined.info.reduceLevel(toCover: viewport) == refined.level {
+            return refined.frame
+        }
+        let codestream = try await reader.request(index).value()
+        try Task.checkCancellation()
+        let info = try J2KCodestreamInfo(codestream: codestream)
+        guard let level = info.reduceLevel(toCover: viewport), level < reduceLevel else { return nil }
+
+        let decoder = self.decoder
+        let converter = self.converter
+        let target = self.treatment.target
+        let managed = self.treatment.isColorManaged
+        let parameters = self.kernelParameters
+        let gate = self.gate
+        let frame = try await Task.detached(priority: .userInitiated) { () -> DisplayFrame in
+            guard await gate.acquire() else { throw CancellationError() }
+            defer { Task { await gate.release() } }
+            try Task.checkCancellation()
+            let decoded = try decoder.decodeToPlanar(codestream, reduce: level)
+            let pb: CVPixelBuffer
+            if let gpu = MetalXYZConverter.shared, let parameters,
+               let g = gpu.pixelBuffer(from: decoded, parameters: parameters,
+                                       target: target, isColorManaged: managed) {
+                pb = g
+            } else {
+                pb = try converter.pixelBuffer(from: decoded)
+            }
+            return DisplayFrame(pixelBuffer: pb, width: decoded.info.width, height: decoded.info.height)
+        }.value
+        // Converted under a treatment since replaced: not this picture.
+        guard generation == colorGeneration else { return nil }
+        refined = (index, level, generation, info, frame)
+        return frame
     }
 
     // MARK: Internals
