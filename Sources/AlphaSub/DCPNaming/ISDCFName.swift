@@ -16,6 +16,19 @@ import AlphaSubCore
 /// territory, extra sub-fields): anchors on the unambiguous fields — the
 /// 8-digit date, the IOP/SMPTE standard, the OV/VF package — and pattern-
 /// matches the rest.
+///
+/// Known limits, where a name with a field missing cannot be read without
+/// guessing (pinned by `ISDCFLanguageFieldParseTests`):
+/// - a lone language field with a code outside the ISDCF registry and no
+///   territory after it (`JP-EN`) reads as territory `JP`, rating `EN`;
+/// - a lone territory-rating field whose two halves are both registry
+///   language codes (`HU-KN`: Hungarian, Kannada) reads as a language field;
+/// - a rating with no territory (`EN-FR_PG`) reads as territory `PG`;
+/// - a language field with an unknown code followed by a territory-rating
+///   made of two language codes (`EN-CZ_BE-NL`) is swapped: language
+///   `BE-NL`, territory `EN`, rating `CZ`. Not swapping when the first
+///   field's first code is a known language would misread `BE-AL_EN-FR` and
+///   `UK-PG_EN-FR` instead (Belarusian and Ukrainian are registry codes).
 public struct ISDCFNameParser {
     public var title: String?
     public var contentType: String?
@@ -38,8 +51,28 @@ public struct ISDCFNameParser {
     /// CPL's `ScreenAspectRatio` (which is the container). Its counterpart is
     /// ST 429-16's `MainPictureActiveAspectRatio`.
     public var imageAspectRatio: Int?
+    /// The language field exactly as written (`EN-FR`, `en-fr`, `EN-EN-CCAP`,
+    /// `GSW-FR-IT`, `EN-FR+NL`), or nil when the name has none.
+    public var languageField: String?
+    /// The audio code, upper-cased (`EN`; `XX` = no dialogue).
     public var audioLanguage: String?
+    /// The first subtitle code, upper-cased — `FR` for `EN-FR`, `EN-fr` and
+    /// `EN-FR-NL`; `XX` for none. One code in one case, for anything that
+    /// compares it. Every code is in `subtitleLanguages`; the part as written
+    /// (case and separators kept) is `subtitleField`.
     public var subtitleLanguage: String?
+    /// Each subtitle code of the field in order, upper-cased (`["FR", "NL"]`
+    /// for `EN-FR+nl`; `["XX"]` for none).
+    public var subtitleLanguages: [String] = []
+    /// The subtitle part of the language field as written, without the
+    /// caption suffix: `FR`, `fr`, `XX`, `FR-NL`, `FR+nl`. For writing the name
+    /// back (`ISDCFNameBuilder.subtitleLanguage` with `preservesSubtitleCase`),
+    /// not for comparing: by the convention an upper-case code is rendered by
+    /// the projection system and a lower-case one is burned into the picture.
+    public var subtitleField: String?
+    /// The caption suffix closing the language field — `CCAP`, `OCAP` or
+    /// `OPNCAP` — upper-cased, or nil.
+    public var captions: String?
     public var territory: String?
     public var rating: String?
     public var audioConfig: String?
@@ -94,6 +127,118 @@ public struct ISDCFNameParser {
         if let r = take({ isDigits($0) }) { frameRate = Int(r) }
     }
 
+    /// The suffixes ISDCF writes at the end of the language field, after a
+    /// hyphen: `CCAP` (closed captions), `OCAP` / `OPNCAP` (open captions).
+    /// Source: ISDCF Digital Cinema Naming Convention, "Open and Closed
+    /// Captions". Sign language (`SL`), `HI` and `VI` are not here: the
+    /// convention puts them in the audio field (`51-VI-SL`), and `SL` in a
+    /// language field is the code for Slovenian.
+    public static let captionSuffixes = ["CCAP", "OCAP", "OPNCAP"]
+
+    /// Reads `field` as a DCNC language field, or nil when it is not one.
+    ///
+    /// The forms the convention allows:
+    ///
+    ///     Audio-Subtitle[-Subtitle2][-CCAP|-OCAP|-OPNCAP]
+    ///
+    /// where Audio is a language code or `XX` (no dialogue), each Subtitle is
+    /// a language code or a `+`-joined list of them, and the whole subtitle
+    /// part may instead be `XX` (no subtitles). Every code must be a code of
+    /// the ISDCF language registry (`ISDCFLanguageTable`, obsolete codes
+    /// included), so a territory-rating field such as `US-PG` or `BE-AL` is
+    /// not mistaken for a language field — which is what the old "two 2–4
+    /// letter halves" test did, losing the territory whenever the language
+    /// field was absent or in another form.
+    static func languageField(_ field: String)
+        -> (audio: String, subtitle: String, subtitleCodes: [String], captions: String?)? {
+        var parts = field.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+
+        var captions: String?
+        if parts.count >= 3, let last = parts.last,
+           captionSuffixes.contains(last.uppercased()) {
+            captions = last
+            parts.removeLast()
+        }
+        // Audio, then one or two subtitle positions.
+        guard (2...3).contains(parts.count) else { return nil }
+
+        func isNone(_ code: String) -> Bool {
+            code.uppercased() == ISDCFLanguageTable.noLanguageDCNC
+        }
+        func isLanguage(_ code: String) -> Bool {
+            code.allSatisfy { $0.isASCII && $0.isLetter } && ISDCFLanguageTable.isDCNCTag(code)
+        }
+
+        let audio = parts[0]
+        guard isNone(audio) || isLanguage(audio) else { return nil }
+
+        let subtitleParts = Array(parts.dropFirst())
+        var codes: [String] = []
+        if subtitleParts.count == 1, isNone(subtitleParts[0]) {
+            codes = [subtitleParts[0]]
+        } else {
+            for position in subtitleParts {
+                let joined = position.split(separator: "+", omittingEmptySubsequences: false)
+                    .map(String.init)
+                guard joined.allSatisfy(isLanguage) else { return nil }
+                codes += joined
+            }
+        }
+        return (audio, subtitleParts.joined(separator: "-"), codes, captions)
+    }
+
+    /// Letters, hyphens and `+` only, with no empty part: what any language
+    /// field looks like, known codes or not.
+    static func isLanguageShaped(_ field: String) -> Bool {
+        let parts = field.split(separator: "-", omittingEmptySubsequences: false)
+        return parts.count >= 2 && parts.allSatisfy { part in
+            !part.isEmpty && part.split(separator: "+", omittingEmptySubsequences: false)
+                .allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isLetter } }
+        }
+    }
+
+    /// Fills the language properties from `field`. `strict` = it passed
+    /// `languageField(_:)`; otherwise it is read as written, codes unknown to
+    /// the registry included.
+    private mutating func readLanguageField(_ field: String, strict: Bool) {
+        var parts = field.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        guard let audio = parts.first else { return }
+        parts.removeFirst()
+        if let last = parts.last, Self.captionSuffixes.contains(last.uppercased()),
+           strict ? parts.count >= 2 : true {
+            captions = last.uppercased()
+            parts.removeLast()
+        }
+        languageField = field
+        audioLanguage = audio.uppercased()
+        let subtitlePart = parts.joined(separator: "-")
+        subtitleField = subtitlePart.isEmpty ? nil : subtitlePart
+        subtitleLanguages = parts
+            .flatMap { $0.split(separator: "+").map { String($0).uppercased() } }
+        subtitleLanguage = subtitleLanguages.first
+    }
+
+    /// Territory and rating from `field` (`BE`, `US-PG`, `FR-` while typing).
+    private mutating func readTerritoryField(_ field: String) {
+        let head = field.split(separator: "-").first.map(String.init)?.uppercased() ?? ""
+        guard (2...3).contains(head.count), head.allSatisfy(\.isLetter) else { return }
+        territory = head
+        // `contains("-")` is not the same question as "there is a
+        // rating after the dash". split omits empty subsequences, so a
+        // half-typed "FR-" splits to ["FR"] and indexing [1] traps —
+        // which is exactly what backspacing a rating produces, and it
+        // crashed the app: this parser runs on every keystroke to
+        // label the CPL tabs, so the name is malformed most of the
+        // time the operator is typing it.
+        let ratingPart = field.split(separator: "-", maxSplits: 1,
+                                     omittingEmptySubsequences: false)
+            .dropFirst().first
+        if let ratingPart, !ratingPart.isEmpty {
+            rating = String(ratingPart)
+        }
+    }
+
     public static func parse(_ name: String) -> ISDCFNameParser {
         var parsed = ISDCFNameParser()
         let fields = name.split(separator: "_").map(String.init)
@@ -129,7 +274,12 @@ public struct ISDCFNameParser {
                 + Array(remaining.suffix(from: min(dateIndex + 2, remaining.count)))
         }
 
-        for field in remaining {
+        // First the fields that say what they are whatever their place:
+        // content type, aspect, audio configuration, resolution.
+        var claimed = Set<Int>()
+        var leadingEnd = -1        // the content type or aspect field, whichever is later
+        var audioIndex: Int?
+        for (index, field) in remaining.enumerated() {
             let upper = field.uppercased()
             let head = field.split(separator: "-").first.map(String.init)?.uppercased() ?? upper
 
@@ -137,6 +287,7 @@ public struct ISDCFNameParser {
                ISDCFNameBuilder.contentTypes.contains(where: { $0.code == head }) {
                 parsed.contentType = head
                 parsed.readContentTypeModifiers(field)
+                leadingEnd = max(leadingEnd, index)
             } else if parsed.aspect == nil,
                       ISDCFNameBuilder.isValidAspectField(field) {
                 // The convention's own grammar rather than a length guess: a
@@ -146,34 +297,58 @@ public struct ISDCFNameParser {
                 parsed.aspect = upper
                 let parts = upper.split(separator: "-")
                 if parts.count == 2 { parsed.imageAspectRatio = Int(parts[1]) }
-            } else if parsed.audioLanguage == nil, field.contains("-"),
-                      field.split(separator: "-").count == 2,
-                      field.split(separator: "-").allSatisfy({ (2...4).contains($0.count) }),
-                      field.rangeOfCharacter(from: .decimalDigits) == nil {
-                let parts = field.split(separator: "-")
-                parsed.audioLanguage = String(parts[0]).uppercased()
-                parsed.subtitleLanguage = String(parts[1]).uppercased()
+                leadingEnd = max(leadingEnd, index)
             } else if parsed.audioConfig == nil,
                       ISDCFNameBuilder.audioConfigs.contains(where: { $0.code == upper })
                         || ["51", "71", "20", "10", "MOS"].contains(head) {
                 parsed.audioConfig = upper
+                audioIndex = index
             } else if parsed.resolution == nil, ["2K", "4K"].contains(upper) {
                 parsed.resolution = upper
-            } else if parsed.territory == nil, (2...3).contains(head.count),
-                      head.allSatisfy(\.isLetter) {
-                parsed.territory = head
-                // `contains("-")` is not the same question as "there is a
-                // rating after the dash". split omits empty subsequences, so a
-                // half-typed "FR-" splits to ["FR"] and indexing [1] traps —
-                // which is exactly what backspacing a rating produces, and it
-                // crashed the app: this parser runs on every keystroke to
-                // label the CPL tabs, so the name is malformed most of the
-                // time the operator is typing it.
-                let ratingPart = field.split(separator: "-", maxSplits: 1,
-                                             omittingEmptySubsequences: false)
-                    .dropFirst().first
-                if let ratingPart, !ratingPart.isEmpty {
-                    parsed.rating = String(ratingPart)
+            } else {
+                continue
+            }
+            claimed.insert(index)
+        }
+
+        // Then language and territory, by POSITION: the convention puts them
+        // between the aspect field and the audio configuration, language
+        // first. With two candidates there, the first is the language field
+        // whatever its codes — an unknown code (`EN-CZ`, `JP-EN`) is kept as
+        // written, never reread as a territory, which is how the registry-only
+        // test lost the real territory after it — unless the registry says the
+        // two were written the other way round (`BE-AL_EN-FR`: the first is no
+        // language field, the second is one). A lone candidate is told apart
+        // by the registry: `US-PG` and `BE-AL` are a territory, `EN-FR` a
+        // language. When nothing sits before the audio configuration
+        // (`…_51_EN-NL_BE_…`), the fields after it are read the same way.
+        // Fields before the content type are part of the title that was
+        // split on an underscore, not fields.
+        func unclaimed(_ range: Range<Int>) -> [String] {
+            range.filter { !claimed.contains($0) }.map { remaining[$0] }
+        }
+        let start = leadingEnd + 1
+        var candidates: [String]
+        if let audioIndex, audioIndex >= start {
+            candidates = unclaimed(start..<audioIndex)
+            if candidates.isEmpty { candidates = unclaimed((audioIndex + 1)..<remaining.count) }
+        } else {
+            candidates = unclaimed(min(start, remaining.count)..<remaining.count)
+        }
+
+        if candidates.count >= 2, Self.languageField(candidates[0]) == nil,
+           Self.languageField(candidates[1]) != nil {
+            parsed.readLanguageField(candidates[1], strict: true)
+            parsed.readTerritoryField(candidates[0])
+        } else if candidates.count >= 2, Self.isLanguageShaped(candidates[0]) {
+            parsed.readLanguageField(candidates[0], strict: false)
+            parsed.readTerritoryField(candidates[1])
+        } else {
+            for field in candidates {
+                if parsed.languageField == nil, Self.languageField(field) != nil {
+                    parsed.readLanguageField(field, strict: true)
+                } else if parsed.territory == nil {
+                    parsed.readTerritoryField(field)
                 }
             }
         }
@@ -205,7 +380,30 @@ public struct ISDCFNameBuilder {
     public var aspectRatio: String = ""
     /// Audio-language–SubtitleLanguage, e.g. "EN-FR".
     public var audioLanguage: String = "XX"
+    /// The subtitle part: one code, or several as the convention writes them
+    /// (`FR-NL`, `FR+NL`). Upper-cased on build unless `preservesSubtitleCase`.
     public var subtitleLanguage: String = "XX"
+    /// Keep `subtitleLanguage` as written instead of upper-casing it.
+    ///
+    /// By the convention a lower-case subtitle code means the subtitles are
+    /// burned into the picture (`EN-fr`). Off by default, so a code typed in
+    /// lower case by habit still names a projector-rendered subtitle as it
+    /// always did; set it when the value comes from a parsed name
+    /// (`ISDCFNameParser.subtitleField`) whose case is meaningful.
+    ///
+    /// Only the subtitle part keeps its case. The audio code and the caption
+    /// suffix are always written upper-case, so parse → build gives `EN-fr`
+    /// for a name written `en-fr`, and `CCAP` for `ccap`.
+    public var preservesSubtitleCase = false
+    /// Caption suffix closing the language field — `CCAP`, `OCAP` or
+    /// `OPNCAP` (`ISDCFNameParser.captionSuffixes`); empty = none.
+    public var captions: String = ""
+    /// The territory, written in the name with the registry's NAME code:
+    /// a CPL spelling of `territoryPairs`, typed or stored, is rewritten —
+    /// `GB` → `UK`, `001` → `INT`, `003` → `NAM`, `419` → `LAS`, `AN` →
+    /// `ANT`, `RS` → `CS`, `CW` → `CUW` (`nameTerritory(_:)`). So a Version
+    /// File named after an OV whose name carries the CPL code differs from
+    /// it in this field.
     public var territory: String = "INT"
     /// Local rating appended to the territory ("BE-12"); empty = none.
     public var rating: String = ""
@@ -419,12 +617,58 @@ public struct ISDCFNameBuilder {
     public static let dimensions: [(code: String, name: String)] = [
         ("", "None"), ("2D", "2D"), ("3D", "3D"),
     ]
+    /// Territory codes for the NAME's territory field — the ISDCF registry's
+    /// "DCNC Code" column, which is not always the CPL's ReleaseTerritory:
+    /// the United Kingdom is `UK` here and `GB` in the CPL, International is
+    /// `INT` here and `001` there (`territoryPairs`).
+    ///
+    /// `GB` has no row: it is the CPL spelling, and a name built from it would
+    /// not be the registry's. This list offered it until 2026-12, so projects
+    /// store it; `territoryRow(matching:)` finds the `UK` row for it, and the
+    /// builder writes `UK` in the name either way.
     public static let commonTerritories: [(code: String, name: String)] = [
         ("INT", "International"), ("BE", "Belgium"), ("FR", "France"),
-        ("NL", "Netherlands"), ("DE", "Germany"), ("GB", "United Kingdom"),
+        ("NL", "Netherlands"), ("DE", "Germany"), ("UK", "United Kingdom"),
         ("US", "United States"), ("ES", "Spain"), ("IT", "Italy"),
         ("CH", "Switzerland"), ("LU", "Luxembourg"), ("CA", "Canada"),
     ]
+
+    /// The ISDCF territory registry's pairs whose two spellings differ:
+    /// the code written in a DCNC name ("DCNC Code (For CTT)") and the tag
+    /// written in the CPL's ReleaseTerritory ("ReleaseTerritory Tag (For DCP
+    /// Metadata)"). Source: https://www.isdcf.com/registry/territories/
+    ///
+    /// Only the pairs whose CPL tag needs no `scope` attribute. Dubai
+    /// (`DU`/`AE-DU`), UK and Ireland (`UKI`/`901`), the CIS (`CIS`/`900`),
+    /// Kosovo (`ZK`/`XK`) and Crimea (`XC`) are registered with an ISDCF
+    /// scope URI, which the writer does not emit, so mapping their value
+    /// alone would write a tag that claims the RFC 5646 meaning instead; they
+    /// pass through. The package's one copy of the table:
+    /// `DCPPackageWriter.CompositionMetadata` maps the other way with it.
+    public static let territoryPairs: [(name: String, cpl: String)] = [
+        ("INT", "001"),   // International
+        ("UK", "GB"),     // United Kingdom
+        ("NAM", "003"),   // North America
+        ("LAS", "419"),   // Latin America
+        ("ANT", "AN"),    // Netherlands Antilles
+        ("CS", "RS"),     // Serbia
+        ("CUW", "CW"),    // Curacao
+    ]
+
+    /// The name's spelling of a territory: a CPL tag of `territoryPairs`
+    /// becomes its name code (`GB` → `UK`, `001` → `INT`); anything else is
+    /// returned as written. Case-insensitive on input.
+    public static func nameTerritory(_ territory: String) -> String {
+        let key = territory.trimmingCharacters(in: .whitespaces).uppercased()
+        return territoryPairs.first { $0.cpl == key }?.name ?? territory
+    }
+
+    /// The `commonTerritories` row a stored territory belongs to, CPL
+    /// spellings included: a project that stored `GB` finds the `UK` row.
+    public static func territoryRow(matching stored: String) -> (code: String, name: String)? {
+        let code = nameTerritory(stored).uppercased()
+        return commonTerritories.first { $0.code == code }
+    }
 
     /// CamelCase title, alphanumeric, ≤14 chars per DCNC practice. Words
     /// already containing interior capitals ("AQuietSea") keep them.
@@ -499,10 +743,15 @@ public struct ISDCFNameBuilder {
             ? aspect.uppercased()
             : (aspect.contains("-") ? aspect.uppercased()
                : "\(aspect.uppercased())-\(ratioDigits)")
-        let lang = "\(audioLanguage.uppercased())-\(subtitleLanguage.uppercased())"
+        var lang = "\(audioLanguage.uppercased())-"
+            + (preservesSubtitleCase ? subtitleLanguage : subtitleLanguage.uppercased())
+        if !captions.isEmpty { lang += "-\(captions.uppercased())" }
+        // The registry's name code, whatever spelling was stored: GB (the CPL
+        // spelling, offered by this list until 2026-12) is written UK.
+        let territoryCode = Self.nameTerritory(territory).uppercased()
         let territoryField = rating.isEmpty
-            ? territory.uppercased()
-            : "\(territory.uppercased())-\(rating)"
+            ? territoryCode
+            : "\(territoryCode)-\(rating)"
         let standardField = standard == .interop ? "IOP" : "SMPTE"
         // `VF-2`, but never `OV-2`: there is only ever one original version, so
         // a number left over from editing a VF is dropped rather than written

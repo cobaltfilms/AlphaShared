@@ -176,12 +176,43 @@ public enum DCPPackageWriter {
         /// element entirely and drew the 429-16 "shall be … but is not set"
         /// recommendation on every international delivery.
         ///
-        /// Everything else passes through: an ISO 3166 country code is already
-        /// a valid territory.
+        /// The same registry table as `cplReleaseTerritory(isdcfName:)`, so
+        /// whatever reaches the CPL through the writer is the CPL spelling:
+        /// `UK` → `GB` as well as `INT` → `001`. Before 2026-12 only INT was
+        /// mapped, and `UK`, `NAM`, `LAS`, `ANT`, `CS`, `CUW` passed through —
+        /// none of them a valid RFC 5646 region, so the only outputs that
+        /// change are ones no validator accepted. Everything else (a CPL tag
+        /// such as `GB` or `001`, free text) passes through as written.
         public static func releaseTerritory(isdcf territory: String?) -> String? {
+            cplReleaseTerritory(isdcfName: territory)
+        }
+
+        /// The ISDCF territory registry's pairs whose two spellings differ —
+        /// `ISDCFNameBuilder.territoryPairs`, the one copy of the table.
+        public static var isdcfTerritoryPairs: [(name: String, cpl: String)] {
+            ISDCFNameBuilder.territoryPairs
+        }
+
+        /// CPL `ReleaseTerritory` for the territory code of a DCNC name:
+        /// `INT` → `001`, `UK` → `GB` (and the other registry pairs in
+        /// `isdcfTerritoryPairs`); any other code is returned as written.
+        /// Case-insensitive on input; nil for nil, empty or blank.
+        public static func cplReleaseTerritory(isdcfName territory: String?) -> String? {
             let trimmed = territory?.trimmingCharacters(in: .whitespaces) ?? ""
             guard !trimmed.isEmpty else { return nil }
-            return trimmed.uppercased() == "INT" ? "001" : trimmed
+            let key = trimmed.uppercased()
+            return isdcfTerritoryPairs.first { $0.name == key }?.cpl ?? trimmed
+        }
+
+        /// The DCNC name's territory code for a CPL `ReleaseTerritory`: `001`
+        /// → `INT`, `GB` → `UK` (and the other registry pairs); any other tag
+        /// is returned as written. Case-insensitive on input; nil for nil,
+        /// empty or blank. The inverse of `cplReleaseTerritory(isdcfName:)`.
+        public static func isdcfNameTerritory(cplReleaseTerritory territory: String?) -> String? {
+            let trimmed = territory?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard !trimmed.isEmpty else { return nil }
+            let key = trimmed.uppercased()
+            return isdcfTerritoryPairs.first { $0.cpl == key }?.name ?? trimmed
         }
 
         /// SMPTE MCA-style config string for a channel count.
@@ -358,6 +389,16 @@ public enum DCPPackageWriter {
         /// by default, which is what every version so far did.
         public var keyDestinations = DCPKeyBundle.DigestDestinations.default
 
+        /// Told, before any essence is written, which chosen key destinations
+        /// failed the check while another passed — the export goes on, since
+        /// the keys still have somewhere to go, but an operator who wanted a
+        /// copy there can stop it now (`isCancelled` is asked right after)
+        /// rather than learn it hours later. Reported here only: the result's
+        /// warnings say what happened when the keys were written, which may
+        /// differ. Not called when every destination passed, nor when none
+        /// did (that throws).
+        public var keyDestinationProblems: (@Sendable ([DCPKeyBundle.KeyFileReport.Failure]) -> Void)?
+
         /// CPL `ContentVersion/LabelText`, when the composition names one.
         ///
         /// Nil writes the CPL's own name, which is what every package this
@@ -479,12 +520,19 @@ public enum DCPPackageWriter {
         public var warnings: [String]
         /// (KeyId, hex key) for every encrypted asset — feeds KDM generation.
         public var contentKeys: [(keyID: UUID, keyHex: String)]
+        /// Where an encrypted export's key file went: `savedTo` lists the
+        /// destinations holding the keys, `failures` the chosen ones that did
+        /// not take them. nil when nothing was encrypted. A description only:
+        /// nothing reached from a finished export can take its keys away.
+        public let keyFileReport: DCPKeyBundle.KeyFileReport?
 
         public init(packageURL: URL, warnings: [String],
-                    contentKeys: [(keyID: UUID, keyHex: String)] = []) {
+                    contentKeys: [(keyID: UUID, keyHex: String)] = [],
+                    keyFileReport: DCPKeyBundle.KeyFileReport? = nil) {
             self.packageURL = packageURL
             self.warnings = warnings
             self.contentKeys = contentKeys
+            self.keyFileReport = keyFileReport
         }
     }
 
@@ -500,8 +548,15 @@ public enum DCPPackageWriter {
         /// one asset of a package the operator believes is fully open.
         case sourceKeyMissing(reel: Int, kind: String)
 
+        /// A loaded content key the package needs is not a key (not 32
+        /// hexadecimal digits). The value is never part of the message.
+        case sourceKeyMalformed(reel: Int, kind: String)
+
         public var errorDescription: String? {
             switch self {
+            case .sourceKeyMalformed(let reel, let kind):
+                let reelText = "\(reel)"
+                return String(localized: "The content key loaded for reel \(reelText)'s \(kind) is not a valid key (32 hexadecimal digits), so the package's key file could not carry it. Load the Original Version's keys again (or its KDM) and export again. Nothing was written.")
             case .noReels:
                 return String(localized: "Nothing to write — the composition has no reels.")
             case .reelCountMismatch:
@@ -664,7 +719,39 @@ public enum DCPPackageWriter {
         }
 
         let packageURL = directory.appendingPathComponent(request.packageName, isDirectory: true)
+        let packageFolderExisted = FileManager.default.fileExists(atPath: packageURL.path)
         try FileManager.default.createDirectory(at: packageURL, withIntermediateDirectories: true)
+        // Encryption is SMPTE-only and requires a signer (unsigned encrypted
+        // DCPs are rejected). Silently no-op for InterOp.
+        let encrypting = request.encrypt && request.standard == .smpte
+
+        // Before any essence: the keys this export will make must have
+        // somewhere to go, and the keys it inherits must be keys. Either
+        // failing after hours of encoding would leave an encrypted package
+        // no one can unlock.
+        if encrypting {
+            do {
+                try Self.checkSourceKeys(request)
+                let problems = try DCPKeyBundle.checkDestinations(
+                    besides: packageURL, destinations: request.keyDestinations)
+                if !problems.isEmpty, let tell = request.keyDestinationProblems {
+                    tell(problems)
+                    try throwIfCancelled()
+                }
+            } catch {
+                if !packageFolderExisted,
+                   (try? FileManager.default.contentsOfDirectory(atPath: packageURL.path))?.isEmpty == true {
+                    try? FileManager.default.removeItem(at: packageURL)
+                }
+                if case DCPKeyBundle.KeyFileError.notSaved(let reasons, _) = error,
+                   !packageFolderExisted, FileManager.default.fileExists(atPath: packageURL.path) {
+                    // The empty folder could not be removed: say so.
+                    throw DCPKeyBundle.KeyFileError.notSaved(reasons: reasons,
+                                                             left: .unfinishedPackage(packageURL))
+                }
+                throw error
+            }
+        }
 
         var warnings = request.versions.flatMap { $0.reels.flatMap(\.warnings) }
         // A cue running past the end of its reel is an error at QC, and the
@@ -675,9 +762,6 @@ public enum DCPPackageWriter {
         var files: [PackagedFile] = []
         var seenFontFilenames = Set<String>()
         var contentKeys: [(keyID: UUID, keyHex: String)] = []
-        // Encryption is SMPTE-only and requires a signer (unsigned encrypted
-        // DCPs are rejected). Silently no-op for InterOp.
-        let encrypting = request.encrypt && request.standard == .smpte
 
         // Temp workspace for SMPTE MXF wrapping.
         let scratch = FileManager.default.temporaryDirectory
@@ -1329,70 +1413,123 @@ public enum DCPPackageWriter {
             }
         }
 
-        // 3. PKL (hashes every shipped file).
-        try throwIfCancelled()
-        let pklUUID = UUID()
-        // effectiveRequest, not request: after a rewrap the composition's refs
-        // are the NEW asset ids, and the GroupId rule compares CPL-referenced
-        // ids against the shipped ones. Handed the pre-rewrap request it would
-        // find every id "missing" and stamp a rewrapped OV as a VF.
-        let pkl = buildPKL(request: effectiveRequest, pklUUID: pklUUID, files: files)
-        var pklData = Data(pkl.utf8)
-        if let signer = request.signer {
-            pklData = signedXML(pklData, signer: signer, scratch: scratch)
-        }
-        let pklFile = PackagedFile(uuid: pklUUID, filename: "\(pklUUID.uuidString.lowercased())_PKL.xml",
-                                   data: pklData,
-                                   mimeType: request.standard == .interop
-                                     ? "text/xml;asdcpKind=PKL" : "text/xml",
-                                   annotation: request.packageName)
-
-        // 4. ASSETMAP + VOLINDEX.
-        let assetMap = buildAssetMap(request: request, files: files, pkl: pklFile)
-        let volIndex = """
-        <?xml version="1.0" encoding="UTF-8" standalone="no"?>
-        <VolumeIndex xmlns="\(profile.nsVL)">
-          <Index>1</Index>
-        </VolumeIndex>
-        """
-
-        // 5. Write everything (documents from memory, MXFs cloned/copied).
-        //    A copy across volumes is the long part of a "Copy MXF" export,
-        //    so it reports by bytes, over every file it has to copy.
-        let copies = (files + [pklFile]).filter { $0.data == nil && $0.sourceURL != nil }
-        let copyTotal = max(1, copies.reduce(Int64(0)) { $0 + Int64($1.size) })
-        var copiedSoFar: Int64 = 0
-        for file in files + [pklFile] {
-            try throwIfCancelled()
-            let dest = packageURL.appendingPathComponent(file.filename)
-            // InterOp subtitles live in a folder of their own.
-            if file.filename.contains("/") {
-                try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(),
-                                                        withIntermediateDirectories: true)
-            }
-            if let data = file.data {
-                try data.write(to: dest)
-            } else if let source = file.sourceURL, source != dest {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
+        // The keys are secured HERE, the moment they are all known and before
+        // the CPL, PKL and ASSETMAP make the package something a server can
+        // ingest. A throw now leaves essence no one can unlock but never a
+        // finished package without keys; a failure after this point (or a
+        // cancel) undoes this export's key files beside the package and in
+        // the key folder — see `KeyFileUndo.rollBack()`. The undo never
+        // leaves this function: the result carries only the report.
+        var keyFileReport: DCPKeyBundle.KeyFileReport?
+        var keyFileUndo: DCPKeyBundle.KeyFileUndo?
+        if encrypting && !bundleKeys.isEmpty {
+            let bundle = DCPKeyBundle(
+                packageName: request.packageName,
+                contentTitle: request.metadata?.fullContentTitle ?? request.packageName,
+                createdISO8601: isoDate(),
+                keys: bundleKeys,
+                isInterop: request.standard == .interop)
+            do {
+                (keyFileReport, keyFileUndo) = try bundle.secureUndoably(
+                    besides: packageURL, destinations: request.keyDestinations)
+            } catch {
+                var reasons = [error.localizedDescription]
+                if case DCPKeyBundle.KeyFileError.notSaved(let r, _) = error { reasons = r }
+                let hasContent = !((try? FileManager.default
+                    .contentsOfDirectory(atPath: packageURL.path))?.isEmpty ?? true)
+                // An empty folder this export created is removed, so "nothing
+                // was written" is true. One holding essence — or one that
+                // cannot be removed, which is what an unwritable parent means —
+                // is left and named.
+                if !hasContent, !packageFolderExisted {
+                    try? FileManager.default.removeItem(at: packageURL)
                 }
-                let size = Int64(file.size)
-                let base = copiedSoFar
-                let label = String(localized: "Copying \(file.filename)")
-                progress?(label, Double(base) / Double(copyTotal))
-                try ProgressCopy.copy(source, to: dest, progress: { fraction in
-                    progress?(label, Double(base + Int64(Double(size) * fraction)) / Double(copyTotal))
-                }, isCancelled: { request.isCancelled?() ?? false })
-                copiedSoFar += size
+                let remains = hasContent || !packageFolderExisted
+                    && FileManager.default.fileExists(atPath: packageURL.path)
+                throw DCPKeyBundle.KeyFileError.notSaved(
+                    reasons: reasons,
+                    left: remains ? .unfinishedPackage(packageURL) : .nothing)
             }
         }
-        // Trailing newline: some validators (easyDCP) warn when the XML doesn't
-        // end with LF/CRLF. Harmless for parsers; keeps QC clean.
-        func withTrailingNewline(_ s: String) -> Data {
-            Data((s.hasSuffix("\n") ? s : s + "\n").utf8)
+
+        do {
+            // 3. PKL (hashes every shipped file).
+            try throwIfCancelled()
+            let pklUUID = UUID()
+            // effectiveRequest, not request: after a rewrap the composition's refs
+            // are the NEW asset ids, and the GroupId rule compares CPL-referenced
+            // ids against the shipped ones. Handed the pre-rewrap request it would
+            // find every id "missing" and stamp a rewrapped OV as a VF.
+            let pkl = buildPKL(request: effectiveRequest, pklUUID: pklUUID, files: files)
+            var pklData = Data(pkl.utf8)
+            if let signer = request.signer {
+                pklData = signedXML(pklData, signer: signer, scratch: scratch)
+            }
+            let pklFile = PackagedFile(uuid: pklUUID, filename: "\(pklUUID.uuidString.lowercased())_PKL.xml",
+                                       data: pklData,
+                                       mimeType: request.standard == .interop
+                                         ? "text/xml;asdcpKind=PKL" : "text/xml",
+                                       annotation: request.packageName)
+
+            // 4. ASSETMAP + VOLINDEX. The ASSETMAP is what makes the folder
+            //    a package a server will ingest, so it is written LAST,
+            //    atomically, and nothing that can throw follows it: when
+            //    anything before it fails (VOLINDEX included), there is no
+            //    ASSETMAP and the keys are rolled back.
+            let assetMap = buildAssetMap(request: request, files: files, pkl: pklFile)
+            let volIndex = """
+            <?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            <VolumeIndex xmlns="\(profile.nsVL)">
+              <Index>1</Index>
+            </VolumeIndex>
+            """
+
+            // 5. Write everything (documents from memory, MXFs cloned/copied).
+            //    A copy across volumes is the long part of a "Copy MXF" export,
+            //    so it reports by bytes, over every file it has to copy.
+            let copies = (files + [pklFile]).filter { $0.data == nil && $0.sourceURL != nil }
+            let copyTotal = max(1, copies.reduce(Int64(0)) { $0 + Int64($1.size) })
+            var copiedSoFar: Int64 = 0
+            for file in files + [pklFile] {
+                try throwIfCancelled()
+                let dest = packageURL.appendingPathComponent(file.filename)
+                // InterOp subtitles live in a folder of their own.
+                if file.filename.contains("/") {
+                    try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(),
+                                                            withIntermediateDirectories: true)
+                }
+                if let data = file.data {
+                    try data.write(to: dest)
+                } else if let source = file.sourceURL, source != dest {
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        try FileManager.default.removeItem(at: dest)
+                    }
+                    let size = Int64(file.size)
+                    let base = copiedSoFar
+                    let label = String(localized: "Copying \(file.filename)")
+                    progress?(label, Double(base) / Double(copyTotal))
+                    try ProgressCopy.copy(source, to: dest, progress: { fraction in
+                        progress?(label, Double(base + Int64(Double(size) * fraction)) / Double(copyTotal))
+                    }, isCancelled: { request.isCancelled?() ?? false })
+                    copiedSoFar += size
+                }
+            }
+            // Trailing newline: some validators (easyDCP) warn when the XML doesn't
+            // end with LF/CRLF. Harmless for parsers; keeps QC clean.
+            func withTrailingNewline(_ s: String) -> Data {
+                Data((s.hasSuffix("\n") ? s : s + "\n").utf8)
+            }
+            try withTrailingNewline(volIndex).write(to: packageURL.appendingPathComponent(profile.volIndexName))
+            try throwIfCancelled()
+            try withTrailingNewline(assetMap).write(to: packageURL.appendingPathComponent(profile.assetMapName),
+                                                    options: .atomic)
+        } catch {
+            if let leftovers = keyFileUndo?.rollBack(), !leftovers.isEmpty {
+                throw DCPKeyBundle.KeyFileError.undoIncomplete(underlying: error, leftovers: leftovers)
+            }
+            throw error
         }
-        try withTrailingNewline(assetMap).write(to: packageURL.appendingPathComponent(profile.assetMapName))
-        try withTrailingNewline(volIndex).write(to: packageURL.appendingPathComponent(profile.volIndexName))
+        keyFileUndo = nil   // spent: the package is finished, its keys stay
 
         if request.sourceComposition == nil {
             warnings.append(String(localized: "Subtitle-only OV: the CPL has no picture/sound. Import the source DCP to build a self-contained OV (Copy MXF) or a Version File."))
@@ -1414,25 +1551,34 @@ public enum DCPPackageWriter {
             warnings.append(String(localized: "Encrypted DCP was not signed — most servers reject unsigned encrypted packages. Enable signing."))
         }
 
-        // Content-key failsafe: persist the keys so a KDM can be issued from
-        // any workstation later, independent of the signer certificate. If
-        // these are lost, the encrypted DCP is unrecoverable.
-        if encrypting && !bundleKeys.isEmpty {
-            let bundle = DCPKeyBundle(
-                packageName: request.packageName,
-                contentTitle: request.metadata?.fullContentTitle ?? request.packageName,
-                createdISO8601: isoDate(),
-                keys: bundleKeys,
-                isInterop: request.standard == .interop)
-            do {
-                let written = try bundle.write(besides: packageURL,
-                                               destinations: request.keyDestinations)
-                warnings.append(String(localized: "Encrypted: content keys saved to \(written.map { $0.lastPathComponent }.joined(separator: ", ")). Keep the .dcpdig file safe — it is required to issue KDMs and cannot be recovered."))
-            } catch {
-                warnings.append(String(localized: "WARNING: could not save the content-key file (\(error.localizedDescription)). Without it the encrypted DCP cannot be unlocked — re-export."))
+        // Content-key failsafe, secured above: say where the keys went, and
+        // which chosen destination did not take them.
+        if let keyFileReport {
+            warnings.append(String(localized: "Encrypted: content keys saved to \(keyFileReport.written.map { $0.lastPathComponent }.joined(separator: ", ")). Keep the .dcpdig file safe — it is required to issue KDMs and cannot be recovered."))
+            for failure in keyFileReport.failures {
+                let destination = failure.destination.displayName
+                let reason = failure.reason
+                warnings.append(String(localized: "The content-key file could not be saved \(destination) (\(reason)). The copies listed above hold the keys."))
             }
         }
-        return Result(packageURL: packageURL, warnings: warnings, contentKeys: contentKeys)
+        return Result(packageURL: packageURL, warnings: warnings, contentKeys: contentKeys,
+                      keyFileReport: keyFileReport)
+    }
+
+    /// Every loaded key that an encrypted export will put in its key file —
+    /// the source picture and sound keys — has to be a key, or the key file
+    /// is refused after the essence is written. Checked before anything is.
+    static func checkSourceKeys(_ request: Request) throws {
+        guard let source = request.sourceComposition else { return }
+        for (index, reel) in source.reels.enumerated() {
+            for ref in [reel.picture, reel.sound].compactMap({ $0 }) {
+                guard let keyID = ref.keyID, let hex = request.sourceContentKeys[keyID] else { continue }
+                guard DCPKeyBundle.isAESKeyHex(hex) else {
+                    throw WriteError.sourceKeyMalformed(reel: index + 1,
+                                                        kind: ref.kind == .picture ? "picture" : "sound")
+                }
+            }
+        }
     }
 
     /// Human-readable subtitle asset annotation, e.g. "Dutch_Subtitles".

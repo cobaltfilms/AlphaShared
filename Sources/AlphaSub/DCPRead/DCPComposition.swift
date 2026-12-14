@@ -369,6 +369,11 @@ public struct DCPComposition: Codable, Sendable, Equatable {
     /// editor. That killed the `nil = derive` path above, so assigning an
     /// English subtitle to that CPL still exported it named `IT-XX`.
     public var titleLanguage: String?
+    /// Every subtitle code the imported package's name claimed, upper-cased
+    /// (`["FR", "NL"]` for `EN-FR-NL`), for the label. `titleLanguage` is the
+    /// first, the one code the name's subtitle field is compared and rebuilt
+    /// with.
+    public var titleSubtitleLanguages: [String]?
     /// CPL metadata (ContentVersion, ratings, ST 429-16 asset, Bv2.1 flag).
     /// Parsed on import; all-empty for compositions authored from scratch.
     public var metadata: DCPCompositionMetadata
@@ -396,7 +401,7 @@ public struct DCPComposition: Codable, Sendable, Equatable {
     /// missing key explicitly. `encode(to:)` stays synthesized.
     private enum CodingKeys: String, CodingKey {
         case uuid, standard, title, contentKind, issuer, editRateNum, editRateDen
-        case reels, packagePath, language, titleLanguage, metadata
+        case reels, packagePath, language, titleLanguage, titleSubtitleLanguages, metadata
     }
 
     public init(from decoder: Decoder) throws {
@@ -412,6 +417,7 @@ public struct DCPComposition: Codable, Sendable, Equatable {
         packagePath = try c.decodeIfPresent(String.self, forKey: .packagePath)
         language = try c.decodeIfPresent(String.self, forKey: .language)
         titleLanguage = try c.decodeIfPresent(String.self, forKey: .titleLanguage)
+        titleSubtitleLanguages = try c.decodeIfPresent([String].self, forKey: .titleSubtitleLanguages)
         metadata = try c.decodeIfPresent(DCPCompositionMetadata.self, forKey: .metadata)
             ?? DCPCompositionMetadata()
     }
@@ -444,19 +450,24 @@ public struct DCPComposition: Codable, Sendable, Equatable {
     ///   Supplied by the caller because the tracks live in the project, not in
     ///   the composition.
     public func subtitleDCNC(trackLanguage: (UUID) -> String?) -> String {
+        subtitleSource(trackLanguage: trackLanguage).code
+    }
+
+    /// `subtitleDCNC`, and whether it came from the package's own name.
+    private func subtitleSource(trackLanguage: (UUID) -> String?) -> (code: String, fromTitle: Bool) {
         func dcnc(_ raw: String) -> String? {
             guard !raw.isEmpty else { return nil }
             return ISDCFLanguageTable.dcnc(forBCP47: raw) ?? raw.uppercased()
         }
-        if let language, !language.isEmpty { return language }
+        if let language, !language.isEmpty { return (language, false) }
         for reel in reels {
             guard let subtitle = reel.subtitle else { continue }
             if let id = subtitle.sourceTrackID,
-               let raw = trackLanguage(id), let code = dcnc(raw) { return code }
-            if let raw = subtitle.language, let code = dcnc(raw) { return code }
+               let raw = trackLanguage(id), let code = dcnc(raw) { return (code, false) }
+            if let raw = subtitle.language, let code = dcnc(raw) { return (code, false) }
         }
-        if let titleLanguage, !titleLanguage.isEmpty { return titleLanguage }
-        return "XX"
+        if let titleLanguage, !titleLanguage.isEmpty { return (titleLanguage, true) }
+        return ("XX", false)
     }
 
     /// The audio half of the DCNC language balise, or nil when nothing states
@@ -484,7 +495,14 @@ public struct DCPComposition: Codable, Sendable, Equatable {
     /// questions, and a badge reading "(FR)" on a French-subtitled English
     /// film looks like the audio is French.
     public func languageLabel(trackLanguage: (UUID) -> String?) -> String {
-        let subtitle = subtitleDCNC(trackLanguage: trackLanguage)
+        // A name with several subtitle languages is labelled with all of them
+        // (`EN-FR-NL`), not just the first one `subtitleDCNC` compares with.
+        let source = subtitleSource(trackLanguage: trackLanguage)
+        var subtitle = source.code
+        if source.fromTitle, let all = titleSubtitleLanguages, all.count > 1,
+           all.first == subtitle {
+            subtitle = all.joined(separator: "-")
+        }
         guard let audio = audioDCNC else { return subtitle }
         return "\(audio)-\(subtitle)"
     }

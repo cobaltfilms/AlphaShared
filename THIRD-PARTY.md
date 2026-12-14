@@ -61,7 +61,19 @@ complete corresponding source is the tag above.
 `Sources/AlphaSub/DCPNaming/Resources/isdcf_languages.json` is a snapshot
 (schema 1.0.1, last modified 2026-03-03) of the ISDCF language registry
 (<https://registry.isdcf.com/languages>), used to map DCNC language codes
-to RFC 5646 tags. **Its licence is to be verified** with ISDCF.
+to RFC 5646 tags.
+
+- Source: <https://github.com/ISDCF/registries> (`src/main/data/languages.json`),
+  as served by the registry site, with its `schemaVersion` / `lastModified`
+  wrapper.
+- Copyright (c), InterSociety Digital Cinema Forum (ISDCF).
+- Licence: Creative Commons Attribution 4.0 International (CC BY 4.0),
+  <https://creativecommons.org/licenses/by/4.0/>, as stated in the upstream
+  `LICENSE.txt`.
+- Not modified by this package: it is the registry's file as published on
+  the date above. It may lag upstream — compared on 2026-12-14, upstream had
+  since added two entries (`MIC`, Spanish Sign Language) and corrected the
+  spelling of one name (`EAU`); every other row is identical.
 
 ## Loaded at run time, not distributed: Blackmagic DeckLink
 

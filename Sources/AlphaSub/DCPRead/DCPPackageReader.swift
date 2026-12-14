@@ -429,7 +429,8 @@ public enum DCPPackageReader {
             composition.editRateDen = rate.editRateDen
         }
         // The CPL's subtitle language, read from its ISDCF title
-        // (AQuietSea_SHR_S-239_EN-FR_… → FR, …_EN-XX_… → XX).
+        // (AQuietSea_SHR_S-239_EN-FR_… → FR, …_EN-XX_… → XX), upper-cased
+        // and the first code only, because it is compared and written back.
         //
         // Into `titleLanguage`, NOT `language`. `language` means "the operator
         // chose this", and writing the title's code there made an imported
@@ -437,9 +438,10 @@ public enum DCPPackageReader {
         // adding an English subtitle to it still exported as `IT-XX`, silently
         // contradicting the name field the operator had typed. What a package
         // calls itself is a claim to be checked, not a decision to inherit.
-        if let lang = ISDCFNameParser.parse(composition.title).subtitleLanguage,
-           !lang.isEmpty {
+        let parsedTitle = ISDCFNameParser.parse(composition.title)
+        if let lang = parsedTitle.subtitleLanguage, !lang.isEmpty {
             composition.titleLanguage = lang
+            composition.titleSubtitleLanguages = parsedTitle.subtitleLanguages
         }
         composition.metadata = parseCompositionMetadata(rootElem)
         return composition
