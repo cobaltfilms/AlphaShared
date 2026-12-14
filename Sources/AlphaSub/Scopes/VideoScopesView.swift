@@ -22,6 +22,9 @@ public struct VideoScopesView<Trailing: View>: View {
     /// Width of the controls in the corner, measured, so the last title row
     /// can leave exactly that much room for them.
     @State private var controlsWidth: CGFloat = 24
+    /// Height the instruments are given, measured: the vectorscope panel's
+    /// shape follows from it.
+    @State private var instrumentsHeight: CGFloat = 0
     private let trailing: Trailing
 
     /// `trailing` is the host's own control for the strip (a tear-off
@@ -54,6 +57,7 @@ public struct VideoScopesView<Trailing: View>: View {
                 ScopeOverflowScroller { instruments }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { instrumentsHeight = $0 }
             // Both buttons in one box of one size, the host's included: the
             // settings glyph was drawn at 11 pt beside a tear-off button at
             // the system's 13, in a capsule that only padded its leading edge.
@@ -142,10 +146,21 @@ public struct VideoScopesView<Trailing: View>: View {
         }
     }
 
-    /// Width over height of the vectorscope panel in a strip this tall: the
-    /// square plus the title row above it (the controls plate's height and
-    /// the gap under it, out of the 164 pt the default strip gives).
-    private var vectorscopePanelRatio: CGFloat { 0.82 }
+    /// Width over height of the vectorscope panel in a strip this tall.
+    private var vectorscopePanelRatio: CGFloat {
+        Self.vectorscopePanelRatio(height: instrumentsHeight)
+    }
+
+    /// The panel is the square plus the title row above it (the controls
+    /// plate's height and the gap under it): `height` tall, as wide as the
+    /// square. A constant fitted only the 164 pt of the docked strip, and left
+    /// a gap beside the square in a taller torn-off window.
+    static func vectorscopePanelRatio(height: CGFloat) -> CGFloat {
+        let titleRow = ScopeControls.plateHeight + ScopeControls.gapToInstrument
+        // Not measured yet, or too short to hold a square: square it.
+        guard height > titleRow + 1 else { return 1 }
+        return (height - titleRow) / height
+    }
 
     private var waveformTitle: String {
         switch monitor.configuration.waveformMode {
