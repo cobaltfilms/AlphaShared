@@ -978,6 +978,18 @@ public enum DCPOverlayGeometry {
         }
     }
 
+    /// Where a teletext row begins, as a fraction of the picture height down
+    /// from its top edge: rows are counted from 1 on a grid of 24, so row 1
+    /// is the top edge and row 13 the middle. A row below 1 is row 1.
+    ///
+    /// The one definition of a row on the picture: the preview hangs the top
+    /// of a cue's text from it (`verticalPlacement`), and the two DCP writers
+    /// write it (`DCPWrittenPlacement`), so what is exported is what was
+    /// shown.
+    public static func rowInsetFraction(_ row: Int) -> Double {
+        Double(max(0, row - 1)) / 24.0
+    }
+
     /// Map a resolved vertical position to an anchor + inset fraction.
     ///
     /// `.percentage` is the model convention (0 = bottom, 100 = top of the
@@ -1003,7 +1015,7 @@ public enum DCPOverlayGeometry {
             }
             return VerticalPlacement(anchor: .bottom, insetFraction: p / 100)
         case .row(let row):
-            return VerticalPlacement(anchor: .top, insetFraction: Double(max(0, row - 1)) / 24.0)
+            return VerticalPlacement(anchor: .top, insetFraction: rowInsetFraction(row))
         case .lineShift(let n):
             let extra = n > 0 ? Double(n) * 26.0 / 1080.0 : 0
             return VerticalPlacement(anchor: .bottom, insetFraction: safeAreaBottomFraction + extra)

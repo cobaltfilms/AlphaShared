@@ -78,12 +78,13 @@ import AlphaSubCore
 //   * One thing is not a collision to move or retime: lines of ONE cue that
 //     the exporter placed itself — they had no position of their own — and
 //     wrote at one height. Why is read from what the placement function
-//     returned, never assumed (`UnstackedCause`): the cue sits at a row or
-//     a line shift, or at the default bottom position, and the placement
-//     did not stack it; or the export's line height is 0. Those cues are
-//     counted (`Report.unstacked`) and reported once per cause for the
-//     track, with advice that holds for that cause. Where the placement
-//     stacks the lines there is nothing to say, and nothing is said.
+//     returned, never assumed (`UnstackedCause`): the cue sits at a line
+//     shift, at a row past the foot of the picture, or at the default
+//     bottom position, and the placement wrote its lines at one height; or
+//     the export's line height is 0. Those cues are counted
+//     (`Report.unstacked`) and reported once per cause for the track, with
+//     advice that holds for that cause. Where the placement stacks the
+//     lines there is nothing to say, and nothing is said.
 
 public enum SubtitleOverlapCheck {
 
@@ -262,7 +263,9 @@ public enum SubtitleOverlapCheck {
         /// The export's line height is 0: with any other, the placement
         /// keeps these lines apart.
         case zeroLineHeight
-        /// The cue is at a teletext row, and the placement did not stack it.
+        /// The cue is at a teletext row, and the placement wrote its lines
+        /// at one height. Rows are stacked downward from the row, so this
+        /// is a row so low that the lines stop at the foot of the picture.
         case row
         /// The cue is at a line shift, and the placement did not stack it.
         case lineShift
