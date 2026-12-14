@@ -117,7 +117,9 @@ public struct DCPInterOpImporter: FormatImporter {
                     vposition: textElem.attribute(forName: "VPosition")?.stringValue.flatMap(Double.init),
                     halign: textElem.attribute(forName: "HAlign")?.stringValue,
                     hposition: textElem.attribute(forName: "HPosition")?.stringValue.flatMap(Double.init),
-                    vertical: block.verticalPosition, horizontal: block.horizontalPosition)
+                    vertical: block.verticalPosition, horizontal: block.horizontalPosition,
+                    fontSize: DCPTextTree.nestedFontSize(of: textElem, documentSize: metadata["dcp_font_size"]),
+                    baseText: DCPTextRuns.textWithoutRubyAnnotations(in: textElem))
                 textBlocks.append(block)
             }
 
@@ -147,6 +149,7 @@ public struct DCPInterOpImporter: FormatImporter {
         // track's layout is whatever most cues share — not "every cue is
         // custom". See LayoutConsensus.
         LayoutConsensus.adoptMajorityAsTrackDefault(&track)
+        DCPTextTree.sealAnchors(of: &track)
         return [track]
     }
 
@@ -479,15 +482,10 @@ public struct DCPInterOpExporter: FormatExporter {
             fontSize = "40"
         }
 
-        let baseVPosition: Double = {
-            if let v = opts.vPosition { return v }
-            if case .percentage(let pct) = track.defaultVerticalPosition {
-                return max(0.0, min(100.0, pct))
-            }
-            return 8.0
-        }()
-        let lineHeight: Double = opts.lineHeight ?? 7.0
-        let placeFromSettings = DCPPositionSource(opts) == .settings
+        // Where every line goes — the base V position, the line height, the
+        // position source, the track's own stack spacing — is decided in
+        // `DCPWrittenPlacement`, which the on-screen overlap check calls too.
+        let placement = DCPWrittenPlacement.Settings(track: track, options: opts)
         // AspectAdjust: prefer track metadata (set via the DCP Subtitle
         // Settings sheet), else 1.00. Previously hardcoded to "1.00".
         let fontAspect = track.metadata["dcp_font_aspect"] ?? "1.00"
@@ -522,68 +520,22 @@ public struct DCPInterOpExporter: FormatExporter {
         <Font Id="\(fontId)" Color="\(fontColor)" Weight="\(fontWeight)" Size="\(fontSize)" AspectAdjust="\(fontAspect)"\(effectAttrs)>
         """
 
-        // What lines of this track stack by: the gap its own cues use, when
-        // they state one (a DCP import does), else this export's line height.
-        let stackSpacing = LayoutConsensus.lineSpacing(of: track.subtitles) ?? lineHeight
-
         for (index, sub) in track.subtitles.enumerated() {
             let spotNum = index + 1
             let timeIn = formatInteropTime(sub.startTime)
             let timeOut = formatInteropTime(sub.endTime)
-            // Where each cue's placement comes from.
-            //
-            // "As authored" defers to the cue: a custom position set in the
-            // editor, or one that came in with an imported file, wins — which
-            // is right for a track someone has spotted by hand.
-            //
-            // It is also why the V position in this dialog could look broken.
-            // A cue carrying `.percentage` ignores the dialog entirely, and the
-            // DCP Subtitle Settings sheet writes the track default as
-            // `.percentage` too — so once that sheet had been opened, the
-            // dialog's V position had no effect on anything, with nothing on
-            // screen to say so. "From these settings" is the way back: it
-            // replaces every cue's placement with the layout below.
-            let effective = placeFromSettings
-                ? (vertical: VerticalPosition.percentage(baseVPosition),
-                   horizontal: track.defaultHorizontalPosition,
-                   alignment: track.defaultAlignment)
-                : track.effectivePosition(for: sub)
-
             xml += """
 
             <Subtitle SpotNumber="\(spotNum)" TimeIn="\(timeIn)" TimeOut="\(timeOut)" FadeUpTime="0" FadeDownTime="0">
             """
 
-            // A line with no position of its own takes the cue's. Where that is
-            // also where a placed line of the same cue sits, the two would be
-            // written on one Vposition — a delivered package with two lines
-            // drawn over each other (AlphaSUB #81, a line added by hand to a
-            // cue that came from a DCP). Such a cue is placed again, whole.
-            let blocks = InlineStyling.completingLinePositions(sub.textBlocks, cueVertical: effective.vertical,
-                                                               lineSpacing: stackSpacing)
-            for (blockIdx, block) in blocks.enumerated() {
-                // A line that arrived with its own position keeps it. DCP writes
-                // Vposition on EVERY <Text>, so an imported cue already knows
-                // where each of its lines belongs; recomputing them from the
-                // cue's anchor plus a fixed line height silently rewrote the
-                // file — lines authored 6 % apart were re-exported 7 % apart,
-                // this exporter's default, and the delivered package no longer
-                // matched what was authored. The reader has honoured per-line
-                // positions all along; this is the writer catching up.
-                //
-                // "From these settings" is the one mode where the dialog's
-                // layout is *meant* to replace what the lines carry, so it
-                // still stacks from the base by `lineHeight`.
-                let ownsLine = !placeFromSettings && block.verticalPosition != nil
-                let lineVertical = ownsLine ? block.verticalPosition! : effective.vertical
-                let lineHorizontal = (placeFromSettings ? nil : block.horizontalPosition) ?? effective.horizontal
-                let vpos = ownsLine
-                    ? formatInteropVPosition(lineVertical, blockIndex: 0, totalBlocks: 1, baseVPosition: baseVPosition, lineHeight: lineHeight)
-                    : formatInteropVPosition(effective.vertical, blockIndex: blockIdx, totalBlocks: blocks.count, baseVPosition: baseVPosition, lineHeight: lineHeight)
-                let placement = DCPHorizontal.attributes(horizontal: lineHorizontal, alignment: effective.alignment)
-                let hpos = String(format: "%.1f", placement.hposition)
-                let halign = placement.halign
-                let valign = formatInteropVAlign(lineVertical)
+            // One <Text> per line, each where `DCPWrittenPlacement` puts it.
+            for line in DCPWrittenPlacement.lines(of: sub, in: track, settings: placement, dialect: .interop) {
+                let block = line.block
+                let vpos = line.vposition
+                let hpos = line.hposition
+                let halign = line.halign
+                let valign = line.valign
                 let plainText = block.segments.map { segment in
                     // Italics, weight, underline and per-run colour all ride on
                     // a wrapping <Font>; the colour only needs writing when it
@@ -637,47 +589,6 @@ public struct DCPInterOpExporter: FormatExporter {
         let m = (whole % 3600) / 60
         let s = whole % 60
         return String(format: "%02d:%02d:%02d:%03d", h, m, s, ticks)
-    }
-
-    private static func formatInteropVAlign(_ pos: VerticalPosition) -> String {
-        switch pos {
-        case .safeArea(.top): return "top"
-        case .safeArea(.center): return "center"
-        default: return "bottom"
-        }
-    }
-
-    /// VPosition: PERCENT of screen height measured from the VAlign anchor
-    /// (the validated sample uses VPosition="8.0" VAlign="bottom" = 8 % above
-    /// the bottom edge) — not a 0–1 fraction from the top.
-    private static func formatInteropVPosition(_ pos: VerticalPosition, blockIndex: Int, totalBlocks: Int, baseVPosition: Double = 8.0, lineHeight: Double = 7.0) -> String {
-        switch pos {
-        case .percentage(let pct):
-            // Our model: 0 = bottom, 100 = top — the same convention as a
-            // bottom-anchored VPosition, so the percentage exports verbatim.
-            // The stored percentage is the BASELINE (bottom-most) line; earlier
-            // blocks stack upward by `lineHeight` so a multi-line custom-positioned
-            // cue renders like a regular bottom-anchored cue (top line higher).
-            let base = pct
-            let vpos = base + Double(totalBlocks - 1 - blockIndex) * lineHeight
-            return String(format: "%.1f", max(0.0, min(100.0, vpos)))
-        case .safeArea(.center):
-            // CineCanvas (TI sheet 20): a positive VPosition shifts the centre
-            // DOWN. Lines stack about the centre, the top one first
-            // (negative) — every line used to be written at 0, one on top of
-            // the other.
-            let offset = (Double(blockIndex) - Double(totalBlocks - 1) / 2) * lineHeight
-            return String(format: "%.1f", offset)
-        case .safeArea(.top):
-            // Measured down from the top edge; lines stack downward from the
-            // top one instead of all sharing its VPosition.
-            return String(format: "%.1f", baseVPosition + Double(blockIndex) * lineHeight)
-        default: // bottom-anchored default, lines stacked upward
-            if totalBlocks == 2 {
-                return String(format: "%.1f", blockIndex == 0 ? (baseVPosition + lineHeight) : baseVPosition)
-            }
-            return String(format: "%.1f", baseVPosition)
-        }
     }
 
     private static func escapeXML(_ str: String) -> String {

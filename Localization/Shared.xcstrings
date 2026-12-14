@@ -36925,6 +36925,46 @@
         }
       }
     },
+    "More than %@ subtitles are on screen at the same time from %@: each was compared with the %@ before it only. Check that passage on the picture.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus de %1$@ sous-titres sont à l'image en même temps à partir de %2$@ : chacun n'a été comparé qu'aux %3$@ précédents. Vérifiez ce passage à l'image."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ab %2$@ sind mehr als %1$@ Untertitel gleichzeitig im Bild: Jeder wurde nur mit den %3$@ vorhergehenden verglichen. Prüfen Sie diese Stelle im Bild."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vanaf %2$@ zijn meer dan %1$@ ondertitels tegelijk in beeld: elke ondertitel is alleen met de %3$@ voorgaande vergeleken. Controleer die passage in beeld."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A partir de %2$@ hay más de %1$@ subtítulos en pantalla a la vez: cada uno se ha comparado solo con los %3$@ anteriores. Compruebe ese pasaje en la imagen."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A partir de %2$@ há mais de %1$@ legendas no ecrã ao mesmo tempo: cada uma foi comparada apenas com as %3$@ anteriores. Verifique essa passagem na imagem."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Da %2$@ ci sono più di %1$@ sottotitoli sullo schermo contemporaneamente: ciascuno è stato confrontato solo con i %3$@ precedenti. Verifica quel passaggio sull’immagine."
+          }
+        }
+      }
+    },
     "Move one of them, or retime them so they are not on screen together. Text over text can be deliberate, a forced translation over dialogue for instance: check it on the picture.": {
       "localizations": {
         "fr": {

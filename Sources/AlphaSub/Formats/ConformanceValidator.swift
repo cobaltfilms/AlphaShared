@@ -197,6 +197,8 @@ public enum ConformanceValidator {
     ///
     /// `pictureSize`: the picture a DCP's subtitles are drawn on (the CPL's,
     /// or the project's), for the on-screen overlap check; Flat when nil.
+    /// That check judges what this export will write, not what an imported
+    /// file said (`onScreenOverlaps(inFile:pictureSize:font:)` does that).
     public static func validate(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil,
                                 pictureSize: CGSize? = nil) -> [ConformanceIssue] {
         guard let spec = spec(for: formatID) else { return [] }
@@ -233,16 +235,20 @@ public enum ConformanceValidator {
     }
 
     /// Subtitles drawn over each other on screen, for a DCP — the formats
-    /// whose every line carries its own position, and the only ones whose
-    /// layout (`DCPLineLayout`) this package draws the way a projector does.
-    /// A warning: text over text can be deliberate (a forced translation over
-    /// dialogue). GitHub issue cobaltfilms/AlphaSub#13.
+    /// whose every line carries its own position. A warning: text over text
+    /// can be deliberate (a forced translation over dialogue). GitHub issue
+    /// cobaltfilms/AlphaSub#13.
+    ///
+    /// `validate` and `validatePerCue` check an export, so this is the export
+    /// question: each line where the exporter of `formatID` will write it
+    /// with `options` (`SubtitleOverlapCheck.checkExport`). For a file as it
+    /// is, see `onScreenOverlaps(inFile:pictureSize:font:)`.
     private static func onScreenOverlapIssues(track: Track, formatID: FormatID,
                                               options: ExportOptions?,
                                               pictureSize: CGSize?) -> [ConformanceIssue] {
         guard formatID == .dcp_smpte || formatID == .dcp_interop else { return [] }
-        let report = SubtitleOverlapCheck.check(
-            track, layout: .dcp(track: track, options: options, pictureSize: pictureSize))
+        let report = SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
+                                                      pictureSize: pictureSize)
         return SubtitleOverlapCheck.perCueIssues(report, in: track)
     }
 
@@ -250,9 +256,22 @@ public enum ConformanceValidator {
                                                options: ExportOptions?,
                                                pictureSize: CGSize?) -> ConformanceIssue? {
         guard formatID == .dcp_smpte || formatID == .dcp_interop else { return nil }
-        let report = SubtitleOverlapCheck.check(
-            track, layout: .dcp(track: track, options: options, pictureSize: pictureSize))
+        let report = SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
+                                                      pictureSize: pictureSize)
         return SubtitleOverlapCheck.summaryIssue(report, in: track)
+    }
+
+    /// Subtitles drawn over each other in a DCP subtitle file **as it is** —
+    /// a package being checked, an imported track nothing has edited: each
+    /// line where the file itself puts it (`SubtitleOverlapCheck.checkFile`),
+    /// one finding per cue. Not for a track about to be exported: the
+    /// exporters write every position again, and `validate` /
+    /// `validatePerCue` judge that. `pictureSize`: the CPL's picture, Flat
+    /// when nil. `font`: the package's font, when the caller has it.
+    public static func onScreenOverlaps(inFile track: Track, pictureSize: CGSize? = nil,
+                                        font: SubtitleOverlapCheck.FontSource = .unknown) -> [ConformanceIssue] {
+        let report = SubtitleOverlapCheck.checkFile(track, pictureSize: pictureSize, font: font)
+        return SubtitleOverlapCheck.perCueIssues(report, in: track)
     }
 
     /// 1-based numbers of the cues whose styling the DaVinci Resolve TTML

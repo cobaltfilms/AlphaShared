@@ -195,7 +195,9 @@ public struct DCPSMPTEImporter: FormatImporter {
                 block.dcpAnchor = DCPLineAnchor.reading(
                     valign: lineValign, vposition: lineVposition,
                     halign: halignStr, hposition: hposVal,
-                    vertical: blockVertical, horizontal: blockHorizontal)
+                    vertical: blockVertical, horizontal: blockHorizontal,
+                    fontSize: DCPTextTree.nestedFontSize(of: textElem, documentSize: metadata["dcp_font_size"]),
+                    baseText: DCPTextRuns.textWithoutRubyAnnotations(in: textElem))
                 textBlocks.append(block)
             }
 
@@ -266,6 +268,7 @@ public struct DCPSMPTEImporter: FormatImporter {
         // layout most cues share as the track's, and leave custom set only on
         // the cues that genuinely depart from it.
         LayoutConsensus.adoptMajorityAsTrackDefault(&track)
+        DCPTextTree.sealAnchors(of: &track)
         return [track]
     }
 
@@ -486,20 +489,10 @@ public struct DCPSMPTEExporter: FormatExporter {
         }
         let fontAspect = track.metadata["dcp_font_aspect"] ?? "1.00"
 
-        // Base V position (the baseline line for safeArea-bottom stacking,
-        // measured as % up from the bottom edge): prefer the explicit export
-        // option, then the track's default vertical position (set via the
-        // DCP Subtitle Settings sheet — stored as .percentage with 0=bottom,
-        // 100=top, the same convention), then 8.0.
-        let baseVPosition: Double = {
-            if let v = opts.vPosition { return v }
-            if case .percentage(let pct) = track.defaultVerticalPosition {
-                return max(0.0, min(100.0, pct))
-            }
-            return 8.0
-        }()
-        let lineHeight: Double = opts.lineHeight ?? 7.0
-        let placeFromSettings = DCPPositionSource(opts) == .settings
+        // Where every line goes — the base V position, the line height, the
+        // position source, the track's own stack spacing — is decided in
+        // `DCPWrittenPlacement`, which the on-screen overlap check calls too.
+        let placement = DCPWrittenPlacement.Settings(track: track, options: opts)
 
         // The subtitle resource's Id and reel number. The package writer
         // passes the MXF asset UUID (dcp_resource_id) so the XML's Id equals
@@ -534,33 +527,10 @@ public struct DCPSMPTEExporter: FormatExporter {
         <Font ID="\(fontID)" Color="\(fontColor)" Weight="\(fontWeight)" Size="\(fontSize)" Effect="\(fontEffect)" EffectColor="\(fontEffectColor)" EffectSize="\(fontEffectSize)" AspectAdjust="\(fontAspect)">
         """
 
-        // What lines of this track stack by: the gap its own cues use, when
-        // they state one (a DCP import does), else this export's line height.
-        let stackSpacing = LayoutConsensus.lineSpacing(of: track.subtitles) ?? lineHeight
-
         for (index, sub) in track.subtitles.enumerated() {
             let spotNum = index + 1
             let timeIn = formatSMPTE428Time(sub.startTime)
             let timeOut = formatSMPTE428Time(sub.endTime)
-            // Where each cue's placement comes from.
-            //
-            // "As authored" defers to the cue: a custom position set in the
-            // editor, or one that came in with an imported file, wins — which
-            // is right for a track someone has spotted by hand.
-            //
-            // It is also why the V position in this dialog could look broken.
-            // A cue carrying `.percentage` ignores the dialog entirely, and the
-            // DCP Subtitle Settings sheet writes the track default as
-            // `.percentage` too — so once that sheet had been opened, the
-            // dialog's V position had no effect on anything, with nothing on
-            // screen to say so. "From these settings" is the way back: it
-            // replaces every cue's placement with the layout below.
-            let effective = placeFromSettings
-                ? (vertical: VerticalPosition.percentage(baseVPosition),
-                   horizontal: track.defaultHorizontalPosition,
-                   alignment: track.defaultAlignment)
-                : track.effectivePosition(for: sub)
-
             if schemaVersion.supportsFadeTimes {
                 xml += """
 
@@ -573,36 +543,13 @@ public struct DCPSMPTEExporter: FormatExporter {
                 """
             }
 
-            // A line with no position of its own takes the cue's. Where that is
-            // also where a placed line of the same cue sits, the two would be
-            // written on one Vposition — a delivered package with two lines
-            // drawn over each other (AlphaSUB #81, a line added by hand to a
-            // cue that came from a DCP). Such a cue is placed again, whole.
-            let blocks = InlineStyling.completingLinePositions(sub.textBlocks, cueVertical: effective.vertical,
-                                                               lineSpacing: stackSpacing)
-            for (blockIdx, block) in blocks.enumerated() {
-                // A line that arrived with its own position keeps it. DCP writes
-                // Vposition on EVERY <Text>, so an imported cue already knows
-                // where each of its lines belongs; recomputing them from the
-                // cue's anchor plus a fixed line height silently rewrote the
-                // file — lines authored 6 % apart were re-exported 7 % apart,
-                // this exporter's default, and the delivered package no longer
-                // matched what was authored. The reader has honoured per-line
-                // positions all along; this is the writer catching up.
-                //
-                // "From these settings" is the one mode where the dialog's
-                // layout is *meant* to replace what the lines carry, so it
-                // still stacks from the base by `lineHeight`.
-                let ownsLine = !placeFromSettings && block.verticalPosition != nil
-                let lineVertical = ownsLine ? block.verticalPosition! : effective.vertical
-                let lineHorizontal = (placeFromSettings ? nil : block.horizontalPosition) ?? effective.horizontal
-                let vpos = ownsLine
-                    ? formatDCPVPosition(lineVertical, blockIndex: 0, totalBlocks: 1, baseVPosition: baseVPosition, lineHeight: lineHeight)
-                    : formatDCPVPosition(effective.vertical, blockIndex: blockIdx, totalBlocks: blocks.count, baseVPosition: baseVPosition, lineHeight: lineHeight)
-                let placement = DCPHorizontal.attributes(horizontal: lineHorizontal, alignment: effective.alignment)
-                let hposStr = String(format: "%.1f", placement.hposition)
-                let halignStr = placement.halign
-                let valignStr = formatSMPTEVAlign(lineVertical)
+            // One <Text> per line, each where `DCPWrittenPlacement` puts it.
+            for line in DCPWrittenPlacement.lines(of: sub, in: track, settings: placement, dialect: .smpte) {
+                let block = line.block
+                let vpos = line.vposition
+                let hposStr = line.hposition
+                let halignStr = line.halign
+                let valignStr = line.valign
                 let plainText = block.segments.map { segment in
                     // Wrap the run in a <Font> when it carries styling or a
                     // colour of its own; without the colour attribute a coloured
@@ -735,50 +682,6 @@ public struct DCPSMPTEExporter: FormatExporter {
             "ur", "sd", "ug", "yi", "ckb", "dv",                            // Urdu, Sindhi, Uyghur…
         ]
         return rtl.contains(primary)
-    }
-
-    private static func formatSMPTEVAlign(_ pos: VerticalPosition) -> String {
-        switch pos {
-        case .safeArea(.top): return "top"
-        case .safeArea(.center): return "center"
-        default: return "bottom"
-        }
-    }
-
-    private static func formatDCPVPosition(_ pos: VerticalPosition, blockIndex: Int, totalBlocks: Int, baseVPosition: Double = 8.0, lineHeight: Double = 7.0) -> String {
-        switch pos {
-        case .percentage(let pct):
-            // Our model: 0 = bottom, 100 = top. SMPTE 428-7 with Valign=bottom
-            // counts up from the bottom edge — the same convention, so the
-            // percentage exports verbatim (clamped to [1, 100]).
-            // The stored percentage is the BASELINE (bottom-most) line; earlier
-            // blocks stack upward by `lineHeight` so a multi-line custom-positioned
-            // cue renders like a regular bottom-anchored cue (top line higher).
-            let base = pct
-            let vpos = base + Double(totalBlocks - 1 - blockIndex) * lineHeight
-            return String(format: "%.1f", max(1.0, min(100.0, vpos)))
-        case .row(let r):
-            return String(r)
-        case .safeArea(.bottom):
-            if totalBlocks == 2 {
-                return String(format: "%.1f", blockIndex == 0 ? (baseVPosition + lineHeight) : baseVPosition)
-            }
-            return String(format: "%.1f", baseVPosition)
-        case .safeArea(.center):
-            // ST 428-7 Table 6: with Valign="center", Vposition is the
-            // baseline's offset FROM the centre, positive = down. "50.0" put
-            // every line on the picture's bottom edge. Lines stack about the
-            // centre, the top one first (negative).
-            let offset = (Double(blockIndex) - Double(totalBlocks - 1) / 2) * lineHeight
-            return String(format: "%.1f", offset)
-        case .safeArea(.top):
-            // Valign="top" measures DOWN from the top edge (Table 6), so the
-            // margin is written as it is — "100 − margin" put a top cue at the
-            // bottom of the screen. Lines stack downward from the top one.
-            return String(format: "%.1f", baseVPosition + Double(blockIndex) * lineHeight)
-        default:
-            return String(format: "%.1f", baseVPosition)
-        }
     }
 
     private static func escapeXML(_ str: String) -> String {

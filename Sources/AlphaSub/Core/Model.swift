@@ -772,8 +772,10 @@ public struct TextBlock: Codable, Equatable {
     /// because the two positions above cannot say them: `Valign="center"
     /// Vposition="-3"` and `Valign="bottom" Vposition="53"` become the same
     /// `.percentage(53)`, and a projector draws them one text-height apart.
-    /// Read only by the on-screen overlap check; the renderer and the
-    /// exporters do not use it. `nil` for everything not imported from a DCP.
+    /// Read only by the on-screen overlap check, and only when it is asked
+    /// about the file itself; the renderer and the exporters do not use it.
+    /// `nil` for everything not imported from a DCP, and for every line of a
+    /// cue edited since (`InlineStyling` builds its lines afresh).
     public var dcpAnchor: DCPLineAnchor?
 
     public init(segments: [TextSegment], language: LanguageCode? = nil,
@@ -861,9 +863,14 @@ public struct TextBlock: Codable, Equatable {
 
 /// How a DCP `<Text>` element positioned its line, as written in the file:
 /// `Valign`/`Vposition` and `Halign`/`Hposition` (InterOp spells them
-/// `VAlign`…). `vertical` and `horizontal` are the positions the importer
-/// derived from them, so a reader can tell whether the line has been moved
-/// since — once it has, these attributes no longer describe it.
+/// `VAlign`…). `vertical`, `horizontal` and `alignment` are what the importer
+/// derived from them, so a reader can tell whether the cue has been touched
+/// since — once it has, these attributes no longer describe it
+/// (`Track.dcpFileAnchors(for:)`).
+///
+/// Every number is finite and within `positionRange` / `sizeRange`: a file
+/// can say `Vposition="nan"`, and a project holding that could not be saved
+/// (`JSONEncoder` refuses a non-finite number).
 public struct DCPLineAnchor: Codable, Equatable {
     public enum Align: String, Codable { case top, center, bottom, left, right }
     public var valign: Align
@@ -872,24 +879,51 @@ public struct DCPLineAnchor: Codable, Equatable {
     public var hposition: Double
     public var vertical: VerticalPosition?
     public var horizontal: HorizontalPosition?
+    /// The cue's alignment as imported: the exporters write `Halign` from it,
+    /// so a cue re-aligned since is no longer what the file said.
+    public var alignment: TextAlignment?
+    /// `Size` of the `<Font>` enclosing this line when it is not the
+    /// document's — a file may nest `<Font Size>` around one cue or one
+    /// line. `nil`: the document's size.
+    public var fontSize: Double?
+    /// The line's text without its ruby annotations (`<Rt>`), when it has
+    /// any: the importers flatten a `<Ruby>` into the line, and the
+    /// annotation is drawn above the base text, not inside the line.
+    public var baseText: String?
+
+    /// A percentage of the picture: beyond ±100 from its anchor a line is on
+    /// no picture.
+    public static let positionRange: ClosedRange<Double> = -100...100
+    /// DCP font sizes, points against a 792-point screen.
+    public static let sizeRange: ClosedRange<Double> = 1...500
 
     public init(valign: Align, vposition: Double, halign: Align, hposition: Double,
-                vertical: VerticalPosition?, horizontal: HorizontalPosition?) {
+                vertical: VerticalPosition?, horizontal: HorizontalPosition?,
+                alignment: TextAlignment? = nil, fontSize: Double? = nil, baseText: String? = nil) {
         self.valign = valign
         self.vposition = vposition
         self.halign = halign
         self.hposition = hposition
         self.vertical = vertical
         self.horizontal = horizontal
+        self.alignment = alignment
+        self.fontSize = fontSize
+        self.baseText = baseText
     }
 
     /// The anchor of a `<Text>` from its attribute values, with each
     /// dialect's defaults for an absent one (`Valign` centre, `Halign`
     /// centre, positions 0). Unknown words read as centre, as the importers
     /// read them.
+    ///
+    /// `nil` when the file gives a position that is not a number on the
+    /// picture (non-finite, or outside `positionRange`): such a line has no
+    /// anchor, and its cue is not judged from the file. A `fontSize` outside
+    /// `sizeRange` is dropped on its own.
     public static func reading(valign: String?, vposition: Double?, halign: String?,
                                hposition: Double?, vertical: VerticalPosition?,
-                               horizontal: HorizontalPosition?) -> DCPLineAnchor {
+                               horizontal: HorizontalPosition?,
+                               fontSize: Double? = nil, baseText: String? = nil) -> DCPLineAnchor? {
         let v: Align
         switch valign?.lowercased() {
         case "top": v = .top
@@ -902,8 +936,60 @@ public struct DCPLineAnchor: Codable, Equatable {
         case "right", "end": h = .right
         default: h = .center
         }
-        return DCPLineAnchor(valign: v, vposition: vposition ?? 0, halign: h, hposition: hposition ?? 0,
-                             vertical: vertical, horizontal: horizontal)
+        let vpos = vposition ?? 0, hpos = hposition ?? 0
+        guard vpos.isFinite, hpos.isFinite,
+              positionRange.contains(vpos), positionRange.contains(hpos),
+              vertical?.isFinite ?? true, horizontal?.isFinite ?? true
+        else { return nil }
+        let size = fontSize.flatMap { $0.isFinite && sizeRange.contains($0) ? $0 : nil }
+        return DCPLineAnchor(valign: v, vposition: vpos, halign: h, hposition: hpos,
+                             vertical: vertical, horizontal: horizontal,
+                             fontSize: size, baseText: baseText)
+    }
+}
+
+extension VerticalPosition {
+    /// False only for a `.percentage` that is not a finite number.
+    var isFinite: Bool {
+        if case .percentage(let p) = self { return p.isFinite }
+        return true
+    }
+}
+
+extension HorizontalPosition {
+    /// False only for a `.percentage` that is not a finite number.
+    var isFinite: Bool {
+        if case .percentage(let p) = self { return p.isFinite }
+        return true
+    }
+}
+
+extension Track {
+    /// The anchors of `sub`'s lines as its DCP file wrote them, one per line —
+    /// or `nil` as soon as the cue is not what was imported: a line without
+    /// an anchor (typed, or rebuilt by an edit), a line moved since, or the
+    /// cue re-aligned. All or nothing, so a cue is never read half from its
+    /// file and half from an edit.
+    public func dcpFileAnchors(for sub: Subtitle) -> [DCPLineAnchor]? {
+        guard !sub.textBlocks.isEmpty else { return nil }
+        let alignment = effectivePosition(for: sub).alignment
+        var anchors: [DCPLineAnchor] = []
+        anchors.reserveCapacity(sub.textBlocks.count)
+        for block in sub.textBlocks {
+            guard let anchor = block.dcpAnchor,
+                  anchor.vertical == block.verticalPosition,
+                  anchor.horizontal == block.horizontalPosition,
+                  anchor.alignment == alignment
+            else { return nil }
+            anchors.append(anchor)
+        }
+        return anchors
+    }
+
+    /// Whether every cue is still as a DCP import left it: the track is the
+    /// file, not an edit of it.
+    public var isAsImportedFromDCP: Bool {
+        !subtitles.isEmpty && subtitles.allSatisfy { dcpFileAnchors(for: $0) != nil }
     }
 }
 

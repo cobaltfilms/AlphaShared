@@ -306,6 +306,8 @@ public enum InlineStyling {
             line.verticalPosition = vertical[index]
             line.horizontalPosition = placed
                 ? template[min(index, template.count - 1)].horizontalPosition : nil
+            // Placed again: no line of this cue is where its file put it.
+            line.dcpAnchor = nil
             return line
         }
     }

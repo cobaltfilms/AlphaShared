@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import CoreText
+import CryptoKit
 import AlphaSubCore
 
 // MARK: - Subtitles drawn over each other
@@ -12,36 +13,61 @@ import AlphaSubCore
 // height of the dialogue, land on the same pixels. Nothing in the timing checks
 // sees it — they know when, not where.
 //
-// The question is asked of the file a projector reads, not of the preview: a
-// projector does not wrap a line, and it places a line by its own Valign —
-// which the model's single percentage cannot say (`Valign="center"
-// Vposition="-3"` and `Valign="bottom" Vposition="53"` are both 53 %). So each
-// line is placed from what the file says (`TextBlock.dcpAnchor`, kept at
-// import) or, for a line authored here, from what the exporters write for its
-// position (`DCPVertical`, `DCPHorizontal`). A line whose position the check
-// cannot know that way is left out: no verdict from a guess.
+// There are two questions, and they have different answers for the same track,
+// because the exporters write every position again in their own terms (a file's
+// `Valign="center" Vposition="-3"` leaves here as `Valign="bottom"
+// Vposition="53"`, which a projector draws somewhere else):
 //
-// The rule, in numbers (em = the font size in pixels on this picture):
+//   * `checkExport` — a document about to be exported. Each line is placed
+//     where the exporter of that format WILL WRITE it, by calling the function
+//     that writes it (`DCPWrittenPlacement`). What an import remembered of its
+//     file is not read.
+//   * `checkFile` — a DCP subtitle file as it is: a package being checked, an
+//     imported track nothing has edited. Each line is placed where THE FILE
+//     puts it (`TextBlock.dcpAnchor`, kept at import). A cue edited since has
+//     no anchors left, as a whole (`Track.dcpFileAnchors(for:)`), and is
+//     placed as the exporter would write it; `Report.cuesWithoutFileAnchors`
+//     counts them, and `Track.isAsImportedFromDCP` tells before asking.
+//
+// A projector does not wrap a line, so neither question wraps one.
+//
+// The rule, in numbers (em = the font size in pixels on this picture; a DCP
+// font size is points against a 792-point screen, so Size 42 is 5.3 % of the
+// picture height):
+//
 //   * Time: both on screen during a common interval. A cue is on from its
 //     first frame and off on the frame it ends on, so one that ends when the
 //     next begins is not simultaneous.
-//   * Down: the two lines' cap bands (cap height down to the baseline) overlap
-//     by more than 0.1 em. For two lines of one font that is "baselines less
-//     than cap height − 0.1 em apart" — 0.6 em in the system font — so a
-//     stack at any normal spacing (≥ 0.8 em) is silent, descenders and accents
-//     brushing the next line included.
-//   * Across: their text overlaps by more than 0.15 em.
+//   * Down: the two lines' cap bands — from the baseline up to the height of
+//     the capitals — overlap by more than 0.02 em. For two lines of one font
+//     that is "baselines closer than the cap height": 0.72 em in Arial or
+//     Helvetica. Closer than that, the capitals and ascenders of the lower
+//     line enter the body of the upper one whatever the letters are. From the
+//     cap height up to cap height + descent (0.72–0.93 em) only a descender
+//     of the upper line can reach a capital of the lower one: it depends on
+//     the letters, it is how tightly set type looks (Size 72 on a 7 % pitch is
+//     0.77 em), and it is not reported. 0.02 em is one pixel of a 2K picture
+//     at Size 42, and the 0.1 % step positions are written in.
+//   * Across: their text overlaps by more than 0.15 em. A line's width
+//     includes the side bearings of its end letters — 0.11 em for the two
+//     ends together in Arial or Helvetica, up to 0.1 em at one end — so
+//     below that the ink at most touches.
 //   * Top- and centre-anchored lines are placed both ways a player may read
 //     the anchor (top of the ascent or of the capitals; centre of the text or
 //     its baseline); between lines of different anchors a collision is
 //     reported only when every reading collides. Between lines of one anchor
 //     the reading cannot change the verdict.
 //   * Measured with the package's own font when it is given and found.
-//     Otherwise the system font stands in, every width is taken at 0.8 of
-//     what it measures, and the finding says it is an estimate.
+//     Otherwise the system font stands in and the finding says it is an
+//     estimate, made so that it reports only what holds in any text face:
+//     widths at 0.86 of the system font's (Arial Narrow, the narrowest face
+//     packages commonly embed, measures 0.87–0.89 of it; Arial and Helvetica
+//     1.06–1.09), and a cap height of 0.66 em (Times New Roman; sans faces
+//     are 0.69–0.77).
 //   * Cues are swept in start order against the cues still on screen, each
-//     against at most the 64 most recent; a cue's finding names at most three
-//     others, and the check stops after 200 cues with findings.
+//     against at most the 64 most recent — when more than that are on screen
+//     together a closing finding says where; a cue's finding names at most
+//     three others, and the check stops after 200 cues with findings.
 
 public enum SubtitleOverlapCheck {
 
@@ -66,30 +92,27 @@ public enum SubtitleOverlapCheck {
         public var fontPoints: Double
         public var isBold: Bool
         public var font: FontSource
-        /// The Vposition the exporters write for a safe-area line (percent).
-        public var baseVPosition: Double
 
         public static let flat = CGSize(width: 1998, height: 1080)
 
         public init(pictureSize: CGSize = Layout.flat,
                     fontPoints: Double = 40,
                     isBold: Bool = false,
-                    font: FontSource = .unknown,
-                    baseVPosition: Double = 8) {
+                    font: FontSource = .unknown) {
             self.pictureSize = pictureSize
             self.fontPoints = fontPoints
             self.isBold = isBold
             self.font = font
-            self.baseVPosition = baseVPosition
         }
 
-        /// The layout of a DCP export of `track`: the export's font size, then
-        /// the size the track was imported with, then the exporters' 40; the
-        /// font the export embeds, else the one it names. `pictureSize`: the
-        /// package's picture (CPL), or the project's; Flat when not known.
-        public static func dcp(track: Track, options: ExportOptions?,
-                               pictureSize: CGSize? = nil) -> Layout {
-            let points = options?.fontSize
+        /// The type a DCP export of `track` writes: the export's font size
+        /// (rounded, as the exporters write it), then the size the track was
+        /// imported with, then the exporters' 40; the font the export embeds,
+        /// else the one it names. `pictureSize`: the package's picture (CPL),
+        /// or the project's; Flat when not known.
+        public static func export(track: Track, options: ExportOptions?,
+                                  pictureSize: CGSize? = nil) -> Layout {
+            let points = options?.fontSize.map { $0.rounded() }
                 ?? track.metadata["dcp_font_size"].flatMap(Double.init)
                 ?? 40
             let bold = (options?.boldFont ?? false)
@@ -102,18 +125,17 @@ public enum SubtitleOverlapCheck {
             } else {
                 font = .unknown
             }
-            // The exporters' base: the option, then the track's own default
-            // percentage, then 8 (`DCPSMPTEExporter`, `DCPInterOpExporter`).
-            let base: Double
-            if let v = options?.vPosition {
-                base = v
-            } else if case .percentage(let pct) = track.defaultVerticalPosition {
-                base = pct
-            } else {
-                base = 8
-            }
-            return Layout(pictureSize: pictureSize ?? flat, fontPoints: points,
-                          isBold: bold, font: font, baseVPosition: base)
+            return Layout(pictureSize: pictureSize ?? flat, fontPoints: points, isBold: bold, font: font)
+        }
+
+        /// The type of an imported DCP subtitle file itself: the size and
+        /// weight of its `<Font>` (42 when it states none, as a player
+        /// reads it), and the package's font when the caller has it.
+        public static func file(track: Track, pictureSize: CGSize? = nil,
+                                font: FontSource = .unknown) -> Layout {
+            let points = track.metadata["dcp_font_size"].flatMap(Double.init) ?? DCPTextTree.defaultFontSize
+            let bold = track.metadata["dcp_font_weight"]?.lowercased() == "bold"
+            return Layout(pictureSize: pictureSize ?? flat, fontPoints: points, isBold: bold, font: font)
         }
 
         /// Every number finite and in a range a picture can mean: a crafted
@@ -124,10 +146,21 @@ public enum SubtitleOverlapCheck {
             if !(w.isFinite && h.isFinite && w > 1 && h > 1 && w <= 100_000 && h <= 100_000) {
                 l.pictureSize = Layout.flat
             }
-            l.fontPoints = fontPoints.isFinite && fontPoints >= 1 ? min(fontPoints, 500) : 40
-            l.baseVPosition = baseVPosition.isFinite ? min(max(baseVPosition, 0), 100) : 8
+            l.fontPoints = Layout.sanePoints(fontPoints) ?? 40
             return l
         }
+
+        static func sanePoints(_ points: Double) -> Double? {
+            points.isFinite && points >= 1 ? min(points, 500) : nil
+        }
+    }
+
+    /// Which question was asked.
+    public enum Judgement: String, Equatable {
+        /// What the export will write (`checkExport`).
+        case export
+        /// What the file itself says (`checkFile`).
+        case file
     }
 
     /// Two lines drawn over each other.
@@ -138,8 +171,8 @@ public enum SubtitleOverlapCheck {
         public let secondIndex: Int
         public let firstID: UUID
         public let secondID: UUID
-        /// Which of each cue's lines collide (in `DCPLineResolver.lines`
-        /// order).
+        /// Which of each cue's lines collide: positions in its `textBlocks`,
+        /// one `<Text>` each.
         public let firstLine: Int
         public let secondLine: Int
         /// The interval both are on screen: from `start` up to, not including,
@@ -162,6 +195,7 @@ public enum SubtitleOverlapCheck {
 
     /// What the check found, within its limits.
     public struct Report: Equatable {
+        public var judgement: Judgement = .export
         /// At most `listedPerCue` collisions per later cue, in sweep order.
         public var collisions: [Collision] = []
         /// Later cue index → how many more cues it collides with than listed.
@@ -169,6 +203,14 @@ public enum SubtitleOverlapCheck {
         /// True when the check stopped at `maxCuesReported`.
         public var isCut = false
         public var isEstimate = false
+        /// Where more than `examinedPerCue` cues were first on screen
+        /// together: from there on a cue was compared with the most recent
+        /// ones only, so an overlap with an older one may be missing.
+        public var crowdedAt: Timecode?
+        /// `checkFile` only: the cues that are not as their file wrote them
+        /// (edited since, or never from a DCP), placed as the exporter of the
+        /// track's format would write them.
+        public var cuesWithoutFileAnchors = 0
     }
 
     /// The limits that keep a pathological track (every cue on screen at
@@ -177,65 +219,145 @@ public enum SubtitleOverlapCheck {
     public static let listedPerCue = 3
     public static let maxCuesReported = 200
 
-    /// Every pair of lines drawn over each other, within the limits.
-    public static func collisions(in track: Track, layout: Layout = Layout()) -> [Collision] {
-        check(track, layout: layout).collisions
+    // MARK: The two questions
+
+    /// **What the export will write.** For a document about to be exported
+    /// as `formatID` (`.dcp_interop`, else ST 428-7) with `options`: every
+    /// line where that exporter writes it, at the size and in the font it
+    /// writes. Nothing remembered from an import is read.
+    public static func checkExport(of track: Track, formatID: FormatID,
+                                   options: ExportOptions? = nil,
+                                   pictureSize: CGSize? = nil) -> Report {
+        checkExport(of: track, formatID: formatID, options: options,
+                    layout: .export(track: track, options: options, pictureSize: pictureSize))
     }
 
-    /// The check, remembered for the last track and layout asked about, so
-    /// the export summary and the per-cue list do not each run it.
-    public static func check(_ track: Track, layout: Layout = Layout()) -> Report {
-        let layout = layout.sane
-        let key = fingerprint(track, layout)
+    /// As above, laid out for `layout` in place of the export's own type.
+    public static func checkExport(of track: Track, formatID: FormatID,
+                                   options: ExportOptions?, layout: Layout) -> Report {
+        let settings = DCPWrittenPlacement.Settings(track: track, options: options ?? ExportOptions())
+        return check(Question(judgement: .export, dialect: formatID == .dcp_interop ? .interop : .smpte,
+                              settings: settings, layout: layout.sane), track)
+    }
+
+    /// **What the file says.** For a DCP subtitle file as it is — a package
+    /// being checked, an imported track nothing has edited: every line where
+    /// the file's own `Valign`/`Vposition`/`Halign`/`Hposition` put it, at
+    /// the file's font size (the size nested around the line, when the file
+    /// nests one), ruby annotations left out of its width. `font`: the
+    /// package's, when the caller has it.
+    public static func checkFile(_ track: Track, pictureSize: CGSize? = nil,
+                                 font: FontSource = .unknown) -> Report {
+        checkFile(track, layout: .file(track: track, pictureSize: pictureSize, font: font))
+    }
+
+    /// As above, laid out for `layout` in place of the file's own type.
+    public static func checkFile(_ track: Track, layout: Layout) -> Report {
+        // A cue without file anchors falls back to what the exporter of the
+        // track's own format writes with its defaults.
+        let settings = DCPWrittenPlacement.Settings(track: track, options: ExportOptions())
+        return check(Question(judgement: .file,
+                              dialect: track.formatOrigin == "dcp_interop" ? .interop : .smpte,
+                              settings: settings, layout: layout.sane), track)
+    }
+
+    struct Question: Equatable {
+        let judgement: Judgement
+        let dialect: DCPWrittenPlacement.Dialect
+        let settings: DCPWrittenPlacement.Settings
+        let layout: Layout
+    }
+
+    // MARK: One run remembered
+
+    /// The check, remembered for the last question asked, so the export
+    /// summary and the per-cue list do not each run it.
+    private static func check(_ question: Question, _ track: Track) -> Report {
+        let key = Key(question, track)
         cacheLock.lock()
         if let cached = cache, cached.key == key {
             cacheLock.unlock()
             return cached.report
         }
         cacheLock.unlock()
-        let report = run(track, layout: layout)
+        let report = run(track, question)
         cacheLock.lock()
         cache = (key, report)
         cacheLock.unlock()
         return report
     }
 
-    nonisolated(unsafe) private static var cache: (key: Int, report: Report)?
+    nonisolated(unsafe) private static var cache: (key: Key, report: Report)?
     private static let cacheLock = NSLock()
 
-    private static func fingerprint(_ track: Track, _ layout: Layout) -> Int {
-        var h = Hasher()
-        h.combine(track.id)
-        h.combine(layout.pictureSize.width); h.combine(layout.pictureSize.height)
-        h.combine(layout.fontPoints); h.combine(layout.isBold); h.combine(layout.baseVPosition)
-        h.combine(String(describing: layout.font))
-        h.combine(track.subtitles.count)
-        for sub in track.subtitles {
-            h.combine(sub.id)
-            h.combine(sub.startTime.totalFrames); h.combine(sub.endTime.totalFrames)
-            h.combine(sub.startTime.frameRate.rawValue)
-            h.combine(String(describing: track.effectivePosition(for: sub)))
-            for block in sub.textBlocks {
-                h.combine(block.plainText)
-                h.combine(String(describing: block.verticalPosition))
-                h.combine(String(describing: block.horizontalPosition))
-                h.combine(String(describing: block.dcpAnchor))
-                for seg in block.segments { h.combine(seg.style.rawValue) }
+    /// What a remembered run answers for. The font is identified by what it
+    /// is — its name, or the SHA-256 of its bytes: two font files of one
+    /// length are two fonts.
+    struct Key: Equatable {
+        enum Font: Equatable { case named(String), digest(Data), unknown }
+        let judgement: Judgement
+        let dialect: DCPWrittenPlacement.Dialect
+        let settings: DCPWrittenPlacement.Settings
+        let pictureSize: CGSize
+        let fontPoints: Double
+        let isBold: Bool
+        let font: Font
+        let track: Int
+
+        init(_ q: Question, _ track: Track) {
+            judgement = q.judgement
+            dialect = q.dialect
+            settings = q.settings
+            pictureSize = q.layout.pictureSize
+            fontPoints = q.layout.fontPoints
+            isBold = q.layout.isBold
+            switch q.layout.font {
+            case .named(let name): font = .named(name)
+            case .data(let data): font = .digest(Data(SHA256.hash(data: data)))
+            case .unknown: font = .unknown
             }
+            self.track = Key.fingerprint(track)
         }
-        return h.finalize()
+
+        static func fingerprint(_ track: Track) -> Int {
+            var h = Hasher()
+            h.combine(track.id)
+            h.combine(track.formatOrigin)
+            h.combine(String(describing: track.defaultVerticalPosition))
+            h.combine(String(describing: track.defaultHorizontalPosition))
+            h.combine(track.defaultAlignment.rawValue)
+            h.combine(track.subtitles.count)
+            for sub in track.subtitles {
+                h.combine(sub.id)
+                h.combine(sub.startTime.totalFrames); h.combine(sub.endTime.totalFrames)
+                h.combine(sub.startTime.frameRate.rawValue)
+                h.combine(String(describing: track.effectivePosition(for: sub)))
+                for block in sub.textBlocks {
+                    h.combine(block.plainText)
+                    h.combine(String(describing: block.verticalPosition))
+                    h.combine(String(describing: block.horizontalPosition))
+                    h.combine(String(describing: block.dcpAnchor))
+                    for seg in block.segments { h.combine(seg.style.rawValue) }
+                }
+            }
+            return h.finalize()
+        }
     }
 
     /// Well under a frame at any rate, so equal timecodes compare equal after
     /// the frames-to-seconds division.
     static let timeEpsilon = 1e-4
 
-    private static func run(_ track: Track, layout: Layout) -> Report {
+    private static func run(_ track: Track, _ question: Question) -> Report {
         let subs = track.subtitles
         var report = Report()
+        report.judgement = question.judgement
         guard !subs.isEmpty else { return report }
-        let measurer = Measurer(layout: layout)
+        let measurer = Measurer(question: question)
         report.isEstimate = measurer.isEstimate
+        if question.judgement == .file {
+            report.cuesWithoutFileAnchors = subs.filter { track.dcpFileAnchors(for: $0) == nil }.count
+        }
         let starts = subs.map(\.startTime.seconds)
         let ends = subs.map(\.endTime.seconds)
 
@@ -266,7 +388,7 @@ public enum SubtitleOverlapCheck {
             for (ia, ra) in rowsA.enumerated() {
                 for (ib, rb) in rowsB.enumerated() {
                     if a == b && ib <= ia { continue }
-                    if let hit = measurer.collision(ra, rb) { return (ra, rb, hit) }
+                    if let hit = Measurer.collision(ra, rb) { return (ra, rb, hit) }
                 }
             }
             return nil
@@ -288,6 +410,10 @@ public enum SubtitleOverlapCheck {
                 record(i, i, ra, rb, hit)
                 partners += 1
             }
+            // Never silently: past the window, the report says where.
+            if onScreen.count > examinedPerCue, report.crowdedAt == nil {
+                report.crowdedAt = subs[i].startTime
+            }
             for j in onScreen.suffix(examinedPerCue) {
                 guard let (ra, rb, hit) = firstHit(j, i) else { continue }
                 partners += 1
@@ -303,71 +429,66 @@ public enum SubtitleOverlapCheck {
         return report
     }
 
-    // MARK: Placing a line as the file does
-
-    /// Where a line's position comes from, vertically.
-    enum Vertical: Equatable {
-        /// `Valign` and `Vposition`, as the file says or the exporters write.
-        case anchored(DCPLineAnchor.Align, Double)
-        /// Row `index` of a cue-level block the exporters stack by a rule of
-        /// their own: known only to coincide with the same row of a block
-        /// with the same position and number of rows.
-        case stacked(key: String, index: Int)
-    }
+    // MARK: Placing a line
 
     /// One line as drawn on the picture, in picture pixels, top-down.
     struct Row {
         let line: Int
-        let vertical: Vertical
+        let valign: DCPLineAnchor.Align
         /// The candidate baselines (more than one where the anchor can be
         /// read two ways — see the header).
         let baselines: [CGFloat]
         let minX: CGFloat
         let maxX: CGFloat
+        /// The line's own font size in pixels, and the height of its
+        /// capitals.
+        let em: CGFloat
+        let capHeight: CGFloat
         /// Ascent to descent at the first baseline, for reporting.
         let box: CGRect
     }
 
     struct Hit { let rect: CGRect; let fraction: Double }
 
-    struct Measurer {
-        let width: CGFloat
-        let height: CGFloat
+    /// A font at one size, with the numbers the rule uses.
+    struct Face {
         let font: CTFont
-        let isEstimate: Bool
         let em: CGFloat
         let ascent: CGFloat
         let descent: CGFloat
         let capHeight: CGFloat
-        let baseVPosition: Double
+    }
+
+    final class Measurer {
+        let question: Question
+        let width: CGFloat
+        let height: CGFloat
+        let isEstimate: Bool
+        private let ownFont: CTFont?
+        private var faces: [Double: Face] = [:]
 
         /// Across: text overlapping by this much (em) or less only touches.
         static let touchingWidth: CGFloat = 0.15
-        /// Down: cap bands overlapping by this much (em) or less only brush.
-        static let brushingDepth: CGFloat = 0.1
+        /// Down: cap bands overlapping by this much (em) or less are not
+        /// told apart from bands that meet.
+        static let brushingDepth: CGFloat = 0.02
         /// Without the package's font, widths are taken at this share of the
-        /// system font's: condensed subtitle faces (Arial Narrow, Helvetica
-        /// Condensed) run at about 0.82 of their regular cut, and the system
-        /// font is itself narrower than the Arial or Helvetica most packages
-        /// embed — so two lines reported this way meet in any likely font.
-        static let narrowFactor: CGFloat = 0.8
+        /// system font's, so two lines reported this way meet in any text
+        /// face: Arial Narrow runs at 0.87–0.89 of it, Arial and Helvetica
+        /// at 1.06–1.09.
+        static let narrowFactor: CGFloat = 0.86
+        /// Without the package's font, the capitals are taken this high
+        /// (em): the low end of text faces.
+        static let estimatedCapHeight: CGFloat = 0.66
 
-        init(layout: Layout) {
+        init(question: Question) {
+            self.question = question
+            let layout = question.layout
             width = layout.pictureSize.width
             height = layout.pictureSize.height
-            em = DCPOverlayGeometry.fontPixelSize(dcpPoints: layout.fontPoints, pictureHeight: height)
-            baseVPosition = layout.baseVPosition
-            if let own = Self.resolveFont(layout.font, size: em, isBold: layout.isBold) {
-                font = own
-                isEstimate = false
-            } else {
-                font = DCPLineLayout.rendererFont(size: em, isBold: layout.isBold)
-                isEstimate = true
-            }
-            ascent = CTFontGetAscent(font)
-            descent = CTFontGetDescent(font)
-            let cap = CTFontGetCapHeight(font)
-            capHeight = cap > 0 && cap.isFinite ? cap : 0.7 * em
+            let em = DCPOverlayGeometry.fontPixelSize(dcpPoints: layout.fontPoints, pictureHeight: height)
+            ownFont = Self.resolveFont(layout.font, size: em, isBold: layout.isBold)
+            isEstimate = ownFont == nil
         }
 
         static func resolveFont(_ source: FontSource, size: CGFloat, isBold: Bool) -> CTFont? {
@@ -394,189 +515,136 @@ public enum SubtitleOverlapCheck {
             }
         }
 
-        /// The rows `sub` puts on screen, each placed as the file does. Rows
-        /// whose position cannot be known are left out.
-        func rows(for sub: Subtitle, in track: Track) -> [Row] {
-            let p = track.effectivePosition(for: sub)
-            let cue = DCPResolvedPosition(vertical: p.vertical, horizontal: p.horizontal, alignment: p.alignment)
-            let lines = DCPLineResolver.lines(for: sub, cuePosition: cue)
-            let blocks = InlineStyling.completingLinePositions(sub.textBlocks, cueVertical: cue.vertical)
-            let placedLineByLine = blocks.contains { $0.verticalPosition != nil || $0.horizontalPosition != nil }
-            let sources = blocks.filter { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        /// The font at a DCP size: the package's, else the stand-in.
+        func face(points: Double) -> Face {
+            let points = Layout.sanePoints(points) ?? question.layout.fontPoints
+            if let known = faces[points] { return known }
+            let em = DCPOverlayGeometry.fontPixelSize(dcpPoints: points, pictureHeight: height)
+            let font: CTFont
+            let capHeight: CGFloat
+            if let ownFont {
+                font = CTFontCreateCopyWithAttributes(ownFont, em, nil, nil)
+                let cap = CTFontGetCapHeight(font)
+                capHeight = cap > 0 && cap.isFinite ? cap : Self.estimatedCapHeight * em
+            } else {
+                font = DCPLineLayout.rendererFont(size: em, isBold: question.layout.isBold)
+                capHeight = Self.estimatedCapHeight * em
+            }
+            let face = Face(font: font, em: em, ascent: CTFontGetAscent(font),
+                            descent: CTFontGetDescent(font), capHeight: capHeight)
+            faces[points] = face
+            return face
+        }
 
+        /// The rows `sub` puts on screen: where its file puts them when that
+        /// is the question and the cue is still as imported, else where the
+        /// exporter writes them. Lines with nothing to draw are left out.
+        func rows(for sub: Subtitle, in track: Track) -> [Row] {
+            let layout = question.layout
             var out: [Row] = []
-            for (k, line) in lines.enumerated() {
-                let textRows = Self.splitRows(line.segments)
-                    .filter { !$0.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                guard !textRows.isEmpty else { continue }
-                if placedLineByLine {
-                    // One <Text> per line; a line break inside one is not
-                    // something the check can place.
-                    guard sources.count == lines.count, textRows.count == 1 else { continue }
-                    let block = sources[k]
-                    let anchor = block.dcpAnchor
-                    let vertical: Vertical?
-                    if let anchor, anchor.vertical == block.verticalPosition {
-                        vertical = .anchored(anchor.valign, anchor.vposition)
-                    } else if block.verticalPosition != nil || blocks.count == 1 {
-                        vertical = Self.written(line.vertical, base: baseVPosition)
-                    } else {
-                        vertical = nil   // hung from the cue among placed lines: stacked by the exporter
-                    }
-                    let horizontal: (DCPLineAnchor.Align, Double)
-                    if let anchor, anchor.horizontal == block.horizontalPosition {
-                        horizontal = (anchor.halign, anchor.hposition)
-                    } else {
-                        horizontal = Self.written(line.horizontal, alignment: line.alignment)
-                    }
-                    if let vertical, let row = row(line: k, vertical: vertical, horizontal: horizontal,
-                                                   segments: textRows[0]) {
+            if question.judgement == .file, let anchors = track.dcpFileAnchors(for: sub) {
+                for (k, (block, anchor)) in zip(sub.textBlocks, anchors).enumerated() {
+                    let segments = anchor.baseText.map { [TextSegment(text: $0, style: [])] } ?? block.segments
+                    if let row = row(line: k, valign: anchor.valign, vposition: anchor.vposition,
+                                     halign: anchor.halign, hposition: anchor.hposition,
+                                     segments: segments, points: anchor.fontSize ?? layout.fontPoints) {
                         out.append(row)
                     }
-                } else {
-                    let horizontal = Self.written(line.horizontal, alignment: line.alignment)
-                    for (r, segments) in textRows.enumerated() {
-                        let vertical: Vertical? = textRows.count == 1
-                            ? Self.written(line.vertical, base: baseVPosition)
-                            : .stacked(key: "\(line.vertical)|\(textRows.count)", index: r)
-                        let shown = stackBaseline(line.vertical, row: r, of: textRows.count)
-                        if let vertical, let row = row(line: k, vertical: vertical, horizontal: horizontal,
-                                                       segments: segments, stackBaseline: shown) {
-                            out.append(row)
-                        }
-                    }
+                }
+                return out
+            }
+            let written = DCPWrittenPlacement.lines(of: sub, in: track, settings: question.settings,
+                                                    dialect: question.dialect)
+            for (k, line) in written.enumerated() {
+                // The numbers as they are in the file: to the tenth written.
+                guard let vposition = Double(line.vposition), let hposition = Double(line.hposition)
+                else { continue }
+                if let row = row(line: k, valign: Self.align(line.valign), vposition: vposition,
+                                 halign: Self.align(line.halign), hposition: hposition,
+                                 segments: line.block.segments, points: layout.fontPoints) {
+                    out.append(row)
                 }
             }
             return out
         }
 
-        /// What the exporters write for a model position on a line of its
-        /// own (`DCPVertical`); nil for the positions they do not write as
-        /// one line (teletext rows, line shifts).
-        static func written(_ v: VerticalPosition, base: Double) -> Vertical? {
-            switch v {
-            case .percentage, .safeArea:
-                let a = DCPVertical.attributes(vertical: v, baseVPosition: base)
-                switch a.valign {
-                case "top": return .anchored(.top, a.vposition)
-                case "center": return .anchored(.center, a.vposition)
-                default: return .anchored(.bottom, a.vposition)
-                }
-            case .row, .lineShift:
-                return nil
-            }
+        static func align(_ word: String) -> DCPLineAnchor.Align {
+            DCPLineAnchor.Align(rawValue: word) ?? .center
         }
 
-        static func written(_ h: HorizontalPosition, alignment: TextAlignment) -> (DCPLineAnchor.Align, Double) {
-            let a = DCPHorizontal.attributes(horizontal: h, alignment: alignment)
-            switch a.halign {
-            case "left": return (.left, a.hposition)
-            case "right": return (.right, a.hposition)
-            default: return (.center, a.hposition)
+        /// One `<Text>` placed: measured unwrapped (a projector does not
+        /// wrap), positioned by its anchor.
+        func row(line: Int, valign: DCPLineAnchor.Align, vposition: Double,
+                 halign: DCPLineAnchor.Align, hposition: Double,
+                 segments: [TextSegment], points: Double) -> Row? {
+            guard vposition.isFinite, hposition.isFinite else { return nil }
+            // A line break inside one <Text> is white space to a player.
+            let segments = segments.map { seg -> TextSegment in
+                var seg = seg
+                seg.text = seg.text.replacingOccurrences(of: "\n", with: " ")
+                return seg
             }
-        }
-
-        static func splitRows(_ segments: [TextSegment]) -> [[TextSegment]] {
-            var rows: [[TextSegment]] = [[]]
-            for seg in segments {
-                for (i, part) in seg.text.components(separatedBy: "\n").enumerated() {
-                    if i > 0 { rows.append([]) }
-                    if !part.isEmpty { rows[rows.count - 1].append(TextSegment(text: part, style: seg.style)) }
-                }
-            }
-            return rows
-        }
-
-        /// One row placed: measured unwrapped (a projector does not wrap),
-        /// positioned by its anchor.
-        /// Where a row of a stacked block is shown in a finding: a line pitch
-        /// of 1.2 em from the block's anchor. Never used for a verdict.
-        func stackBaseline(_ v: VerticalPosition, row r: Int, of n: Int) -> CGFloat {
-            let pitch = 1.2 * em
-            guard case .anchored(let align, let pos)? = Self.written(v, base: baseVPosition) else {
-                return height * (1 - CGFloat(baseVPosition) / 100) - CGFloat(n - 1 - r) * pitch
-            }
-            let f = CGFloat(pos) / 100
-            switch align {
-            case .top: return height * f + ascent + CGFloat(r) * pitch
-            case .center: return height * (0.5 + f) + (CGFloat(r) - CGFloat(n - 1) / 2) * pitch
-            default: return height * (1 - f) - CGFloat(n - 1 - r) * pitch
-            }
-        }
-
-        func row(line: Int, vertical: Vertical, horizontal: (DCPLineAnchor.Align, Double),
-                 segments: [TextSegment], stackBaseline: CGFloat = 0) -> Row? {
-            guard horizontal.1.isFinite else { return nil }
-            let string = DCPLineLayout.attributed(segments, font: font, color: CGColor(gray: 1, alpha: 1),
+            guard !segments.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return nil }
+            let face = face(points: points)
+            let string = DCPLineLayout.attributed(segments, font: face.font, color: CGColor(gray: 1, alpha: 1),
                                                   alignment: .left, applyRunColors: false)
             let ctLine = CTLineCreateWithAttributedString(string)
             var w = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
             guard w.isFinite, w > 0 else { return nil }
             if isEstimate { w *= Self.narrowFactor }
 
-            let h = CGFloat(horizontal.1) / 100
+            let h = CGFloat(hposition) / 100
             let minX: CGFloat
-            switch horizontal.0 {
+            switch halign {
             case .left: minX = width * h
             case .right: minX = width * (1 - h) - w
             default: minX = width * (0.5 + h) - w / 2
             }
 
+            let f = CGFloat(vposition) / 100
             let baselines: [CGFloat]
-            switch vertical {
-            case .anchored(let align, let v):
-                guard v.isFinite else { return nil }
-                let f = CGFloat(v) / 100
-                switch align {
-                case .top:
-                    // The anchor is the top of the text: of its ascent, or of
-                    // its capitals.
-                    baselines = [height * f + ascent, height * f + capHeight]
-                case .center:
-                    // The centre of the text, or its baseline (the reading
-                    // `DCPSMPTEExporter` follows).
-                    baselines = [height * (0.5 + f) + (ascent - descent) / 2, height * (0.5 + f)]
-                default:
-                    baselines = [height * (1 - f)]
-                }
-            case .stacked:
-                // Only compared with the same row of an identical stack, and
-                // never against an anchored line.
-                baselines = [stackBaseline]
+            switch valign {
+            case .top:
+                // The anchor is the top of the text: of its ascent, or of
+                // its capitals.
+                baselines = [height * f + face.ascent, height * f + face.capHeight]
+            case .center:
+                // The centre of the text, or its baseline (the reading
+                // `DCPWrittenPlacement` follows).
+                baselines = [height * (0.5 + f) + (face.ascent - face.descent) / 2, height * (0.5 + f)]
+            default:
+                baselines = [height * (1 - f)]
             }
-            let box = CGRect(x: minX, y: baselines[0] - ascent, width: w, height: ascent + descent)
-            return Row(line: line, vertical: vertical, baselines: baselines,
-                       minX: minX, maxX: minX + w, box: box)
+            let box = CGRect(x: minX, y: baselines[0] - face.ascent, width: w,
+                             height: face.ascent + face.descent)
+            return Row(line: line, valign: valign, baselines: baselines, minX: minX, maxX: minX + w,
+                       em: face.em, capHeight: face.capHeight, box: box)
         }
 
         /// The overlap of two rows' cap bands when it exceeds the tolerances
         /// on both axes — under every reading of their anchors.
-        func collision(_ a: Row, _ b: Row) -> Hit? {
+        static func collision(_ a: Row, _ b: Row) -> Hit? {
+            let em = min(a.em, b.em)
             let across = min(a.maxX, b.maxX) - max(a.minX, b.minX)
-            guard across > Self.touchingWidth * em else { return nil }
+            guard across > touchingWidth * em else { return nil }
 
-            let pairs: [(CGFloat, CGFloat)]
-            switch (a.vertical, b.vertical) {
-            case (.stacked(let ka, let ia), .stacked(let kb, let ib)):
-                guard ka == kb, ia == ib else { return nil }
-                pairs = [(a.baselines[0], a.baselines[0])]
-            case (.anchored(let alignA, _), .anchored(let alignB, _)):
-                if alignA == alignB {
-                    pairs = zip(a.baselines, b.baselines).map { ($0, $1) }
-                } else {
-                    pairs = a.baselines.flatMap { x in b.baselines.map { (x, $0) } }
-                }
-            default:
-                return nil   // one known, one not: no verdict
+            // One player reads one anchor one way for every line; two
+            // different anchors are read independently.
+            let pairs: [(CGFloat, CGFloat)] = a.valign == b.valign
+                ? zip(a.baselines, b.baselines).map { ($0, $1) }
+                : a.baselines.flatMap { x in b.baselines.map { (x, $0) } }
+            func band(_ ba: CGFloat, _ bb: CGFloat) -> (top: CGFloat, depth: CGFloat) {
+                let top = max(ba - a.capHeight, bb - b.capHeight)
+                return (top, min(ba, bb) - top)
             }
-            let allowed = capHeight - Self.brushingDepth * em
-            guard !pairs.isEmpty, pairs.allSatisfy({ abs($0.0 - $0.1) < allowed }) else { return nil }
+            guard !pairs.isEmpty,
+                  pairs.allSatisfy({ band($0.0, $0.1).depth > brushingDepth * em })
+            else { return nil }
 
-            let (ba, bb) = pairs[0]
-            let top = max(ba, bb) - capHeight
-            let rect = CGRect(x: max(a.minX, b.minX), y: top,
-                              width: across, height: min(ba, bb) - top)
-            let smaller = min(a.maxX - a.minX, b.maxX - b.minX) * capHeight
+            let shown = band(pairs[0].0, pairs[0].1)
+            let rect = CGRect(x: max(a.minX, b.minX), y: shown.top, width: across, height: shown.depth)
+            let smaller = min(a.maxX - a.minX, b.maxX - b.minX) * min(a.capHeight, b.capHeight)
             let fraction = smaller > 0 ? Double(rect.width * rect.height / smaller) : 1
             return Hit(rect: rect, fraction: min(1, max(0, fraction)))
         }
@@ -591,7 +659,8 @@ public enum SubtitleOverlapCheck {
 
     /// One finding per cue drawn over something — the later-starting cue of
     /// each pair, which is where the overlap begins — naming up to three
-    /// others; then, if the check stopped early, one saying so.
+    /// others; then, if the check stopped early or could not compare every
+    /// pair, one saying so.
     static func perCueIssues(_ report: Report, in track: Track) -> [ConformanceIssue] {
         let subs = track.subtitles
         var byCue: [Int: [Collision]] = [:]
@@ -611,17 +680,28 @@ public enum SubtitleOverlapCheck {
             issues.append(ConformanceIssue(severity: .warning, kind: .overlapOnScreen, cueNumbers: [],
                                            title: title, detail: cutNote, fix: fix))
         }
+        if let note = crowdedNote(report) {
+            issues.append(ConformanceIssue(severity: .warning, kind: .overlapOnScreen, cueNumbers: [],
+                                           title: title, detail: note, fix: fix))
+        }
         return issues
     }
 
     /// One finding for the whole track, counting the cues drawn over another.
     static func summaryIssue(_ report: Report, in track: Track) -> ConformanceIssue? {
-        guard let first = report.collisions.first else { return nil }
+        guard let first = report.collisions.first else {
+            // Nothing found, but not everything was compared: say so.
+            return crowdedNote(report).map {
+                ConformanceIssue(severity: .warning, kind: .overlapOnScreen, cueNumbers: [],
+                                 title: title, detail: $0, fix: fix)
+            }
+        }
         let cues = Array(Set(report.collisions.map { $0.secondIndex + 1 })).sorted()
         let cueCountText = String(cues.count)
         let example = describe(first, in: track.subtitles)
         var detail = String(localized: "Subtitles drawn over another one on screen at the same time: \(cueCountText). First: \(example)")
         if report.isCut { detail += " " + cutNote }
+        if let note = crowdedNote(report) { detail += " " + note }
         if report.isEstimate { detail += " " + estimateNote }
         return ConformanceIssue(severity: .warning, kind: .overlapOnScreen, cueNumbers: cues,
                                 title: title, detail: detail, fix: fix)
@@ -651,6 +731,15 @@ public enum SubtitleOverlapCheck {
     static var cutNote: String {
         let limitText = String(maxCuesReported)
         return String(localized: "The check stopped after \(limitText) subtitles drawn over another: there are more. Check the track on the picture.")
+    }
+
+    /// More cues on screen at once than each is compared with: where, so
+    /// the passage can be looked at.
+    static func crowdedNote(_ report: Report) -> String? {
+        guard let at = report.crowdedAt else { return nil }
+        let limitText = String(examinedPerCue)
+        let atTimecode = at.smpteString
+        return String(localized: "More than \(limitText) subtitles are on screen at the same time from \(atTimecode): each was compared with the \(limitText) before it only. Check that passage on the picture.")
     }
 
     static var fix: String {

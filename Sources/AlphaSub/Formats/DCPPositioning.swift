@@ -180,4 +180,44 @@ enum DCPTextTree {
         }
         return name
     }
+
+    /// Both dialects draw a `<Font>` with no `Size` at 42 points.
+    static let defaultFontSize = 42.0
+
+    /// The font size in effect on a `<Text>` — `Size` of the nearest `<Font>`
+    /// that encloses it and states one, else the dialects' default — when
+    /// that is not `documentSize`, the size the track is recorded with (the
+    /// document's first `<Font Size>`). `nil` when the line is drawn at the
+    /// track's size, which is every line of an ordinary file. A `<Font Size>`
+    /// *inside* the `<Text>`, around some of its words, is not read.
+    static func nestedFontSize(of text: XMLElement, documentSize: String?) -> Double? {
+        func number(_ raw: String?) -> Double? {
+            raw.flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        var inEffect = defaultFontSize
+        var node = text.parent
+        while let element = node as? XMLElement {
+            if localName(element.name) == "Font",
+               let raw = element.attribute(forName: "Size")?.stringValue {
+                guard let size = number(raw) else { return nil }
+                inEffect = size
+                break
+            }
+            node = element.parent
+        }
+        let recorded = documentSize == nil ? defaultFontSize : number(documentSize)
+        return recorded == inEffect ? nil : inEffect
+    }
+
+    /// Note on every line anchor the alignment its cue has now that the
+    /// import is complete, so `Track.dcpFileAnchors(for:)` can tell a cue
+    /// re-aligned since. Called last by both importers.
+    static func sealAnchors(of track: inout Track) {
+        for s in track.subtitles.indices {
+            let alignment = track.effectivePosition(for: track.subtitles[s]).alignment
+            for b in track.subtitles[s].textBlocks.indices {
+                track.subtitles[s].textBlocks[b].dcpAnchor?.alignment = alignment
+            }
+        }
+    }
 }

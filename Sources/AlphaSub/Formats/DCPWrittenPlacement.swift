@@ -1,0 +1,206 @@
+import Foundation
+import AlphaSubCore
+
+/// Where the two DCP exporters put each line of a cue: the attribute values
+/// of every `<Text>`, decided in one place.
+///
+/// `DCPSMPTEExporter` and `DCPInterOpExporter` each used to hold this; it is
+/// here, moved and not rewritten, so the on-screen overlap check
+/// (`SubtitleOverlapCheck`) can ask where a line *will be written* by calling
+/// the very code that writes it. Nothing a file contains changes with the
+/// move — `DCPExportGoldenTests` pins both formats.
+enum DCPWrittenPlacement {
+
+    enum Dialect: Equatable { case smpte, interop }
+
+    /// The track-wide numbers both exporters place by.
+    struct Settings: Equatable {
+        /// The baseline line for safe-area stacking, as a percentage up from
+        /// the bottom edge: the explicit export option, then the track's
+        /// default vertical position (set via the DCP Subtitle Settings sheet
+        /// — stored as `.percentage` with 0 = bottom, 100 = top, the same
+        /// convention), then 8.0.
+        var baseVPosition: Double
+        var lineHeight: Double
+        /// "From these settings": the dialog's layout replaces every cue's.
+        var placeFromSettings: Bool
+        /// What lines of this track stack by: the gap its own cues use, when
+        /// they state one (a DCP import does), else this export's line height.
+        var stackSpacing: Double
+
+        init(track: Track, options opts: ExportOptions) {
+            baseVPosition = {
+                if let v = opts.vPosition { return v }
+                if case .percentage(let pct) = track.defaultVerticalPosition {
+                    return max(0.0, min(100.0, pct))
+                }
+                return 8.0
+            }()
+            lineHeight = opts.lineHeight ?? 7.0
+            placeFromSettings = DCPPositionSource(opts) == .settings
+            stackSpacing = LayoutConsensus.lineSpacing(of: track.subtitles) ?? lineHeight
+        }
+    }
+
+    /// One `<Text>` as it is written: the line and its four position
+    /// attributes, formatted.
+    struct Line {
+        let block: TextBlock
+        let valign: String
+        let vposition: String
+        let halign: String
+        let hposition: String
+    }
+
+    /// The lines of `sub` in the order they are written, each with the
+    /// attributes the exporter of `dialect` gives it.
+    static func lines(of sub: Subtitle, in track: Track, settings: Settings, dialect: Dialect) -> [Line] {
+        let baseVPosition = settings.baseVPosition
+        let lineHeight = settings.lineHeight
+        let placeFromSettings = settings.placeFromSettings
+        // Where each cue's placement comes from.
+        //
+        // "As authored" defers to the cue: a custom position set in the
+        // editor, or one that came in with an imported file, wins — which
+        // is right for a track someone has spotted by hand.
+        //
+        // It is also why the V position in this dialog could look broken.
+        // A cue carrying `.percentage` ignores the dialog entirely, and the
+        // DCP Subtitle Settings sheet writes the track default as
+        // `.percentage` too — so once that sheet had been opened, the
+        // dialog's V position had no effect on anything, with nothing on
+        // screen to say so. "From these settings" is the way back: it
+        // replaces every cue's placement with the layout below.
+        let effective = placeFromSettings
+            ? (vertical: VerticalPosition.percentage(baseVPosition),
+               horizontal: track.defaultHorizontalPosition,
+               alignment: track.defaultAlignment)
+            : track.effectivePosition(for: sub)
+
+        // A line with no position of its own takes the cue's. Where that is
+        // also where a placed line of the same cue sits, the two would be
+        // written on one Vposition — a delivered package with two lines
+        // drawn over each other (AlphaSUB #81, a line added by hand to a
+        // cue that came from a DCP). Such a cue is placed again, whole.
+        let blocks = InlineStyling.completingLinePositions(sub.textBlocks, cueVertical: effective.vertical,
+                                                           lineSpacing: settings.stackSpacing)
+        return blocks.enumerated().map { (blockIdx, block) in
+            // A line that arrived with its own position keeps it. DCP writes
+            // Vposition on EVERY <Text>, so an imported cue already knows
+            // where each of its lines belongs; recomputing them from the
+            // cue's anchor plus a fixed line height silently rewrote the
+            // file — lines authored 6 % apart were re-exported 7 % apart,
+            // this exporter's default, and the delivered package no longer
+            // matched what was authored. The reader has honoured per-line
+            // positions all along; this is the writer catching up.
+            //
+            // "From these settings" is the one mode where the dialog's
+            // layout is *meant* to replace what the lines carry, so it
+            // still stacks from the base by `lineHeight`.
+            let ownsLine = !placeFromSettings && block.verticalPosition != nil
+            let lineVertical = ownsLine ? block.verticalPosition! : effective.vertical
+            let lineHorizontal = (placeFromSettings ? nil : block.horizontalPosition) ?? effective.horizontal
+            let vpos = ownsLine
+                ? vposition(lineVertical, blockIndex: 0, totalBlocks: 1, baseVPosition: baseVPosition,
+                            lineHeight: lineHeight, dialect: dialect)
+                : vposition(effective.vertical, blockIndex: blockIdx, totalBlocks: blocks.count,
+                            baseVPosition: baseVPosition, lineHeight: lineHeight, dialect: dialect)
+            let placement = DCPHorizontal.attributes(horizontal: lineHorizontal, alignment: effective.alignment)
+            return Line(block: block,
+                        valign: valign(lineVertical),
+                        vposition: vpos,
+                        halign: placement.halign,
+                        hposition: String(format: "%.1f", placement.hposition))
+        }
+    }
+
+    /// `Valign` (`VAlign` in InterOp): the same word in both dialects.
+    static func valign(_ pos: VerticalPosition) -> String {
+        switch pos {
+        case .safeArea(.top): return "top"
+        case .safeArea(.center): return "center"
+        default: return "bottom"
+        }
+    }
+
+    static func vposition(_ pos: VerticalPosition, blockIndex: Int, totalBlocks: Int,
+                          baseVPosition: Double, lineHeight: Double, dialect: Dialect) -> String {
+        switch dialect {
+        case .smpte:
+            return smpteVPosition(pos, blockIndex: blockIndex, totalBlocks: totalBlocks,
+                                  baseVPosition: baseVPosition, lineHeight: lineHeight)
+        case .interop:
+            return interopVPosition(pos, blockIndex: blockIndex, totalBlocks: totalBlocks,
+                                    baseVPosition: baseVPosition, lineHeight: lineHeight)
+        }
+    }
+
+    private static func smpteVPosition(_ pos: VerticalPosition, blockIndex: Int, totalBlocks: Int, baseVPosition: Double = 8.0, lineHeight: Double = 7.0) -> String {
+        switch pos {
+        case .percentage(let pct):
+            // Our model: 0 = bottom, 100 = top. SMPTE 428-7 with Valign=bottom
+            // counts up from the bottom edge — the same convention, so the
+            // percentage exports verbatim (clamped to [1, 100]).
+            // The stored percentage is the BASELINE (bottom-most) line; earlier
+            // blocks stack upward by `lineHeight` so a multi-line custom-positioned
+            // cue renders like a regular bottom-anchored cue (top line higher).
+            let base = pct
+            let vpos = base + Double(totalBlocks - 1 - blockIndex) * lineHeight
+            return String(format: "%.1f", max(1.0, min(100.0, vpos)))
+        case .row(let r):
+            return String(r)
+        case .safeArea(.bottom):
+            if totalBlocks == 2 {
+                return String(format: "%.1f", blockIndex == 0 ? (baseVPosition + lineHeight) : baseVPosition)
+            }
+            return String(format: "%.1f", baseVPosition)
+        case .safeArea(.center):
+            // ST 428-7 Table 6: with Valign="center", Vposition is the
+            // baseline's offset FROM the centre, positive = down. "50.0" put
+            // every line on the picture's bottom edge. Lines stack about the
+            // centre, the top one first (negative).
+            let offset = (Double(blockIndex) - Double(totalBlocks - 1) / 2) * lineHeight
+            return String(format: "%.1f", offset)
+        case .safeArea(.top):
+            // Valign="top" measures DOWN from the top edge (Table 6), so the
+            // margin is written as it is — "100 − margin" put a top cue at the
+            // bottom of the screen. Lines stack downward from the top one.
+            return String(format: "%.1f", baseVPosition + Double(blockIndex) * lineHeight)
+        default:
+            return String(format: "%.1f", baseVPosition)
+        }
+    }
+
+    /// VPosition: PERCENT of screen height measured from the VAlign anchor
+    /// (the validated sample uses VPosition="8.0" VAlign="bottom" = 8 % above
+    /// the bottom edge) — not a 0–1 fraction from the top.
+    private static func interopVPosition(_ pos: VerticalPosition, blockIndex: Int, totalBlocks: Int, baseVPosition: Double = 8.0, lineHeight: Double = 7.0) -> String {
+        switch pos {
+        case .percentage(let pct):
+            // Our model: 0 = bottom, 100 = top — the same convention as a
+            // bottom-anchored VPosition, so the percentage exports verbatim.
+            // The stored percentage is the BASELINE (bottom-most) line; earlier
+            // blocks stack upward by `lineHeight` so a multi-line custom-positioned
+            // cue renders like a regular bottom-anchored cue (top line higher).
+            let base = pct
+            let vpos = base + Double(totalBlocks - 1 - blockIndex) * lineHeight
+            return String(format: "%.1f", max(0.0, min(100.0, vpos)))
+        case .safeArea(.center):
+            // CineCanvas (TI sheet 20): a positive VPosition shifts the centre
+            // DOWN. Lines stack about the centre, the top one first
+            // (negative) — every line used to be written at 0, one on top of
+            // the other.
+            let offset = (Double(blockIndex) - Double(totalBlocks - 1) / 2) * lineHeight
+            return String(format: "%.1f", offset)
+        case .safeArea(.top):
+            // Measured down from the top edge; lines stack downward from the
+            // top one instead of all sharing its VPosition.
+            return String(format: "%.1f", baseVPosition + Double(blockIndex) * lineHeight)
+        default: // bottom-anchored default, lines stacked upward
+            if totalBlocks == 2 {
+                return String(format: "%.1f", blockIndex == 0 ? (baseVPosition + lineHeight) : baseVPosition)
+            }
+            return String(format: "%.1f", baseVPosition)
+        }
+    }
+}
