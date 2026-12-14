@@ -187,26 +187,11 @@ public enum DCPPackageWriter {
             cplReleaseTerritory(isdcfName: territory)
         }
 
-        /// The ISDCF territory registry's pairs whose two spellings differ:
-        /// the code written in a DCNC name ("DCNC Code (For CTT)") and the
-        /// tag written in the CPL's ReleaseTerritory ("ReleaseTerritory Tag
-        /// (For DCP Metadata)"). Source: https://www.isdcf.com/registry/territories/
-        ///
-        /// Only the pairs whose CPL tag needs no `scope` attribute. Dubai
-        /// (`DU`/`AE-DU`), UK and Ireland (`UKI`/`901`), the CIS (`CIS`/`900`),
-        /// Kosovo (`ZK`/`XK`) and Crimea (`XC`) are registered with an ISDCF
-        /// scope URI, which the writer does not emit, so mapping their value
-        /// alone would write a tag that claims the RFC 5646 meaning instead;
-        /// they pass through.
-        public static let isdcfTerritoryPairs: [(name: String, cpl: String)] = [
-            ("INT", "001"),   // International
-            ("UK", "GB"),     // United Kingdom
-            ("NAM", "003"),   // North America
-            ("LAS", "419"),   // Latin America
-            ("ANT", "AN"),    // Netherlands Antilles
-            ("CS", "RS"),     // Serbia
-            ("CUW", "CW"),    // Curacao
-        ]
+        /// The ISDCF territory registry's pairs whose two spellings differ —
+        /// `ISDCFNameBuilder.territoryPairs`, the one copy of the table.
+        public static var isdcfTerritoryPairs: [(name: String, cpl: String)] {
+            ISDCFNameBuilder.territoryPairs
+        }
 
         /// CPL `ReleaseTerritory` for the territory code of a DCNC name:
         /// `INT` → `001`, `UK` → `GB` (and the other registry pairs in

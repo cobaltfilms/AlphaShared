@@ -13,18 +13,40 @@ final class ISDCFTerritoryMappingTests: XCTestCase {
 
     private typealias Meta = DCPPackageWriter.CompositionMetadata
 
-    func testTheNamingListOffersUKAndKeepsARowForStoredGB() {
+    func testTheNamingListOffersUKAndAStoredGBFindsIt() {
         let codes = ISDCFNameBuilder.commonTerritories.map(\.code)
         XCTAssertTrue(codes.contains("UK"))
+        XCTAssertFalse(codes.contains("GB"), "GB is the CPL's spelling, not the name's")
         XCTAssertEqual(ISDCFNameBuilder.commonTerritories.first { $0.code == "UK" }?.name,
                        "United Kingdom")
-        // Projects saved before the change store GB; their value keeps a row,
-        // after UK so UK is what a new choice finds first.
-        let uk = try? XCTUnwrap(codes.firstIndex(of: "UK"))
-        let gb = try? XCTUnwrap(codes.firstIndex(of: "GB"))
-        XCTAssertNotNil(gb)
-        if let uk, let gb { XCTAssertLessThan(uk, gb) }
-        XCTAssertEqual(Set(codes).count, codes.count)
+        // Projects saved before the change store GB: it finds the UK row.
+        XCTAssertEqual(ISDCFNameBuilder.territoryRow(matching: "GB")?.code, "UK")
+        XCTAssertEqual(ISDCFNameBuilder.territoryRow(matching: "gb")?.code, "UK")
+        XCTAssertEqual(ISDCFNameBuilder.territoryRow(matching: "001")?.code, "INT")
+        XCTAssertEqual(ISDCFNameBuilder.territoryRow(matching: "BE")?.code, "BE")
+        XCTAssertNil(ISDCFNameBuilder.territoryRow(matching: "Somewhere"))
+    }
+
+    /// No stored value builds a name with the CPL spelling: GB is written UK
+    /// in the name and reaches the CPL as GB, the registry's rule.
+    func testAStoredGBBuildsAUKName() {
+        var b = ISDCFNameBuilder(title: "AQuietSea")
+        for stored in ["GB", "gb", "UK"] {
+            b.territory = stored
+            XCTAssertEqual(b.segments().first { $0.field == .territoryRating }?.value, "UK", stored)
+        }
+        for stored in ["GB", "UK", "uk"] {
+            XCTAssertEqual(Meta.releaseTerritory(isdcf: stored), "GB", stored)
+        }
+        b.territory = "001"
+        XCTAssertEqual(b.segments().first { $0.field == .territoryRating }?.value, "INT")
+        b.territory = "BE"; b.rating = "AL"
+        XCTAssertEqual(b.segments().first { $0.field == .territoryRating }?.value, "BE-AL")
+    }
+
+    func testThePairsHaveOneHome() {
+        XCTAssertEqual(Meta.isdcfTerritoryPairs.map(\.name), ISDCFNameBuilder.territoryPairs.map(\.name))
+        XCTAssertEqual(Meta.isdcfTerritoryPairs.map(\.cpl), ISDCFNameBuilder.territoryPairs.map(\.cpl))
     }
 
     /// Whichever row is picked, the CPL gets a valid tag.

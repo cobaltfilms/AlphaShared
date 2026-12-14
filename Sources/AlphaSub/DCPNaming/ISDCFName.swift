@@ -587,19 +587,55 @@ public struct ISDCFNameBuilder {
     /// Territory codes for the NAME's territory field — the ISDCF registry's
     /// "DCNC Code" column, which is not always the CPL's ReleaseTerritory:
     /// the United Kingdom is `UK` here and `GB` in the CPL, International is
-    /// `INT` here and `001` there. The CPL side of each pair is
-    /// `DCPPackageWriter.CompositionMetadata.cplReleaseTerritory(isdcfName:)`.
+    /// `INT` here and `001` there (`territoryPairs`).
     ///
-    /// `GB` keeps a row of its own, after the others: this list offered it
-    /// for the United Kingdom until 2026-12, so projects store it, and a
-    /// stored value must always find its row. Both reach the CPL as `GB`.
+    /// `GB` has no row: it is the CPL spelling, and a name built from it would
+    /// not be the registry's. This list offered it until 2026-12, so projects
+    /// store it; `territoryRow(matching:)` finds the `UK` row for it, and the
+    /// builder writes `UK` in the name either way.
     public static let commonTerritories: [(code: String, name: String)] = [
         ("INT", "International"), ("BE", "Belgium"), ("FR", "France"),
         ("NL", "Netherlands"), ("DE", "Germany"), ("UK", "United Kingdom"),
         ("US", "United States"), ("ES", "Spain"), ("IT", "Italy"),
         ("CH", "Switzerland"), ("LU", "Luxembourg"), ("CA", "Canada"),
-        ("GB", "United Kingdom (CPL spelling; the name code is UK)"),
     ]
+
+    /// The ISDCF territory registry's pairs whose two spellings differ:
+    /// the code written in a DCNC name ("DCNC Code (For CTT)") and the tag
+    /// written in the CPL's ReleaseTerritory ("ReleaseTerritory Tag (For DCP
+    /// Metadata)"). Source: https://www.isdcf.com/registry/territories/
+    ///
+    /// Only the pairs whose CPL tag needs no `scope` attribute. Dubai
+    /// (`DU`/`AE-DU`), UK and Ireland (`UKI`/`901`), the CIS (`CIS`/`900`),
+    /// Kosovo (`ZK`/`XK`) and Crimea (`XC`) are registered with an ISDCF
+    /// scope URI, which the writer does not emit, so mapping their value
+    /// alone would write a tag that claims the RFC 5646 meaning instead; they
+    /// pass through. The package's one copy of the table:
+    /// `DCPPackageWriter.CompositionMetadata` maps the other way with it.
+    public static let territoryPairs: [(name: String, cpl: String)] = [
+        ("INT", "001"),   // International
+        ("UK", "GB"),     // United Kingdom
+        ("NAM", "003"),   // North America
+        ("LAS", "419"),   // Latin America
+        ("ANT", "AN"),    // Netherlands Antilles
+        ("CS", "RS"),     // Serbia
+        ("CUW", "CW"),    // Curacao
+    ]
+
+    /// The name's spelling of a territory: a CPL tag of `territoryPairs`
+    /// becomes its name code (`GB` → `UK`, `001` → `INT`); anything else is
+    /// returned as written. Case-insensitive on input.
+    public static func nameTerritory(_ territory: String) -> String {
+        let key = territory.trimmingCharacters(in: .whitespaces).uppercased()
+        return territoryPairs.first { $0.cpl == key }?.name ?? territory
+    }
+
+    /// The `commonTerritories` row a stored territory belongs to, CPL
+    /// spellings included: a project that stored `GB` finds the `UK` row.
+    public static func territoryRow(matching stored: String) -> (code: String, name: String)? {
+        let code = nameTerritory(stored).uppercased()
+        return commonTerritories.first { $0.code == code }
+    }
 
     /// CamelCase title, alphanumeric, ≤14 chars per DCNC practice. Words
     /// already containing interior capitals ("AQuietSea") keep them.
@@ -677,9 +713,12 @@ public struct ISDCFNameBuilder {
         var lang = "\(audioLanguage.uppercased())-"
             + (preservesSubtitleCase ? subtitleLanguage : subtitleLanguage.uppercased())
         if !captions.isEmpty { lang += "-\(captions.uppercased())" }
+        // The registry's name code, whatever spelling was stored: GB (the CPL
+        // spelling, offered by this list until 2026-12) is written UK.
+        let territoryCode = Self.nameTerritory(territory).uppercased()
         let territoryField = rating.isEmpty
-            ? territory.uppercased()
-            : "\(territory.uppercased())-\(rating)"
+            ? territoryCode
+            : "\(territoryCode)-\(rating)"
         let standardField = standard == .interop ? "IOP" : "SMPTE"
         // `VF-2`, but never `OV-2`: there is only ever one original version, so
         // a number left over from editing a VF is dropped rather than written
