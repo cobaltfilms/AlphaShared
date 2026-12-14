@@ -816,6 +816,10 @@ public struct DCPLinePosition: Equatable {
     /// the emptiness checks that decide whether a line is worth drawing.
     public var text: String { segments.map(\.text).joined() }
 
+    /// How many lines of text this is: one, or — a cue hung whole from its
+    /// position, its lines joined by line breaks — as many as it has.
+    public var lineCount: Int { text.reduce(1) { $1 == "\n" ? $0 + 1 : $0 } }
+
     public init(segments: [TextSegment], vertical: VerticalPosition,
                 horizontal: HorizontalPosition, alignment: TextAlignment) {
         self.segments = segments
@@ -990,6 +994,32 @@ public enum DCPOverlayGeometry {
         Double(max(0, row - 1)) / 24.0
     }
 
+    /// Where the top of a block of `lines` lines hung from a teletext row
+    /// goes, as a fraction of the picture height down from its top edge:
+    /// where the row begins (`rowInsetFraction`) when the block fits under
+    /// it, and otherwise as much higher as it takes for the block to end on
+    /// the bottom edge of the picture — the whole block moves, its lines
+    /// keeping their order and their spacing.
+    ///
+    /// The block is as tall as the DCP writers make it: `lines` steps of
+    /// their line height (`lineHeightFraction`, 7 % unless an export says
+    /// otherwise). A row near the foot of the grid has no room under it for
+    /// that: two lines from row 23 begin at 91.7 % and 98.7 %, the second
+    /// off the picture, and a row past the grid begins below the picture
+    /// altogether.
+    ///
+    /// No margin is kept under the block. The grid has its own foot — the
+    /// last row of a teletext page, 23, ends at 95.8 % — and any margin
+    /// would move the rows a page really uses for its last line (22 and 23,
+    /// one line) off the grid; `SubtitleFrameCompositor` keeps a block on
+    /// the picture the same way, to the edge. A block taller than the
+    /// picture begins at its top edge.
+    public static func rowBlockTopFraction(_ row: Int, lines: Int = 1,
+                                           lineHeightFraction: Double = DCPWrittenPlacement.defaultLineHeight / 100) -> Double {
+        let height = Double(max(1, lines)) * max(0, lineHeightFraction)
+        return max(0, min(rowInsetFraction(row), 1 - height))
+    }
+
     /// Map a resolved vertical position to an anchor + inset fraction.
     ///
     /// `.percentage` is the model convention (0 = bottom, 100 = top of the
@@ -999,8 +1029,13 @@ public enum DCPOverlayGeometry {
     /// above 50 it is top-anchored. The pixel constants of
     /// SubtitleFrameCompositor are expressed as fractions of its 1080-line
     /// reference (topSafePadding 20, lineShiftStep 26).
+    ///
+    /// `lines`: how many lines hang from the position as one block. Only a
+    /// teletext row reads it, to keep a block that does not fit under its
+    /// row on the picture (`rowBlockTopFraction`).
     public static func verticalPlacement(_ pos: VerticalPosition,
-                                         safeAreaBottomFraction: Double = 0.08) -> VerticalPlacement {
+                                         safeAreaBottomFraction: Double = 0.08,
+                                         lines: Int = 1) -> VerticalPlacement {
         switch pos {
         case .safeArea(.top):
             return VerticalPlacement(anchor: .top, insetFraction: 20.0 / 1080.0)
@@ -1015,7 +1050,7 @@ public enum DCPOverlayGeometry {
             }
             return VerticalPlacement(anchor: .bottom, insetFraction: p / 100)
         case .row(let row):
-            return VerticalPlacement(anchor: .top, insetFraction: rowInsetFraction(row))
+            return VerticalPlacement(anchor: .top, insetFraction: rowBlockTopFraction(row, lines: lines))
         case .lineShift(let n):
             let extra = n > 0 ? Double(n) * 26.0 / 1080.0 : 0
             return VerticalPlacement(anchor: .bottom, insetFraction: safeAreaBottomFraction + extra)

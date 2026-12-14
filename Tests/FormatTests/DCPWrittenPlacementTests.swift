@@ -57,6 +57,56 @@ final class DCPWrittenPlacementTests: XCTestCase {
         XCTAssertGreaterThan(compared, 400, "lines compared")
     }
 
+    /// Teletext rows, with blocks that fit under their row and blocks that
+    /// do not and are moved up (the golden track has one row cue, which
+    /// fits): rows 18 to 26 and one past any grid, one to four lines, and
+    /// lines with rows of their own — again exactly what each file says.
+    func testThePublicFunctionSaysWhatBothWritersWriteForRows() throws {
+        var cues: [Subtitle] = []
+        func add(_ lines: Int, row: Int, own: [Int]? = nil) {
+            let start = Int64(cues.count) * 100
+            var cue = Subtitle(startTime: Timecode(totalFrames: start, frameRate: .fps24),
+                               endTime: Timecode(totalFrames: start + 72, frameRate: .fps24),
+                               textBlocks: (1...lines).map { TextBlock(plainText: "Row \(row), line \($0)") },
+                               verticalPosition: .row(row), horizontalPosition: .centered,
+                               alignment: .center, useCustomPosition: true)
+            if let own {
+                for (index, row) in own.enumerated() { cue.textBlocks[index].verticalPosition = .row(row) }
+            }
+            cues.append(cue)
+        }
+        for row in [18, 19, 20, 21, 22, 23, 24, 25, 26, 40] {
+            for lines in 1...4 { add(lines, row: row) }
+        }
+        add(2, row: 24, own: [22, 24])
+        add(3, row: 23, own: [21, 23, 25])
+        let track = Track(name: "A Quiet Sea", language: "en", subtitles: cues, frameRate: .fps24)
+
+        var tuned = ExportOptions()
+        tuned.lineHeight = 5.5
+        tuned.vPosition = 12.5
+        var moved = 0
+        for options in [nil, tuned] as [ExportOptions?] {
+            for dialect in DCPWrittenPlacement.Dialect.allCases {
+                let file = try inFile(track, dialect, options: options)
+                let asked = track.subtitles.map { cue in
+                    DCPWrittenPlacement.lines(of: cue, in: track, options: options, dialect: dialect)
+                        .map { [$0.valign, $0.vposition, $0.halign, $0.hposition] }
+                }
+                XCTAssertEqual(asked, file, "\(dialect)")
+                // The set does hold blocks that were moved: their first line
+                // is not where the grid has the row.
+                for (cue, lines) in zip(track.subtitles, asked) {
+                    guard case .row(let row) = cue.verticalPosition, cue.textBlocks[0].verticalPosition == nil,
+                          let first = lines.first else { continue }
+                    XCTAssertEqual(first[0], "top")
+                    if first[1] != String(format: "%.1f", 100 * Double(row - 1) / 24.0) { moved += 1 }
+                }
+            }
+        }
+        XCTAssertGreaterThan(moved, 40, "blocks moved up, among those compared")
+    }
+
     /// What an app reads from it, spelled out on two cues: the default
     /// export of a three-line cue at the default position, and the numbers
     /// the track and the options give.

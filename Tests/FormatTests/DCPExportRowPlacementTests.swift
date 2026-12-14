@@ -16,7 +16,9 @@ import AlphaSubCore
 /// TOP of its text from `(row − 1) / 24` of the picture height
 /// (`DCPOverlayGeometry.verticalPlacement`), so the first line is written
 /// `Valign="top"` at that height in percent, and each further line one line
-/// height lower, as from the top position.
+/// height lower, as from the top position. A block with no room under its
+/// row is moved up whole, in the preview and in the file alike, until its
+/// last line ends on the picture.
 final class DCPExportRowPlacementTests: XCTestCase {
 
     private enum Dialect: CaseIterable { case smpte, interop }
@@ -90,32 +92,121 @@ final class DCPExportRowPlacementTests: XCTestCase {
 
     /// The lines of a cue go down from its row by the export's line height,
     /// the first line first — the same numbers in both dialects, which both
-    /// count in percent of the picture height. Before, three lines at row 20:
-    /// `bottom 20` three times (ST 428-7), `bottom 8.0` three times (InterOp).
+    /// count in percent of the picture height. Before, three lines at row 18:
+    /// `bottom 18` three times (ST 428-7), `bottom 8.0` three times (InterOp).
     func testTheLinesOfACueGoDownFromItsRow() throws {
         var tuned = ExportOptions()
         tuned.lineHeight = 5.5
         for dialect in Dialect.allCases {
             XCTAssertEqual(try written(cue(lines: 2, at: .row(20)), dialect), ["top 79.2", "top 86.2"])
-            XCTAssertEqual(try written(cue(lines: 3, at: .row(20)), dialect), ["top 79.2", "top 86.2", "top 93.2"])
+            XCTAssertEqual(try written(cue(lines: 3, at: .row(18)), dialect), ["top 70.8", "top 77.8", "top 84.8"])
             XCTAssertEqual(try written(cue(lines: 3, at: .row(2)), dialect), ["top 4.2", "top 11.2", "top 18.2"])
             XCTAssertEqual(try written(cue(lines: 3, at: .row(20)), dialect, options: tuned),
                            ["top 79.2", "top 84.7", "top 90.2"])
         }
     }
 
+    /// A block with no room under its row: the last rows of the grid, and
+    /// rows past it. Written as it stood, the second of two lines from row
+    /// 23 began at 98.7, below the picture, and three lines from row 25 all
+    /// at 100.0, below it and on each other.
+    ///
+    /// The whole block is moved up until its last line ends on the bottom
+    /// edge — a block being as many line heights tall as it has lines (7.0
+    /// each here) — and its lines keep their order and their spacing. A
+    /// block that fits stays on the grid: one line at row 22 or 23.
+    func testABlockThatDoesNotFitUnderItsRowIsMovedUpWhole() throws {
+        let expected: [Int: [[String]]] = [
+            22: [["top 87.5"],
+                 ["top 86.0", "top 93.0"],
+                 ["top 79.0", "top 86.0", "top 93.0"],
+                 ["top 72.0", "top 79.0", "top 86.0", "top 93.0"]],
+            23: [["top 91.7"],
+                 ["top 86.0", "top 93.0"],
+                 ["top 79.0", "top 86.0", "top 93.0"],
+                 ["top 72.0", "top 79.0", "top 86.0", "top 93.0"]],
+            24: [["top 93.0"],
+                 ["top 86.0", "top 93.0"],
+                 ["top 79.0", "top 86.0", "top 93.0"],
+                 ["top 72.0", "top 79.0", "top 86.0", "top 93.0"]],
+            25: [["top 93.0"],
+                 ["top 86.0", "top 93.0"],
+                 ["top 79.0", "top 86.0", "top 93.0"],
+                 ["top 72.0", "top 79.0", "top 86.0", "top 93.0"]],
+        ]
+        for dialect in Dialect.allCases {
+            for (row, byCount) in expected {
+                for (index, lines) in byCount.enumerated() {
+                    XCTAssertEqual(try written(cue(lines: index + 1, at: .row(row)), dialect), lines,
+                                   "row \(row), \(index + 1) lines")
+                }
+            }
+            // The rows a page really ends on keep their place.
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(20)), dialect), ["top 79.2", "top 86.2"])
+            XCTAssertEqual(try written(cue(lines: 3, at: .row(18)), dialect), ["top 70.8", "top 77.8", "top 84.8"])
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(21)), dialect), ["top 83.3", "top 90.3"])
+            // Three lines from row 20 are a fifth of a percent too tall.
+            XCTAssertEqual(try written(cue(lines: 3, at: .row(20)), dialect), ["top 79.0", "top 86.0", "top 93.0"])
+            // Any row past the grid; and the export's own line height.
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(40)), dialect), ["top 86.0", "top 93.0"])
+            var tuned = ExportOptions()
+            tuned.lineHeight = 5.5
+            XCTAssertEqual(try written(cue(lines: 3, at: .row(23)), dialect, options: tuned),
+                           ["top 83.5", "top 89.0", "top 94.5"])
+            // Lines with rows of their own are each a block of one.
+            var own = cue(lines: 2, at: .row(24))
+            own.textBlocks[0].verticalPosition = .row(22)
+            own.textBlocks[1].verticalPosition = .row(24)
+            XCTAssertEqual(try written(own, dialect), ["top 87.5", "top 93.0"])
+        }
+    }
+
+    /// The preview draws from the same function: for every row and number
+    /// of lines the top it hangs the block from is the first line's
+    /// `Vposition`, and `DCPLineLayout.lineFrame` — what places the text on
+    /// the picture — counts the lines of the block it is given.
+    func testThePreviewMovesTheBlockAsTheFileDoes() throws {
+        for row in 1...26 {
+            for count in 1...4 {
+                let preview = DCPOverlayGeometry.verticalPlacement(.row(row), lines: count)
+                XCTAssertEqual(preview.anchor, .top)
+                for dialect in Dialect.allCases {
+                    XCTAssertEqual(try written(cue(lines: count, at: .row(row)), dialect).first,
+                                   "top " + String(format: "%.1f", 100 * preview.insetFraction),
+                                   "row \(row), \(count) lines")
+                }
+                // On the grid whenever the block fits under its row.
+                if DCPOverlayGeometry.rowInsetFraction(row) + 0.07 * Double(count) <= 1 {
+                    XCTAssertEqual(preview.insetFraction, Double(row - 1) / 24.0, "row \(row), \(count) lines")
+                }
+            }
+        }
+        let picture = CGRect(x: 0, y: 100, width: 1998, height: 1000)
+        func top(_ text: String, row: Int) -> CGFloat {
+            DCPLineLayout.lineFrame(for: DCPLinePosition(text: text, vertical: .row(row), horizontal: .centered,
+                                                         alignment: .center),
+                                    textSize: CGSize(width: 400, height: 120), pictureRect: picture).minY
+        }
+        XCTAssertEqual(DCPLinePosition(text: "One\nTwo\nThree", vertical: .row(23), horizontal: .centered,
+                                       alignment: .center).lineCount, 3)
+        XCTAssertEqual(top("One", row: 23), 100 + 1000 * 22.0 / 24.0, accuracy: 0.001)
+        XCTAssertEqual(top("One\nTwo", row: 23), 100 + 860, accuracy: 0.001)
+        XCTAssertEqual(top("One\nTwo\nThree", row: 25), 100 + 790, accuracy: 0.001)
+        XCTAssertEqual(top("One\nTwo", row: 20), 100 + 1000 * 19.0 / 24.0, accuracy: 0.001)
+    }
+
     /// Rows a teletext page does not have. Below 1: the top edge, as the
-    /// preview draws it. Past the last: on down the same grid, and no
-    /// further than the bottom edge (100), where the preview has nothing left
-    /// on the picture either. A stack pushed past the edge stops there too.
+    /// preview draws it — no margin is added that the preview does not
+    /// show. A block taller than the picture begins at its top edge and
+    /// runs out at the foot, where its lines stop at 100.
     func testRowsOffTheGrid() throws {
+        var apart = ExportOptions()
+        apart.lineHeight = 30
         for dialect in Dialect.allCases {
             XCTAssertEqual(try written(cue(lines: 2, at: .row(0)), dialect), ["top 0.0", "top 7.0"])
             XCTAssertEqual(try written(cue(lines: 2, at: .row(-3)), dialect), ["top 0.0", "top 7.0"])
-            XCTAssertEqual(try written(cue(lines: 1, at: .row(24)), dialect), ["top 95.8"])
-            XCTAssertEqual(try written(cue(lines: 1, at: .row(25)), dialect), ["top 100.0"])
-            XCTAssertEqual(try written(cue(lines: 2, at: .row(40)), dialect), ["top 100.0", "top 100.0"])
-            XCTAssertEqual(try written(cue(lines: 3, at: .row(23)), dialect), ["top 91.7", "top 98.7", "top 100.0"])
+            XCTAssertEqual(try written(cue(lines: 5, at: .row(12)), dialect, options: apart),
+                           ["top 0.0", "top 30.0", "top 60.0", "top 90.0", "top 100.0"])
         }
         XCTAssertEqual(DCPOverlayGeometry.verticalPlacement(.row(0)), DCPOverlayGeometry.verticalPlacement(.row(1)))
         XCTAssertEqual(DCPOverlayGeometry.verticalPlacement(.row(-3)).insetFraction, 0)

@@ -343,7 +343,11 @@ final class SubtitleOverlapCheckTests: XCTestCase {
                      placed("One\nTwo\nThree", 0, 48, vertical: .center),
                      placed("First line\nSecond line", 0, 48, vertical: .row(5)),
                      placed("One\nTwo\nThree", 0, 48, vertical: .row(5)),
-                     placed("One\nTwo\nThree", 0, 48, vertical: .row(20))] {
+                     placed("One\nTwo\nThree", 0, 48, vertical: .row(20)),
+                     // Rows with no room under them: the block is moved up
+                     // whole, and stays stacked.
+                     placed("First line\nSecond line", 0, 48, vertical: .row(23)),
+                     placed("One\nTwo\nThree", 0, 48, vertical: .row(26))] {
             for format in [FormatID.dcp_smpte, .dcp_interop] {
                 let report = export([good], as: format)
                 XCTAssertEqual(report.collisions, [], "\(good.verticalPosition), \(good.textBlocks.count) lines")
@@ -354,10 +358,7 @@ final class SubtitleOverlapCheckTests: XCTestCase {
         // placement stacks it)
         let cases: [(Subtitle, Check.UnstackedCause?, Check.UnstackedCause?)] = [
             (placed("First line\nSecond line", 0, 48, vertical: .lineShift(2)), .lineShift, nil),
-            (placed("One\nTwo\nThree", 0, 48, vertical: .lineShift(2)), .lineShift, .lineShift),
-            // A row past the bottom of the picture: every line is written
-            // at 100, the edge. The row is the reason, and is said.
-            (placed("First line\nSecond line", 0, 48, vertical: .row(26)), .row, .row)]
+            (placed("One\nTwo\nThree", 0, 48, vertical: .lineShift(2)), .lineShift, .lineShift)]
         for (sub, smpte, interop) in cases {
             for (format, cause) in [(FormatID.dcp_smpte, smpte), (.dcp_interop, interop)] {
                 let report = export([sub], as: format)
@@ -405,34 +406,33 @@ final class SubtitleOverlapCheckTests: XCTestCase {
         XCTAssertTrue(ConformanceValidator.validatePerCue([track(rows)], formatID: .dcp_interop)
             .allSatisfy { $0.kind != .overlapOnScreen })
 
-        // A row past the picture as the track's position, the cues
-        // following it (a track cannot keep a line shift as its position):
-        // there a percentage for the track does clear it, and is advised.
-        let following = [cue("One\nTwo", 0, 48), cue("One\nTwo\nThree", 50, 98)]
-        let byTrack = export(following, default: .row(26))
-        XCTAssertEqual(byTrack.unstacked, [Check.Unstacked(cause: .row, cues: [0, 1], fewestLines: 2,
+        // A row as the track's position: the cues following it are stacked.
+        let ordinary = [cue("One\nTwo", 0, 48), cue("One\nTwo\nThree", 50, 98)]
+        XCTAssertEqual(export(ordinary, default: .row(20)).unstacked, [])
+        XCTAssertEqual(export(ordinary, default: .row(20)).collisions, [])
+
+        // The one way lines at a row still end at one height: a block
+        // taller than the picture — twelve lines, ten percent apart — whose
+        // last lines stop at the foot. With the row as the track's
+        // position and the cues following it (a track cannot keep a line
+        // shift as its position), a percentage for the track is advised.
+        var apart = ExportOptions()
+        apart.lineHeight = 10
+        let tall = (1...12).map { "Line \($0)" }.joined(separator: "\n")
+        let following = [cue(tall, 0, 48), cue(tall, 50, 98)]
+        let byTrack = export(following, options: apart, default: .row(1))
+        XCTAssertEqual(byTrack.unstacked, [Check.Unstacked(cause: .row, cues: [0, 1], fewestLines: 12,
                                                            allFollowTheTrack: true)])
         var rowTrack = track(following)
-        rowTrack.defaultVerticalPosition = .row(26)
+        rowTrack.defaultVerticalPosition = .row(1)
         let advice = try XCTUnwrap(Check.unstackedIssues(byTrack, in: rowTrack).first)
+        XCTAssertTrue(advice.detail.contains("They are placed by teletext row"), advice.detail)
         XCTAssertTrue(advice.fix.hasPrefix("Give the track a vertical position in percent"), advice.fix)
-        XCTAssertEqual(export(following, default: .percentage(8)).unstacked, [])
-        XCTAssertEqual(export(following, default: .percentage(8)).collisions, [])
+        XCTAssertEqual(export(following, options: apart, default: .percentage(8)).unstacked, [])
         // One cue with that row as its own among them: the track's
         // position no longer clears them all.
-        let oneOwn = export(following + [placed("One\nTwo", 100, 148, vertical: .row(26))], default: .row(26))
+        let oneOwn = export(following + [placed(tall, 100, 148, vertical: .row(1))], options: apart, default: .row(1))
         XCTAssertEqual(oneOwn.unstacked.map(\.allFollowTheTrack), [false])
-        // A row as the track's position: the cues following it are stacked.
-        XCTAssertEqual(export(following, default: .row(20)).unstacked, [])
-        XCTAssertEqual(export(following, default: .row(20)).collisions, [])
-
-        // A row past the picture, said as a row.
-        var offTrack = track([placed("One\nTwo", 0, 48, vertical: .row(26))])
-        offTrack.metadata["dcp_font_size"] = "42"
-        let off = ConformanceValidator.validatePerCue([offTrack], formatID: .dcp_smpte)
-            .filter { $0.kind == .overlapOnScreen }
-        XCTAssertEqual(off.count, 1)
-        XCTAssertTrue(off.first?.detail.contains("They are placed by teletext row") ?? false)
 
         // Lines someone put at one height are a collision as before; so are
         // lines stacked from a percentage too close to each other, and a
