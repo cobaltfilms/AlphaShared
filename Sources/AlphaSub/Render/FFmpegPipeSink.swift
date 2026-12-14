@@ -33,7 +33,8 @@ final class FFmpegPipeSink {
     private let process = Process()
     private let stdinPipe = Pipe()
     private let stderrPipe = Pipe()
-    private var stderrData = Data()
+    private let stderrLog = PipeAccumulator()
+    private var stderrDrain: PipeDrain?
     private let bytesPerFrame: Int
     private let width: Int
     private let height: Int
@@ -112,15 +113,16 @@ final class FFmpegPipeSink {
     }
 
     func start() throws {
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if !chunk.isEmpty { self?.stderrData.append(chunk) }
-        }
         do {
             try process.run()
         } catch {
             throw PipeError.launchFailed(error.localizedDescription)
         }
+        // Read on a thread of its own to the end, and joined in `finish`:
+        // a readabilityHandler cleared there did not wait for a call still
+        // appending, and `finish` then appended the rest at the same time.
+        let log = stderrLog
+        stderrDrain = PipeDrain(stderrPipe.fileHandleForReading) { log.append($0) }
     }
 
     /// Writes one composed frame. Blocking write gives natural backpressure
@@ -149,7 +151,6 @@ final class FFmpegPipeSink {
     }
 
     func cancel() {
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
         try? stdinPipe.fileHandleForWriting.close()
         if process.isRunning { process.terminate() }
     }
@@ -157,14 +158,11 @@ final class FFmpegPipeSink {
     func finish() throws {
         try? stdinPipe.fileHandleForWriting.close()
         process.waitUntilExit()
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
-        if let rest = try? stderrPipe.fileHandleForReading.readToEnd() {
-            stderrData.append(rest)
-        }
+        stderrDrain?.wait()
         guard process.terminationStatus == 0 else {
             throw PipeError.encodeFailed(
                 status: process.terminationStatus,
-                stderr: String(data: stderrData, encoding: .utf8) ?? "")
+                stderr: stderrLog.string ?? "")
         }
     }
 }

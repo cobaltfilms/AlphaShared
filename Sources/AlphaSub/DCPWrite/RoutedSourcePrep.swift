@@ -129,14 +129,16 @@ public enum RoutedSourcePrep {
         process.standardOutput = FileHandle.nullDevice
         // Read the pipe while it runs: ffmpeg writes progress to stderr, and a
         // long conversion would otherwise fill the buffer and block for ever.
+        // Read to its end and joined before `log` is looked at: a
+        // readabilityHandler cleared after the exit did not wait for a call
+        // still appending to it, and dropped whatever it had not read yet.
         var log = Data()
-        errors.fileHandleForReading.readabilityHandler = { log.append($0.availableData) }
         do { try process.run() } catch {
-            errors.fileHandleForReading.readabilityHandler = nil
             throw PrepError.conversionFailed(name, error.localizedDescription)
         }
+        let drain = PipeDrain(errors.fileHandleForReading) { log.append($0) }
         process.waitUntilExit()
-        errors.fileHandleForReading.readabilityHandler = nil
+        drain.wait()
 
         guard process.terminationStatus == 0 else {
             let text = String(data: log, encoding: .utf8) ?? ""

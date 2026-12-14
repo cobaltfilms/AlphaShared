@@ -809,8 +809,13 @@ public final class DCPMediaExtractor {
         if let process, process.isRunning { process.terminate() }
     }
 
-    private func runStreaming(ffmpeg: String, args: [String],
-                              onStdout: @escaping (Data) -> Void) throws {
+    /// Runs a tool and hands its stdout to `onStdout` as it comes: every byte
+    /// once, in order, from one thread at a time, and all of it before this
+    /// returns — the callers keep plain state in the closure. stdout is read
+    /// by a `PipeDrain`, stderr here to its end; both are read while the tool
+    /// runs, so neither pipe can fill and stop it.
+    func runStreaming(ffmpeg: String, args: [String],
+                      onStdout: @escaping (Data) -> Void) throws {
         if cancelled { throw ExtractError.cancelled }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: ffmpeg)
@@ -819,16 +824,16 @@ public final class DCPMediaExtractor {
         let err = Pipe()
         proc.standardOutput = out
         proc.standardError = err
-        out.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if !chunk.isEmpty { onStdout(chunk) }
-        }
         process = proc
         try proc.run()
+        let stdout = PipeDrain(out.fileHandleForReading, onChunk: onStdout)
         let stderrData = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        out.fileHandleForReading.readabilityHandler = nil
-        if let rest = try? out.fileHandleForReading.readToEnd() { onStdout(rest) }
+        // Not a readabilityHandler cleared here and the rest read with
+        // readToEnd(): clearing it does not wait for a call already running,
+        // and the rest then reached onStdout on this thread while the last
+        // chunk still was on the handler's.
+        stdout.wait()
         process = nil
         if cancelled { throw ExtractError.cancelled }
         guard proc.terminationStatus == 0 else {
