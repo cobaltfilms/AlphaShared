@@ -13,12 +13,29 @@ final class ISDCFTerritoryMappingTests: XCTestCase {
 
     private typealias Meta = DCPPackageWriter.CompositionMetadata
 
-    func testTheNamingListOffersUKNotGB() {
+    func testTheNamingListOffersUKAndKeepsARowForStoredGB() {
         let codes = ISDCFNameBuilder.commonTerritories.map(\.code)
         XCTAssertTrue(codes.contains("UK"))
-        XCTAssertFalse(codes.contains("GB"), "GB is the CPL's spelling, not the name's")
         XCTAssertEqual(ISDCFNameBuilder.commonTerritories.first { $0.code == "UK" }?.name,
                        "United Kingdom")
+        // Projects saved before the change store GB; their value keeps a row,
+        // after UK so UK is what a new choice finds first.
+        let uk = try? XCTUnwrap(codes.firstIndex(of: "UK"))
+        let gb = try? XCTUnwrap(codes.firstIndex(of: "GB"))
+        XCTAssertNotNil(gb)
+        if let uk, let gb { XCTAssertLessThan(uk, gb) }
+        XCTAssertEqual(Set(codes).count, codes.count)
+    }
+
+    /// Whichever row is picked, the CPL gets a valid tag.
+    func testEveryRowReachesTheCPLInItsCPLSpelling() {
+        for row in ISDCFNameBuilder.commonTerritories {
+            let tag = Meta.releaseTerritory(isdcf: row.code)
+            XCTAssertNotEqual(tag, "UK", row.code)
+            XCTAssertNotEqual(tag, "INT", row.code)
+        }
+        XCTAssertEqual(Meta.releaseTerritory(isdcf: "UK"), "GB")
+        XCTAssertEqual(Meta.releaseTerritory(isdcf: "GB"), "GB")
     }
 
     func testNameCodeToCPLTag() {
@@ -30,7 +47,7 @@ final class ISDCFTerritoryMappingTests: XCTestCase {
             ("BE", "BE"), ("be", "be"), ("GB", "GB"), ("001", "001"),
             ("Somewhere", "Somewhere"),
             // Scoped registry pairs are not mapped (the writer emits no scope).
-            ("DU", "DU"), ("UKI", "UKI"),
+            ("DU", "DU"), ("UKI", "UKI"), ("CIS", "CIS"), ("ZK", "ZK"), ("XC", "XC"),
             (nil, nil), ("", nil), ("   ", nil),
         ]
         for (input, expected) in cases {
@@ -64,20 +81,25 @@ final class ISDCFTerritoryMappingTests: XCTestCase {
                        Meta.isdcfTerritoryPairs.count)
     }
 
-    /// `releaseTerritory(isdcf:)` is what writers call today. It must keep
-    /// writing what it wrote — `UK` stays `UK` — so a re-export of a package
-    /// that was accepted does not change; moving to the registry mapping is
-    /// a caller's decision.
-    func testTheWritersMappingIsUnchanged() {
-        let cases: [(String?, String?)] = [
-            ("INT", "001"), ("int", "001"),
-            ("UK", "UK"), ("GB", "GB"),
-            ("BE", "BE"), ("be", "be"),
-            ("Somewhere free", "Somewhere free"),
-            ("", nil), ("   ", nil), (nil, nil),
+    /// `releaseTerritory(isdcf:)` is what writers call. It now applies the
+    /// registry table, so every input that used to reach the CPL as written
+    /// still does, except the name-only codes no validator accepted.
+    func testTheWritersMappingForEveryPreviousInput() {
+        let cases: [(String?, String?, changed: Bool)] = [
+            ("INT", "001", false), ("int", "001", false),
+            ("UK", "GB", true), ("uk", "GB", true),
+            ("NAM", "003", true), ("LAS", "419", true), ("ANT", "AN", true),
+            ("CS", "RS", true), ("CUW", "CW", true),
+            ("GB", "GB", false), ("001", "001", false),
+            ("BE", "BE", false), ("be", "be", false),
+            ("DU", "DU", false), ("XC", "XC", false),
+            ("Somewhere free", "Somewhere free", false),
+            ("", nil, false), ("   ", nil, false), (nil, nil, false),
         ]
-        for (input, expected) in cases {
+        for (input, expected, _) in cases {
             XCTAssertEqual(Meta.releaseTerritory(isdcf: input), expected, "\(input ?? "nil")")
+            XCTAssertEqual(Meta.releaseTerritory(isdcf: input),
+                           Meta.cplReleaseTerritory(isdcfName: input))
         }
     }
 }

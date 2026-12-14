@@ -176,18 +176,15 @@ public enum DCPPackageWriter {
         /// element entirely and drew the 429-16 "shall be … but is not set"
         /// recommendation on every international delivery.
         ///
-        /// Everything else passes through: an ISO 3166 country code is already
-        /// a valid territory.
-        ///
-        /// Kept exactly as it was, `UK` included (it passes through as `UK`):
-        /// writers call it, and a package that exported correctly must write
-        /// the same bytes again. The full registry mapping, which also turns
-        /// `UK` into `GB`, is `cplReleaseTerritory(isdcfName:)`; a caller moves
-        /// to it deliberately.
+        /// The same registry table as `cplReleaseTerritory(isdcfName:)`, so
+        /// whatever reaches the CPL through the writer is the CPL spelling:
+        /// `UK` → `GB` as well as `INT` → `001`. Before 2026-12 only INT was
+        /// mapped, and `UK`, `NAM`, `LAS`, `ANT`, `CS`, `CUW` passed through —
+        /// none of them a valid RFC 5646 region, so the only outputs that
+        /// change are ones no validator accepted. Everything else (a CPL tag
+        /// such as `GB` or `001`, free text) passes through as written.
         public static func releaseTerritory(isdcf territory: String?) -> String? {
-            let trimmed = territory?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard !trimmed.isEmpty else { return nil }
-            return trimmed.uppercased() == "INT" ? "001" : trimmed
+            cplReleaseTerritory(isdcfName: territory)
         }
 
         /// The ISDCF territory registry's pairs whose two spellings differ:
@@ -196,10 +193,11 @@ public enum DCPPackageWriter {
         /// (For DCP Metadata)"). Source: https://www.isdcf.com/registry/territories/
         ///
         /// Only the pairs whose CPL tag needs no `scope` attribute. Dubai
-        /// (`DU`/`AE-DU`), UK and Ireland (`UKI`/`901`), the CIS (`CIS`/`900`)
-        /// and Kosovo (`ZK`/`XK`) are registered with an ISDCF scope URI, which
-        /// the writer does not emit, so mapping their value alone would write a
-        /// tag that claims the RFC 5646 meaning instead; they pass through.
+        /// (`DU`/`AE-DU`), UK and Ireland (`UKI`/`901`), the CIS (`CIS`/`900`),
+        /// Kosovo (`ZK`/`XK`) and Crimea (`XC`) are registered with an ISDCF
+        /// scope URI, which the writer does not emit, so mapping their value
+        /// alone would write a tag that claims the RFC 5646 meaning instead;
+        /// they pass through.
         public static let isdcfTerritoryPairs: [(name: String, cpl: String)] = [
             ("INT", "001"),   // International
             ("UK", "GB"),     // United Kingdom

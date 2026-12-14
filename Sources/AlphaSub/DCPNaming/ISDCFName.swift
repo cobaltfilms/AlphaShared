@@ -514,11 +514,16 @@ public struct ISDCFNameBuilder {
     /// the United Kingdom is `UK` here and `GB` in the CPL, International is
     /// `INT` here and `001` there. The CPL side of each pair is
     /// `DCPPackageWriter.CompositionMetadata.cplReleaseTerritory(isdcfName:)`.
+    ///
+    /// `GB` keeps a row of its own, after the others: this list offered it
+    /// for the United Kingdom until 2026-12, so projects store it, and a
+    /// stored value must always find its row. Both reach the CPL as `GB`.
     public static let commonTerritories: [(code: String, name: String)] = [
         ("INT", "International"), ("BE", "Belgium"), ("FR", "France"),
         ("NL", "Netherlands"), ("DE", "Germany"), ("UK", "United Kingdom"),
         ("US", "United States"), ("ES", "Spain"), ("IT", "Italy"),
         ("CH", "Switzerland"), ("LU", "Luxembourg"), ("CA", "Canada"),
+        ("GB", "United Kingdom (CPL spelling; the name code is UK)"),
     ]
 
     /// CamelCase title, alphanumeric, ≤14 chars per DCNC practice. Words
