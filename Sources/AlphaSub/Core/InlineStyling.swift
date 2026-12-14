@@ -495,10 +495,15 @@ public enum InlineStyling {
         }
         return lines.enumerated().map { (index, line) in
             let source = index < template.count ? template[index] : nil
-            return TextBlock(segments: segments(of: line),
-                             language: source?.language,
-                             verticalPosition: source?.verticalPosition,
-                             horizontalPosition: source?.horizontalPosition)
+            var block = TextBlock(segments: segments(of: line),
+                                  language: source?.language,
+                                  verticalPosition: source?.verticalPosition,
+                                  horizontalPosition: source?.horizontalPosition)
+            // The import's record of this line stays with it: it is sealed
+            // to what the line was, so it says nothing while the line
+            // differs and is good again once an edit is taken back.
+            block.dcpAnchor = source?.dcpAnchor
+            return block
         }
     }
 
@@ -531,10 +536,12 @@ public enum InlineStyling {
             || template.allSatisfy { $0.verticalPosition == nil }
         return lines.enumerated().map { (index, line) in
             let source = template[min(index, template.count - 1)]
-            return TextBlock(segments: segments(of: line),
-                             language: language,
-                             verticalPosition: vertical[index],
-                             horizontalPosition: keepsPositions ? source.horizontalPosition : nil)
+            var block = TextBlock(segments: segments(of: line),
+                                  language: language,
+                                  verticalPosition: vertical[index],
+                                  horizontalPosition: keepsPositions ? source.horizontalPosition : nil)
+            block.dcpAnchor = index < template.count ? template[index].dcpAnchor : nil
+            return block
         }
     }
 

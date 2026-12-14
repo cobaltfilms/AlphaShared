@@ -180,4 +180,55 @@ enum DCPTextTree {
         }
         return name
     }
+
+    /// Both dialects draw a `<Font>` with no `Size` at 42 points.
+    static let defaultFontSize = 42.0
+
+    /// The font size in effect on a `<Text>` — `Size` of the nearest `<Font>`
+    /// that encloses it and states one, else the dialects' default — when
+    /// that is not `documentSize`, the size the track is recorded with (the
+    /// document's first `<Font Size>`). `nil` when the line is drawn at the
+    /// track's size, which is every line of an ordinary file. A `<Font Size>`
+    /// *inside* the `<Text>`, around some of its words, is not read.
+    static func nestedFontSize(of text: XMLElement, documentSize: String?) -> Double? {
+        func number(_ raw: String?) -> Double? {
+            raw.flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        var inEffect = defaultFontSize
+        var node = text.parent
+        while let element = node as? XMLElement {
+            if localName(element.name) == "Font",
+               let raw = element.attribute(forName: "Size")?.stringValue {
+                guard let size = number(raw) else { return nil }
+                inEffect = size
+                break
+            }
+            node = element.parent
+        }
+        let recorded = documentSize == nil ? defaultFontSize : number(documentSize)
+        return recorded == inEffect ? nil : inEffect
+    }
+
+    /// `AspectAdjust` in effect on a `<Text>`: that of the nearest `<Font>`
+    /// that encloses it and states one. `nil` when none does or it is not a
+    /// number. (The importers do not keep the document's `AspectAdjust` in
+    /// the track — an export writes its own — so the file check reads it
+    /// from here.) One *inside* the `<Text>`, around some words, is not read.
+    static func aspectAdjust(of text: XMLElement) -> Double? {
+        var node = text.parent
+        while let element = node as? XMLElement {
+            if localName(element.name) == "Font",
+               let raw = element.attribute(forName: "AspectAdjust")?.stringValue {
+                return Double(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            node = element.parent
+        }
+        return nil
+    }
+
+    /// Seal every line anchor to its line now that the import is complete
+    /// (`Track.sealDCPAnchors()`). Called last by both importers.
+    static func sealAnchors(of track: inout Track) {
+        track.sealDCPAnchors()
+    }
 }

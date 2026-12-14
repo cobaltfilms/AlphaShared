@@ -69,6 +69,29 @@ enum DCPTextRuns {
         return runs
     }
 
+    /// The text of a `<Text>` without its ruby annotations (`<Rt>`), tidied
+    /// like its runs — or `nil` when it holds none, which is every line of an
+    /// ordinary file. `segments(in:)` keeps the annotation in the line's text
+    /// (it is the cue's text); on screen it sits above the base characters,
+    /// so a width measured with it is too long.
+    static func textWithoutRubyAnnotations(in element: XMLElement) -> String? {
+        var hasAnnotation = false
+        func walk(_ element: XMLElement) -> String {
+            var out = ""
+            for node in element.children ?? [] {
+                if node.kind == .text {
+                    out += node.stringValue ?? ""
+                } else if let child = node as? XMLElement {
+                    if localName(child.name) == "Rt" { hasAnnotation = true } else { out += walk(child) }
+                }
+            }
+            return out
+        }
+        let text = walk(element)
+        guard hasAnnotation else { return nil }
+        return tidy([TextSegment(text: text, style: [])]).first?.text ?? ""
+    }
+
     /// Whitespace *inside* a `<Text>` is XML formatting, not content: a DCP
     /// carries one display line per `<Text>`, so a newline and its indentation
     /// is at most a word space. The indentation a pretty-printed file puts

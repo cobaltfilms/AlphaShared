@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import AlphaSubCore
 import AlphaSubLanguage
 
@@ -27,6 +28,17 @@ public enum ConformanceKind: String, Equatable, CaseIterable {
     case frameRateMismatch
     case emptyCues
     case styleNotCarried
+    /// Two subtitles on screen together, their text in the same place
+    /// (`SubtitleOverlapCheck`). DCP formats only.
+    case overlapOnScreen
+    /// Not a fault: cues of an imported DCP track that the file check could
+    /// not judge, because they are no longer placed and worded as the file
+    /// had them. See `isInformation`.
+    case notComparedWithFile
+
+    /// True for a kind that reports no fault, only what a check could not
+    /// look at — to be shown as information.
+    public var isInformation: Bool { self == .notComparedWithFile }
 
     /// Whether `ConformanceValidator.applyFixes(_:to:)` can try to resolve
     /// issues of this kind automatically.
@@ -37,7 +49,7 @@ public enum ConformanceKind: String, Equatable, CaseIterable {
         case .readingSpeedTooHigh, .gapTooSmall, .overlap,
              .zeroHourStart, .stlUnrepresentable, .stlTextFieldOverflow,
              .unsupportedFrameRate, .frameRateMismatch, .emptyCues,
-             .styleNotCarried:
+             .styleNotCarried, .overlapOnScreen, .notComparedWithFile:
             return false
         }
     }
@@ -59,6 +71,8 @@ public enum ConformanceKind: String, Equatable, CaseIterable {
         case .frameRateMismatch:   return String(localized: "Frame rate mismatch")
         case .emptyCues:            return String(localized: "Empty cue")
         case .styleNotCarried:      return String(localized: "Styling not carried")
+        case .overlapOnScreen:      return String(localized: "Overlap on screen")
+        case .notComparedWithFile:  return String(localized: "Not compared with the file")
         }
     }
 
@@ -79,6 +93,8 @@ public enum ConformanceKind: String, Equatable, CaseIterable {
         case .frameRateMismatch:   return "speedometer"
         case .emptyCues:            return "text.bubble"
         case .styleNotCarried:      return "italic"
+        case .overlapOnScreen:      return "rectangle.on.rectangle"
+        case .notComparedWithFile:  return "info.circle"
         }
     }
 }
@@ -188,7 +204,13 @@ public enum ConformanceValidator {
     /// (errors first), grouped one-per-rule so the warning stays readable.
     /// Pass `expectedFrameRate` (e.g. the detected video frame rate) to surface
     /// a warning when the track's authored rate doesn't match it.
-    public static func validate(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil) -> [ConformanceIssue] {
+    ///
+    /// `pictureSize`: the picture a DCP's subtitles are drawn on (the CPL's,
+    /// or the project's), for the on-screen overlap check; Flat when nil.
+    /// That check judges what this export will write, not what an imported
+    /// file said (`onScreenOverlaps(inFile:pictureSize:font:)` does that).
+    public static func validate(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil,
+                                pictureSize: CGSize? = nil) -> [ConformanceIssue] {
         guard let spec = spec(for: formatID) else { return [] }
         // Exporters are single-track; validate the track that will be written.
         guard let track = tracks.first, !track.subtitles.isEmpty else { return [] }
@@ -199,6 +221,12 @@ public enum ConformanceValidator {
         if let frIssue = frameRateIssue(formatID: formatID, track: track, options: options) {
             issues.insert(frIssue, at: 0)
         }
+        if let overlap = onScreenOverlapSummary(track: track, formatID: formatID, options: options,
+                                                pictureSize: pictureSize) {
+            issues.append(overlap)
+        }
+        issues += onScreenUnstackedIssues(track: track, formatID: formatID, options: options,
+                                          pictureSize: pictureSize)
         // Track-vs-video mismatch is a whole-document warning that applies to
         // every format; surface it after the format allow-list error so the
         // blocker (if any) stays on top.
@@ -215,6 +243,71 @@ public enum ConformanceValidator {
                     fix: "To keep the styling, export an SRT for Resolve instead: it reads italics, bold and colour word by word."))
             }
         }
+        return issues
+    }
+
+    /// Subtitles drawn over each other on screen, for a DCP — the formats
+    /// whose every line carries its own position. A warning: text over text
+    /// can be deliberate (a forced translation over dialogue). GitHub issue
+    /// cobaltfilms/AlphaSub#13.
+    ///
+    /// `validate` and `validatePerCue` check an export, so this is the export
+    /// question: each line where the exporter of `formatID` will write it
+    /// with `options` (`SubtitleOverlapCheck.checkExport`). For a file as it
+    /// is, see `onScreenOverlaps(inFile:pictureSize:font:)`.
+    private static func onScreenOverlapIssues(track: Track, formatID: FormatID,
+                                              options: ExportOptions?,
+                                              pictureSize: CGSize?) -> [ConformanceIssue] {
+        guard formatID == .dcp_smpte || formatID == .dcp_interop else { return [] }
+        let report = SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
+                                                      pictureSize: pictureSize)
+        return SubtitleOverlapCheck.perCueIssues(report, in: track)
+    }
+
+    private static func onScreenOverlapSummary(track: Track, formatID: FormatID,
+                                               options: ExportOptions?,
+                                               pictureSize: CGSize?) -> ConformanceIssue? {
+        guard formatID == .dcp_smpte || formatID == .dcp_interop else { return nil }
+        let report = SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
+                                                      pictureSize: pictureSize)
+        return SubtitleOverlapCheck.summaryIssue(report, in: track)
+    }
+
+    /// The cues whose lines this export writes at one height, one finding
+    /// per cause (`SubtitleOverlapCheck.unstackedIssues`); the same
+    /// remembered run as the summary above.
+    private static func onScreenUnstackedIssues(track: Track, formatID: FormatID,
+                                                options: ExportOptions?,
+                                                pictureSize: CGSize?) -> [ConformanceIssue] {
+        guard formatID == .dcp_smpte || formatID == .dcp_interop else { return [] }
+        let report = SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
+                                                      pictureSize: pictureSize)
+        return SubtitleOverlapCheck.unstackedIssues(report, in: track)
+    }
+
+    /// Subtitles drawn over each other in a DCP subtitle file **as it is** —
+    /// a package being checked, an imported track nothing has edited: each
+    /// line where the file itself puts it (`SubtitleOverlapCheck.checkFile`),
+    /// one finding per cue. Not for a track about to be exported: the
+    /// exporters write every position again, and `validate` /
+    /// `validatePerCue` judge that. `pictureSize`: the CPL's picture, Flat
+    /// when nil. `font`: the package's font, when the caller has it.
+    ///
+    /// Only cues still placed and worded as the file had them are judged
+    /// (a copied, shifted or conformed track still is — see
+    /// `DCPLineAnchor`). **An empty result therefore means "no overlap"
+    /// only when nothing was left out**: when cues of a DCP track could not
+    /// be judged, the list ends with one finding of kind
+    /// `.notComparedWithFile` (`isInformation`) saying how many, its
+    /// `cueNumbers` naming them — and when none could be judged, that
+    /// finding is the whole list. A track that is not a DCP import has no
+    /// file to be compared with: it gives `[]`, and
+    /// `Track.isOfDCPOrigin` says so beforehand.
+    public static func onScreenOverlaps(inFile track: Track, pictureSize: CGSize? = nil,
+                                        font: SubtitleOverlapCheck.FontSource = .unknown) -> [ConformanceIssue] {
+        let report = SubtitleOverlapCheck.checkFile(track, pictureSize: pictureSize, font: font)
+        var issues = SubtitleOverlapCheck.perCueIssues(report, in: track)
+        if let note = SubtitleOverlapCheck.notComparedIssue(report, in: track) { issues.append(note) }
         return issues
     }
 
@@ -335,7 +428,9 @@ public enum ConformanceValidator {
     /// for the pre-export summary sheet. Pass `expectedFrameRate` (e.g. the
     /// detected video frame rate) to surface a whole-document warning when
     /// the track's rate doesn't match it.
-    public static func validatePerCue(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil) -> [ConformanceIssue] {
+    /// `pictureSize`: as for `validate`.
+    public static func validatePerCue(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil,
+                                      pictureSize: CGSize? = nil) -> [ConformanceIssue] {
         guard let spec = spec(for: formatID) else { return [] }
         guard let track = tracks.first, !track.subtitles.isEmpty else { return [] }
         var issues = validatePerCue(subtitles: track.subtitles, spec: spec)
@@ -351,6 +446,12 @@ public enum ConformanceValidator {
                 }
                 issues.sort(by: perCueOrder)
             }
+        }
+        let overlaps = onScreenOverlapIssues(track: track, formatID: formatID, options: options,
+                                             pictureSize: pictureSize)
+        if !overlaps.isEmpty {
+            issues += overlaps
+            issues.sort(by: perCueOrder)
         }
         // Whole-document frame-rate mismatch warning, shown alongside the
         // per-cue rows so the panel surfaces it without a separate section.

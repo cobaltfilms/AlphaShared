@@ -37004,6 +37004,886 @@
           }
         }
       }
+    },
+    "Overlap on screen": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chevauchement à l'image"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Überlappung im Bild"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overlap in beeld"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Solapamiento en pantalla"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sobreposição no ecrã"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sovrapposizione sullo schermo"
+          }
+        }
+      }
+    },
+    "Subtitles overlap on screen": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Des sous-titres se superposent à l'image"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Untertitel überlagern sich im Bild"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ondertitels overlappen elkaar in beeld"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtítulos superpuestos en pantalla"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Legendas sobrepostas no ecrã"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sottotitoli sovrapposti sullo schermo"
+          }
+        }
+      }
+    },
+    "Subtitles drawn over another one on screen at the same time: %@. First: %@": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sous-titres affichés par-dessus un autre présent au même moment : %1$@. Premier cas : %2$@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Untertitel, die über einen gleichzeitig sichtbaren anderen gezeichnet werden: %1$@. Erster Fall: %2$@"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ondertitels die over een andere heen staan die tegelijk in beeld is: %1$@. Eerste geval: %2$@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtítulos dibujados sobre otro visible al mismo tiempo: %1$@. Primer caso: %2$@"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Legendas desenhadas por cima de outra visível ao mesmo tempo: %1$@. Primeiro caso: %2$@"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sottotitoli disegnati sopra un altro visibile nello stesso momento: %1$@. Primo caso: %2$@"
+          }
+        }
+      }
+    },
+    "Two lines of subtitle %@ (%@) are drawn over each other.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deux lignes du sous-titre %1$@ (%2$@) s'affichent l'une sur l'autre."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zwei Zeilen von Untertitel %1$@ (%2$@) werden übereinander gezeichnet."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Twee regels van ondertitel %1$@ (%2$@) staan over elkaar heen."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dos líneas del subtítulo %1$@ (%2$@) se dibujan una sobre otra."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duas linhas da legenda %1$@ (%2$@) são desenhadas uma sobre a outra."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Due righe del sottotitolo %1$@ (%2$@) sono disegnate una sopra l’altra."
+          }
+        }
+      }
+    },
+    "Subtitles %@ (%@) and %@ (%@) are on screen together from %@ to %@, with their text in the same place.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les sous-titres %1$@ (%2$@) et %3$@ (%4$@) sont à l'image ensemble de %5$@ à %6$@, leurs textes au même endroit."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Untertitel %1$@ (%2$@) und %3$@ (%4$@) sind von %5$@ bis %6$@ gleichzeitig im Bild, ihr Text an derselben Stelle."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ondertitels %1$@ (%2$@) en %3$@ (%4$@) staan van %5$@ tot %6$@ samen in beeld, met hun tekst op dezelfde plek."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los subtítulos %1$@ (%2$@) y %3$@ (%4$@) están en pantalla a la vez de %5$@ a %6$@, con sus textos en el mismo lugar."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "As legendas %1$@ (%2$@) e %3$@ (%4$@) estão no ecrã ao mesmo tempo de %5$@ a %6$@, com os textos no mesmo lugar."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I sottotitoli %1$@ (%2$@) e %3$@ (%4$@) sono sullo schermo insieme da %5$@ a %6$@, con i testi nello stesso punto."
+          }
+        }
+      }
+    },
+    "It is also on screen with %@ more subtitles in the same place.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il est aussi à l'image avec %@ autres sous-titres au même endroit."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Er ist außerdem gleichzeitig mit %@ weiteren Untertiteln an derselben Stelle im Bild."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hij staat ook samen in beeld met nog %@ ondertitels op dezelfde plek."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "También está en pantalla con %@ subtítulos más en el mismo lugar."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Também está no ecrã com mais %@ legendas no mesmo lugar."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "È anche sullo schermo con altri %@ sottotitoli nello stesso punto."
+          }
+        }
+      }
+    },
+    "Estimated without the package's font: lines are reported only where they would meet even in a narrow font.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimation sans la police du package : seules sont signalées les lignes qui se toucheraient même dans une police étroite."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geschätzt ohne die Schrift des Pakets: Gemeldet werden nur Zeilen, die sich auch in einer schmalen Schrift berühren würden."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geschat zonder het lettertype van het pakket: alleen regels die elkaar ook in een smal lettertype zouden raken, worden gemeld."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimación sin la fuente del paquete: solo se señalan las líneas que se tocarían incluso con una fuente estrecha."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimativa sem o tipo de letra do pacote: só são assinaladas as linhas que se tocariam mesmo num tipo de letra estreito."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stima senza il font del pacchetto: sono segnalate solo le righe che si toccherebbero anche con un font stretto."
+          }
+        }
+      }
+    },
+    "The check stopped after %@ subtitles drawn over another: there are more. Check the track on the picture.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La vérification s'est arrêtée après %@ sous-titres affichés par-dessus un autre : il y en a d'autres. Vérifiez la piste à l'image."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Prüfung hat nach %@ überlagerten Untertiteln aufgehört: Es gibt weitere. Prüfen Sie die Spur im Bild."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De controle is gestopt na %@ ondertitels die over een andere heen staan: er zijn er meer. Controleer het spoor in beeld."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La comprobación se detuvo tras %@ subtítulos dibujados sobre otro: hay más. Compruebe la pista en la imagen."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A verificação parou após %@ legendas desenhadas sobre outra: há mais. Verifique a faixa na imagem."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il controllo si è fermato dopo %@ sottotitoli disegnati sopra un altro: ce ne sono altri. Verifica la traccia sull’immagine."
+          }
+        }
+      }
+    },
+    "More than %@ subtitles are on screen at the same time from %@: each was compared with the %@ before it only. Check that passage on the picture.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus de %1$@ sous-titres sont à l'image en même temps à partir de %2$@ : chacun n'a été comparé qu'aux %3$@ précédents. Vérifiez ce passage à l'image."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ab %2$@ sind mehr als %1$@ Untertitel gleichzeitig im Bild: Jeder wurde nur mit den %3$@ vorhergehenden verglichen. Prüfen Sie diese Stelle im Bild."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vanaf %2$@ zijn meer dan %1$@ ondertitels tegelijk in beeld: elke ondertitel is alleen met de %3$@ voorgaande vergeleken. Controleer die passage in beeld."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A partir de %2$@ hay más de %1$@ subtítulos en pantalla a la vez: cada uno se ha comparado solo con los %3$@ anteriores. Compruebe ese pasaje en la imagen."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A partir de %2$@ há mais de %1$@ legendas no ecrã ao mesmo tempo: cada uma foi comparada apenas com as %3$@ anteriores. Verifique essa passagem na imagem."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Da %2$@ ci sono più di %1$@ sottotitoli sullo schermo contemporaneamente: ciascuno è stato confrontato solo con i %3$@ precedenti. Verifica quel passaggio sull’immagine."
+          }
+        }
+      }
+    },
+    "Lines written at the same height": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lignes écrites à la même hauteur"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeilen auf derselben Höhe geschrieben"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Regels op dezelfde hoogte geschreven"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Líneas escritas a la misma altura"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linhas escritas à mesma altura"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Righe scritte alla stessa altezza"
+          }
+        }
+      }
+    },
+    "Subtitles written with all their lines at the same height, one over the other: %@. First: subtitle %@ (%@).": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sous-titres écrits avec toutes leurs lignes à la même hauteur, l'une sur l'autre : %1$@. Premier : sous-titre %2$@ (%3$@)."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Untertitel, deren Zeilen alle auf derselben Höhe geschrieben werden, eine über der anderen: %1$@. Erster: Untertitel %2$@ (%3$@)."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ondertitels waarvan alle regels op dezelfde hoogte worden geschreven, over elkaar heen: %1$@. Eerste: ondertitel %2$@ (%3$@)."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtítulos escritos con todas sus líneas a la misma altura, una sobre otra: %1$@. Primero: subtítulo %2$@ (%3$@)."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Legendas escritas com todas as linhas à mesma altura, umas sobre as outras: %1$@. Primeira: legenda %2$@ (%3$@)."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sottotitoli scritti con tutte le righe alla stessa altezza, una sopra l’altra: %1$@. Primo: sottotitolo %2$@ (%3$@)."
+          }
+        }
+      }
+    },
+    "They are at the default bottom position and have %@ lines or more, and this export wrote the lines of each at one height.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ils sont à la position basse par défaut et ont %@ lignes ou plus, et cet export a écrit les lignes de chacun à une seule hauteur."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sie stehen an der Standardposition unten und haben %@ oder mehr Zeilen, und dieser Export hat die Zeilen jedes Untertitels auf eine einzige Höhe geschrieben."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ze staan op de standaardpositie onderaan en hebben %@ of meer regels, en deze export heeft de regels van elk op één hoogte geschreven."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Están en la posición inferior predeterminada y tienen %@ líneas o más, y esta exportación ha escrito las líneas de cada uno a una sola altura."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estão na posição inferior predefinida e têm %@ linhas ou mais, e esta exportação escreveu as linhas de cada uma a uma só altura."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sono nella posizione inferiore predefinita e hanno %@ o più righe, e questa esportazione ha scritto le righe di ciascuno a una sola altezza."
+          }
+        }
+      }
+    },
+    "They are placed by teletext row, and this export wrote the lines of each at one height.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ils sont placés par rangée télétexte, et cet export a écrit les lignes de chacun à une seule hauteur."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sie sind nach Teletext-Zeile platziert, und dieser Export hat die Zeilen jedes Untertitels auf eine einzige Höhe geschrieben."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ze zijn per teletekstrij geplaatst, en deze export heeft de regels van elk op één hoogte geschreven."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Están colocados por fila de teletexto, y esta exportación ha escrito las líneas de cada uno a una sola altura."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estão posicionadas por linha de teletexto, e esta exportação escreveu as linhas de cada uma a uma só altura."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sono posizionati per riga di teletext, e questa esportazione ha scritto le righe di ciascuno a una sola altezza."
+          }
+        }
+      }
+    },
+    "They are placed by line shift, and this export wrote the lines of each at one height.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ils sont placés par décalage de ligne, et cet export a écrit les lignes de chacun à une seule hauteur."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sie sind per Zeilenversatz platziert, und dieser Export hat die Zeilen jedes Untertitels auf eine einzige Höhe geschrieben."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ze zijn per regelverschuiving geplaatst, en deze export heeft de regels van elk op één hoogte geschreven."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Están colocados por desplazamiento de línea, y esta exportación ha escrito las líneas de cada uno a una sola altura."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estão posicionadas por deslocamento de linha, e esta exportação escreveu as linhas de cada uma a uma só altura."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sono posizionati per spostamento di riga, e questa esportazione ha scritto le righe di ciascuno a una sola altezza."
+          }
+        }
+      }
+    },
+    "The line height of this export is 0, so the lines of a subtitle are not kept apart.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L'interligne de cet export est 0 : les lignes d'un sous-titre ne sont donc pas séparées."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Zeilenhöhe dieses Exports ist 0, die Zeilen eines Untertitels werden also nicht auseinandergehalten."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De regelhoogte van deze export is 0, dus de regels van een ondertitel worden niet uit elkaar gehouden."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La altura de línea de esta exportación es 0, así que las líneas de un subtítulo no quedan separadas."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A altura de linha desta exportação é 0, pelo que as linhas de uma legenda não ficam separadas."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’altezza di riga di questa esportazione è 0, quindi le righe di un sottotitolo non restano separate."
+          }
+        }
+      }
+    },
+    "Set a line height above 0 in the export settings.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réglez un interligne supérieur à 0 dans les réglages de l'export."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stellen Sie in den Exporteinstellungen eine Zeilenhöhe über 0 ein."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stel in de exportinstellingen een regelhoogte boven 0 in."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ajuste una altura de línea superior a 0 en los ajustes de exportación."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Defina uma altura de linha superior a 0 nas definições de exportação."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imposta un’altezza di riga superiore a 0 nelle impostazioni di esportazione."
+          }
+        }
+      }
+    },
+    "Give the track a vertical position in percent (DCP Subtitle Settings), or export with the layout taken from the export settings, which places every subtitle: both stack the lines.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Donnez à la piste une position verticale en pourcentage (réglages des sous-titres DCP), ou exportez avec la mise en page prise des réglages de l'export, qui place tous les sous-titres : les deux empilent les lignes."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geben Sie der Spur eine vertikale Position in Prozent (DCP-Untertiteleinstellungen) oder exportieren Sie mit dem Layout aus den Exporteinstellungen, das jeden Untertitel platziert: Beides stapelt die Zeilen."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geef het spoor een verticale positie in procenten (DCP-ondertitelinstellingen), of exporteer met de opmaak uit de exportinstellingen, die elke ondertitel plaatst: beide stapelen de regels."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dé a la pista una posición vertical en porcentaje (ajustes de subtítulos DCP), o exporte con la disposición tomada de los ajustes de exportación, que coloca todos los subtítulos: ambas apilan las líneas."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dê à faixa uma posição vertical em percentagem (definições de legendas DCP), ou exporte com a disposição tirada das definições de exportação, que posiciona todas as legendas: ambas empilham as linhas."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dai alla traccia una posizione verticale in percentuale (impostazioni dei sottotitoli DCP), oppure esporta con il layout preso dalle impostazioni di esportazione, che posiziona tutti i sottotitoli: entrambi impilano le righe."
+          }
+        }
+      }
+    },
+    "Export with the layout taken from the export settings, which places every subtitle and stacks its lines. A vertical position given to the track does not reach these subtitles: they have a position of their own.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportez avec la mise en page prise des réglages de l'export, qui place tous les sous-titres et empile leurs lignes. Une position verticale donnée à la piste n'atteint pas ces sous-titres : ils ont leur propre position."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportieren Sie mit dem Layout aus den Exporteinstellungen, das jeden Untertitel platziert und seine Zeilen stapelt. Eine vertikale Position für die Spur erreicht diese Untertitel nicht: Sie haben eine eigene Position."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exporteer met de opmaak uit de exportinstellingen, die elke ondertitel plaatst en de regels ervan stapelt. Een verticale positie voor het spoor bereikt deze ondertitels niet: ze hebben een eigen positie."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exporte con la disposición tomada de los ajustes de exportación, que coloca todos los subtítulos y apila sus líneas. Una posición vertical dada a la pista no alcanza a estos subtítulos: tienen una posición propia."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exporte com a disposição tirada das definições de exportação, que posiciona todas as legendas e empilha as suas linhas. Uma posição vertical dada à faixa não chega a estas legendas: têm uma posição própria."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esporta con il layout preso dalle impostazioni di esportazione, che posiziona tutti i sottotitoli e ne impila le righe. Una posizione verticale data alla traccia non raggiunge questi sottotitoli: hanno una posizione propria."
+          }
+        }
+      }
+    },
+    "Not compared with the file": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non comparé au fichier"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nicht mit der Datei verglichen"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Niet met het bestand vergeleken"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No comparado con el archivo"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não comparado com o ficheiro"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non confrontato con il file"
+          }
+        }
+      }
+    },
+    "%@ of %@ subtitles could not be compared with the file's own positions: their text, style or position is not what the file had. Nothing is said about them here.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ sous-titres sur %2$@ n'ont pas pu être comparés aux positions du fichier lui-même : leur texte, leur style ou leur position n'est plus celui du fichier. Rien n'est dit d'eux ici."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ von %2$@ Untertiteln konnten nicht mit den Positionen der Datei selbst verglichen werden: Ihr Text, ihr Stil oder ihre Position ist nicht mehr, was die Datei enthielt. Über sie wird hier nichts gesagt."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ van de %2$@ ondertitels konden niet met de posities van het bestand zelf worden vergeleken: hun tekst, stijl of positie is niet meer wat het bestand bevatte. Over hen wordt hier niets gezegd."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ de %2$@ subtítulos no se han podido comparar con las posiciones del propio archivo: su texto, su estilo o su posición ya no es lo que tenía el archivo. Aquí no se dice nada de ellos."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ de %2$@ legendas não puderam ser comparadas com as posições do próprio ficheiro: o texto, o estilo ou a posição já não é o que o ficheiro tinha. Nada é dito sobre elas aqui."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ sottotitoli su %2$@ non hanno potuto essere confrontati con le posizioni del file stesso: il testo, lo stile o la posizione non è più quello del file. Qui non si dice nulla su di essi."
+          }
+        }
+      }
+    },
+    "To check the file as it is, import it again and check that track. An export of this track is checked separately, when it is exported.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pour vérifier le fichier tel qu'il est, importez-le à nouveau et vérifiez cette piste-là. Un export de cette piste est vérifié à part, au moment de l'export."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Um die Datei so zu prüfen, wie sie ist, importieren Sie sie erneut und prüfen Sie jene Spur. Ein Export dieser Spur wird getrennt geprüft, beim Exportieren."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importeer het bestand opnieuw en controleer dat spoor om het te controleren zoals het is. Een export van dit spoor wordt apart gecontroleerd, bij het exporteren."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para comprobar el archivo tal como es, impórtelo de nuevo y compruebe esa pista. Una exportación de esta pista se comprueba aparte, al exportarla."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para verificar o ficheiro tal como está, importe-o de novo e verifique essa faixa. Uma exportação desta faixa é verificada à parte, ao exportar."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Per verificare il file così com’è, importalo di nuovo e verifica quella traccia. Un’esportazione di questa traccia è verificata a parte, al momento dell’esportazione."
+          }
+        }
+      }
+    },
+    "Move one of them, or retime them so they are not on screen together. Text over text can be deliberate, a forced translation over dialogue for instance: check it on the picture.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Déplacez l'un des deux, ou modifiez leur timing pour qu'ils ne soient pas à l'image en même temps. Un texte sur un autre peut être voulu, un sous-titre forcé sur un dialogue par exemple : vérifiez-le à l'image."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verschieben Sie einen der beiden oder ändern Sie das Timing, damit sie nicht gleichzeitig im Bild sind. Text über Text kann gewollt sein, etwa eine erzwungene Übersetzung über einem Dialog: Prüfen Sie es im Bild."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verplaats een van beide, of pas de timing aan zodat ze niet tegelijk in beeld zijn. Tekst over tekst kan bewust zijn, bijvoorbeeld een gedwongen vertaling over dialoog: controleer het in beeld."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mueva uno de los dos o cambie su tiempo para que no estén en pantalla a la vez. Un texto sobre otro puede ser intencionado, por ejemplo una traducción forzada sobre un diálogo: compruébelo en la imagen."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mova uma delas, ou altere o tempo para que não estejam no ecrã ao mesmo tempo. Texto sobre texto pode ser intencional, por exemplo uma tradução forçada sobre um diálogo: verifique-o na imagem."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spostane uno, o cambia il timing perché non siano sullo schermo insieme. Un testo sopra un altro può essere voluto, per esempio una traduzione forzata sopra un dialogo: verificalo sull’immagine."
+          }
+        }
+      }
     }
   }
 }
