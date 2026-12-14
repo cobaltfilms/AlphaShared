@@ -102,6 +102,18 @@ public final class DCPMediaExtractor {
         var result = DiskCacheJanitor.Result()
         let folders = (try? FileManager.default.contentsOfDirectory(
             at: root, includingPropertiesForKeys: nil)) ?? []
+        // Decrypted plaintext whose writer is gone goes at once, in every
+        // folder — the composition just played's too: no later pass writes
+        // its name again, and it is the sound of an encrypted package in
+        // the clear. Its name says which process wrote it.
+        for folder in folders {
+            let orphans = DiskCacheJanitor.removeLeftovers(in: folder, olderThan: -.infinity, now: now) { name in
+                guard name.hasPrefix("decrypt-") else { return false }
+                return Self.decryptWriterIsGone(name, in: folder)
+            }
+            result.removedEntries += orphans.removedEntries
+            result.freedBytes += orphans.freedBytes
+        }
         for folder in folders where folder.lastPathComponent != kept {
             // Raw PCM and decrypted sound are removed by the pass that made
             // them, unless it never got to: a crash leaves a feature-sized
@@ -695,10 +707,47 @@ public final class DCPMediaExtractor {
     }
 
     /// A decrypted sound's scratch file, one per pass: named by the sound
-    /// alone, two passes wrote, read and deleted one file. The `decrypt-`
-    /// shape is what the cache sweep clears after a crash.
-    static func decryptScratchName(for sound: DCPAssetRef) -> String {
-        "decrypt-\(sound.uuid.uuidString.lowercased())-\(UUID().uuidString.lowercased()).wav"
+    /// alone, two passes wrote, read and deleted one file. The writing
+    /// process's id is in it, so the cache sweep can tell a pass that is
+    /// still running from one a crash or a force quit ended
+    /// (`decryptWriterIsGone`). The `decrypt-` shape is what the sweep looks
+    /// for.
+    static func decryptScratchName(for sound: DCPAssetRef,
+                                   pid: Int32 = ProcessInfo.processInfo.processIdentifier) -> String {
+        "decrypt-\(sound.uuid.uuidString.lowercased())-\(pid)-\(UUID().uuidString.lowercased()).wav"
+    }
+
+    /// Whether the process that wrote the decrypted file `name` in `folder`
+    /// is no longer running. False when the name carries no process id (a
+    /// name from before it did): the sweep's age rule decides those.
+    ///
+    /// Alive is not enough, because process ids are reused: the process
+    /// running under that id must have started before the file was created.
+    /// The executable is not compared — the two apps share this folder, and
+    /// a pass running in the other one is just as alive.
+    static func decryptWriterIsGone(_ name: String, in folder: URL) -> Bool {
+        guard name.hasPrefix("decrypt-"), name.hasSuffix(".wav") else { return false }
+        let parts = name.dropFirst("decrypt-".count).dropLast(".wav".count).split(separator: "-")
+        // <sound uuid: 5 parts>-<pid>-<pass uuid: 5 parts>
+        guard parts.count == 11, let pid = Int32(parts[5]), pid > 0 else { return false }
+        guard let started = processStartDate(pid) else { return true }
+        let url = folder.appendingPathComponent(name)
+        guard let created = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate else {
+            return false
+        }
+        // A second of slack: the two clocks are read at different precisions.
+        return started.timeIntervalSince(created) > 1
+    }
+
+    /// When process `pid` started, or nil when no process has that id.
+    static func processStartDate(_ pid: Int32) -> Date? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0,
+              info.kp_proc.p_pid == pid else { return nil }
+        let start = info.kp_proc.p_starttime
+        return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
     }
 
     /// Decrypts a SMPTE 429-6 encrypted sound MXF to a plaintext WAV using

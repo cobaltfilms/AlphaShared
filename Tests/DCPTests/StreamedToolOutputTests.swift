@@ -340,6 +340,36 @@ final class StreamedToolOutputTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
     }
 
+    /// Plaintext whose writer is gone is removed at once, in the folder of
+    /// the composition just played too; a running pass's file stays. The
+    /// writer is told by the process id in the name, and a reused id by a
+    /// process that started after the file was made.
+    func testTheCacheSweepTakesAtOnceADecryptWhoseWriterIsGone() throws {
+        let root = scratch.appendingPathComponent("cache", isDirectory: true)
+        let composition = DCPComposition(standard: .smpte, title: "played", reels: [])
+        let folder = root.appendingPathComponent(composition.uuid.uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let sound = DCPAssetRef(kind: .sound, editRateNum: 24, intrinsicDuration: 24, duration: 24)
+
+        let ended = Process()
+        ended.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try ended.run()
+        ended.waitUntilExit()
+        let dead = folder.appendingPathComponent(
+            DCPMediaExtractor.decryptScratchName(for: sound, pid: ended.processIdentifier))
+        let running = folder.appendingPathComponent(DCPMediaExtractor.decryptScratchName(for: sound))
+        let reused = folder.appendingPathComponent(DCPMediaExtractor.decryptScratchName(for: sound))
+        for file in [dead, running, reused] { try Data("RIFF plaintext".utf8).write(to: file) }
+        // Made before this process started: whoever wrote it had this id first.
+        try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSinceNow: -30 * 86_400)],
+                                              ofItemAtPath: reused.path)
+
+        DCPMediaExtractor.sweepCache(keeping: composition, root: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dead.path), "a dead writer's plaintext was kept")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: reused.path), "a reused process id kept plaintext")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: running.path), "a running pass lost its file")
+    }
+
     // MARK: - RoutedSourcePrep (ffmpeg conversion, stderr only)
 
     /// A 44.1 kHz source has to be converted; the fake ffmpeg says far more
