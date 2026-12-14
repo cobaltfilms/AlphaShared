@@ -107,9 +107,18 @@ public struct DCPInterOpImporter: FormatImporter {
                 let segments = parseInteropTextSegments(textElem,
                                                         baseStyle: inheritedStyle,
                                                         baseColor: inheritedColor)
-                textBlocks.append(TextBlock(segments: segments,
-                                            verticalPosition: interopLineVertical(textElem),
-                                            horizontalPosition: interopLineHorizontal(textElem)))
+                var block = TextBlock(segments: segments,
+                                      verticalPosition: interopLineVertical(textElem),
+                                      horizontalPosition: interopLineHorizontal(textElem))
+                // What the file said, for the overlap check: the percentage
+                // cannot tell a centre-anchored line from a bottom one.
+                block.dcpAnchor = DCPLineAnchor.reading(
+                    valign: textElem.attribute(forName: "VAlign")?.stringValue,
+                    vposition: textElem.attribute(forName: "VPosition")?.stringValue.flatMap(Double.init),
+                    halign: textElem.attribute(forName: "HAlign")?.stringValue,
+                    hposition: textElem.attribute(forName: "HPosition")?.stringValue.flatMap(Double.init),
+                    vertical: block.verticalPosition, horizontal: block.horizontalPosition)
+                textBlocks.append(block)
             }
 
             let position = parseInteropPosition(textElems.map(\.elem))

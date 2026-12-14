@@ -768,6 +768,14 @@ public struct TextBlock: Codable, Equatable {
     /// (Hposition/Halign on the <Text> element). `nil` = use the cue's.
     public var horizontalPosition: HorizontalPosition?
 
+    /// The alignment attributes the DCP file itself gave this line, kept
+    /// because the two positions above cannot say them: `Valign="center"
+    /// Vposition="-3"` and `Valign="bottom" Vposition="53"` become the same
+    /// `.percentage(53)`, and a projector draws them one text-height apart.
+    /// Read only by the on-screen overlap check; the renderer and the
+    /// exporters do not use it. `nil` for everything not imported from a DCP.
+    public var dcpAnchor: DCPLineAnchor?
+
     public init(segments: [TextSegment], language: LanguageCode? = nil,
                 verticalPosition: VerticalPosition? = nil,
                 horizontalPosition: HorizontalPosition? = nil) {
@@ -784,6 +792,16 @@ public struct TextBlock: Codable, Equatable {
         self.language = language
         self.verticalPosition = verticalPosition
         self.horizontalPosition = horizontalPosition
+    }
+
+    /// Equality is what a reader sees and what an export writes: `dcpAnchor`
+    /// is a record of the source file, and a line that differs only there is
+    /// the same line — so undo, change detection and every comparison behave
+    /// exactly as they did before it was kept.
+    public static func == (lhs: TextBlock, rhs: TextBlock) -> Bool {
+        lhs.segments == rhs.segments && lhs.language == rhs.language
+            && lhs.verticalPosition == rhs.verticalPosition
+            && lhs.horizontalPosition == rhs.horizontalPosition
     }
 
     public var characterCount: Int {
@@ -838,6 +856,54 @@ public struct TextBlock: Codable, Equatable {
         }
         guard !segs.isEmpty else { return nil }
         return TextBlock(segments: segs, language: language)
+    }
+}
+
+/// How a DCP `<Text>` element positioned its line, as written in the file:
+/// `Valign`/`Vposition` and `Halign`/`Hposition` (InterOp spells them
+/// `VAlign`…). `vertical` and `horizontal` are the positions the importer
+/// derived from them, so a reader can tell whether the line has been moved
+/// since — once it has, these attributes no longer describe it.
+public struct DCPLineAnchor: Codable, Equatable {
+    public enum Align: String, Codable { case top, center, bottom, left, right }
+    public var valign: Align
+    public var vposition: Double
+    public var halign: Align
+    public var hposition: Double
+    public var vertical: VerticalPosition?
+    public var horizontal: HorizontalPosition?
+
+    public init(valign: Align, vposition: Double, halign: Align, hposition: Double,
+                vertical: VerticalPosition?, horizontal: HorizontalPosition?) {
+        self.valign = valign
+        self.vposition = vposition
+        self.halign = halign
+        self.hposition = hposition
+        self.vertical = vertical
+        self.horizontal = horizontal
+    }
+
+    /// The anchor of a `<Text>` from its attribute values, with each
+    /// dialect's defaults for an absent one (`Valign` centre, `Halign`
+    /// centre, positions 0). Unknown words read as centre, as the importers
+    /// read them.
+    public static func reading(valign: String?, vposition: Double?, halign: String?,
+                               hposition: Double?, vertical: VerticalPosition?,
+                               horizontal: HorizontalPosition?) -> DCPLineAnchor {
+        let v: Align
+        switch valign?.lowercased() {
+        case "top": v = .top
+        case "bottom": v = .bottom
+        default: v = .center
+        }
+        let h: Align
+        switch halign?.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "left", "start": h = .left
+        case "right", "end": h = .right
+        default: h = .center
+        }
+        return DCPLineAnchor(valign: v, vposition: vposition ?? 0, halign: h, hposition: hposition ?? 0,
+                             vertical: vertical, horizontal: horizontal)
     }
 }
 

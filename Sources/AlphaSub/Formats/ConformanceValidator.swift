@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import AlphaSubCore
 import AlphaSubLanguage
 
@@ -193,7 +194,11 @@ public enum ConformanceValidator {
     /// (errors first), grouped one-per-rule so the warning stays readable.
     /// Pass `expectedFrameRate` (e.g. the detected video frame rate) to surface
     /// a warning when the track's authored rate doesn't match it.
-    public static func validate(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil) -> [ConformanceIssue] {
+    ///
+    /// `pictureSize`: the picture a DCP's subtitles are drawn on (the CPL's,
+    /// or the project's), for the on-screen overlap check; Flat when nil.
+    public static func validate(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil,
+                                pictureSize: CGSize? = nil) -> [ConformanceIssue] {
         guard let spec = spec(for: formatID) else { return [] }
         // Exporters are single-track; validate the track that will be written.
         guard let track = tracks.first, !track.subtitles.isEmpty else { return [] }
@@ -204,7 +209,8 @@ public enum ConformanceValidator {
         if let frIssue = frameRateIssue(formatID: formatID, track: track, options: options) {
             issues.insert(frIssue, at: 0)
         }
-        if let overlap = onScreenOverlapSummary(track: track, formatID: formatID, options: options) {
+        if let overlap = onScreenOverlapSummary(track: track, formatID: formatID, options: options,
+                                                pictureSize: pictureSize) {
             issues.append(overlap)
         }
         // Track-vs-video mismatch is a whole-document warning that applies to
@@ -232,19 +238,21 @@ public enum ConformanceValidator {
     /// A warning: text over text can be deliberate (a forced translation over
     /// dialogue). GitHub issue cobaltfilms/AlphaSub#13.
     private static func onScreenOverlapIssues(track: Track, formatID: FormatID,
-                                              options: ExportOptions?) -> [ConformanceIssue] {
+                                              options: ExportOptions?,
+                                              pictureSize: CGSize?) -> [ConformanceIssue] {
         guard formatID == .dcp_smpte || formatID == .dcp_interop else { return [] }
-        let found = SubtitleOverlapCheck.collisions(
-            in: track, layout: .dcp(track: track, options: options))
-        return SubtitleOverlapCheck.perCueIssues(found, in: track)
+        let report = SubtitleOverlapCheck.check(
+            track, layout: .dcp(track: track, options: options, pictureSize: pictureSize))
+        return SubtitleOverlapCheck.perCueIssues(report, in: track)
     }
 
     private static func onScreenOverlapSummary(track: Track, formatID: FormatID,
-                                               options: ExportOptions?) -> ConformanceIssue? {
+                                               options: ExportOptions?,
+                                               pictureSize: CGSize?) -> ConformanceIssue? {
         guard formatID == .dcp_smpte || formatID == .dcp_interop else { return nil }
-        let found = SubtitleOverlapCheck.collisions(
-            in: track, layout: .dcp(track: track, options: options))
-        return SubtitleOverlapCheck.summaryIssue(found, in: track)
+        let report = SubtitleOverlapCheck.check(
+            track, layout: .dcp(track: track, options: options, pictureSize: pictureSize))
+        return SubtitleOverlapCheck.summaryIssue(report, in: track)
     }
 
     /// 1-based numbers of the cues whose styling the DaVinci Resolve TTML
@@ -364,7 +372,9 @@ public enum ConformanceValidator {
     /// for the pre-export summary sheet. Pass `expectedFrameRate` (e.g. the
     /// detected video frame rate) to surface a whole-document warning when
     /// the track's rate doesn't match it.
-    public static func validatePerCue(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil) -> [ConformanceIssue] {
+    /// `pictureSize`: as for `validate`.
+    public static func validatePerCue(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil,
+                                      pictureSize: CGSize? = nil) -> [ConformanceIssue] {
         guard let spec = spec(for: formatID) else { return [] }
         guard let track = tracks.first, !track.subtitles.isEmpty else { return [] }
         var issues = validatePerCue(subtitles: track.subtitles, spec: spec)
@@ -381,7 +391,8 @@ public enum ConformanceValidator {
                 issues.sort(by: perCueOrder)
             }
         }
-        let overlaps = onScreenOverlapIssues(track: track, formatID: formatID, options: options)
+        let overlaps = onScreenOverlapIssues(track: track, formatID: formatID, options: options,
+                                             pictureSize: pictureSize)
         if !overlaps.isEmpty {
             issues += overlaps
             issues.sort(by: perCueOrder)

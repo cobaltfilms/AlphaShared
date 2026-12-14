@@ -187,9 +187,16 @@ public struct DCPSMPTEImporter: FormatImporter {
                 let segments = parseDCPTextSegments(textElem,
                                                     baseStyle: inheritedStyle,
                                                     baseColor: inheritedColor)
-                textBlocks.append(TextBlock(segments: segments,
-                                            verticalPosition: blockVertical,
-                                            horizontalPosition: blockHorizontal))
+                var block = TextBlock(segments: segments,
+                                      verticalPosition: blockVertical,
+                                      horizontalPosition: blockHorizontal)
+                // What the file said, for the overlap check: the percentage
+                // above cannot tell a centre-anchored line from a bottom one.
+                block.dcpAnchor = DCPLineAnchor.reading(
+                    valign: lineValign, vposition: lineVposition,
+                    halign: halignStr, hposition: hposVal,
+                    vertical: blockVertical, horizontal: blockHorizontal)
+                textBlocks.append(block)
             }
 
             // Resolve the cue's vertical position from its lines.
