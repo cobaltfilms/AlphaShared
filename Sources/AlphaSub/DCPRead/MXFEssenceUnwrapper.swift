@@ -187,10 +187,15 @@ public enum MXFEssenceUnwrapper {
 
         init(_ handle: FileHandle, keeping limit: Int) {
             let thread = Thread { [self] in
-                while case let chunk = handle.availableData, !chunk.isEmpty {
+                // A pool per chunk: `availableData` is autoreleased, and the
+                // thread's own pool would keep every chunk until EOF.
+                while autoreleasepool(invoking: { () -> Bool in
+                    let chunk = handle.availableData
+                    guard !chunk.isEmpty else { return false }
                     data.append(chunk)
                     if data.count > 2 * limit { data = data.suffix(limit) }
-                }
+                    return true
+                }) {}
                 if data.count > limit { data = data.suffix(limit) }
                 done.signal()
             }

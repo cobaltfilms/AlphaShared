@@ -31,10 +31,19 @@ public final class PipeDrain: @unchecked Sendable {
         // A thread, not a dispatch queue: a drain blocks in read() for as
         // long as the tool runs, and several at once must not hold the
         // shared pool's threads.
+        //
+        // Each chunk read and handed over inside its own autorelease pool:
+        // `availableData` returns an autoreleased buffer, and a thread's
+        // outer pool drains only when the thread ends, so without one the
+        // whole stream stayed in memory until EOF (3 GB held for 3 GB read;
+        // a reel of discrete PCM is more).
         let thread = Thread {
-            while case let chunk = handle.availableData, !chunk.isEmpty {
+            while autoreleasepool(invoking: { () -> Bool in
+                let chunk = handle.availableData
+                guard !chunk.isEmpty else { return false }
                 onChunk(chunk)
-            }
+                return true
+            }) {}
             finished.signal()
         }
         thread.name = "PipeDrain"
