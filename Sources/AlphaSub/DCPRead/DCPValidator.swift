@@ -676,7 +676,8 @@ final class ProgressLineBuffer: @unchecked Sendable {
     }
 }
 
-/// The ClairMeta process, so a cancelled QC can stop it.
+/// A tool that a cancel from another thread can stop: the ClairMeta QC, and
+/// DCPMediaExtractor's ffmpeg and asdcp-unwrap.
 final class RunningProcess: @unchecked Sendable {
     private var process: Process?
     private var cancelled = false
@@ -690,6 +691,9 @@ final class RunningProcess: @unchecked Sendable {
         process = p
         lock.unlock()
         try p.run()
+        // A cancel that landed while run() was launching saw a process not
+        // yet running and terminated nothing; the tool then ran to its end.
+        if wasCancelled, p.isRunning { p.terminate() }
     }
 
     func cancel() {

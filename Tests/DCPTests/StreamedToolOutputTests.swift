@@ -213,6 +213,38 @@ final class StreamedToolOutputTests: XCTestCase {
         }
     }
 
+    /// A cancel that arrives while the tool is being launched. `cancel()`
+    /// terminated only a process already running, and nothing looked again
+    /// after the launch, so a cancel landing in that window was lost: the
+    /// tool ran to its end and only then was `cancelled` thrown. Cancels
+    /// here come from another thread 0 to 2 ms after the call, which walks
+    /// across the launch; the tool would take 3 s.
+    func testACancelDuringTheLaunchIsNeverLost() throws {
+        var slow = 0
+        for i in 0..<40 {
+            let extractor = DCPMediaExtractor()
+            let go = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                go.wait()
+                usleep(useconds_t(i * 50))
+                extractor.cancel()
+            }
+            let started = Date()
+            let outcome = returns(within: 20) { () throws -> Void in
+                go.signal()
+                try extractor.runStreaming(ffmpeg: "/bin/sleep", args: ["3"]) { _ in }
+            }
+            let elapsed = Date().timeIntervalSince(started)
+            XCTAssertThrowsError(try XCTUnwrap(outcome, "runStreaming did not return").get()) {
+                guard case DCPMediaExtractor.ExtractError.cancelled = $0 else {
+                    return XCTFail("expected cancelled, got \($0)")
+                }
+            }
+            if elapsed > 1.5 { slow += 1 }
+        }
+        XCTAssertEqual(slow, 0, "the cancel was lost and the tool ran to its end in \(slow)/40 runs")
+    }
+
     // MARK: - RoutedSourcePrep (ffmpeg conversion, stderr only)
 
     /// A 44.1 kHz source has to be converted; the fake ffmpeg says far more

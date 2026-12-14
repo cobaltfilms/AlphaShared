@@ -35,8 +35,10 @@ public final class DCPMediaExtractor {
         }
     }
 
-    private var process: Process?
-    private var cancelled = false
+    /// The running tool and the cancel flag, under one lock: `cancel()`
+    /// comes from another thread.
+    private let running = RunningProcess()
+    private var cancelled: Bool { running.wasCancelled }
     /// Test hook: run against a specific ffmpeg binary (e.g. the bundled
     /// minimal build) instead of FFTool's resolution order.
     public var ffmpegOverride: String?
@@ -673,11 +675,9 @@ public final class DCPMediaExtractor {
         let err = Pipe()
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = err
-        process = proc
-        try proc.run()
+        try start(proc)
         let errorOutput = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        process = nil
         if cancelled { throw ExtractError.cancelled }
         guard proc.terminationStatus == 0,
               FileManager.default.fileExists(atPath: output.path) else {
@@ -805,8 +805,13 @@ public final class DCPMediaExtractor {
     // MARK: Process plumbing
 
     public func cancel() {
-        cancelled = true
-        if let process, process.isRunning { process.terminate() }
+        running.cancel()
+    }
+
+    /// Launches `proc` unless a cancel came first, and ends it at once if one
+    /// lands while it is being launched.
+    private func start(_ proc: Process) throws {
+        do { try running.start(proc) } catch is CancellationError { throw ExtractError.cancelled }
     }
 
     /// Runs a tool and hands its stdout to `onStdout` as it comes: every byte
@@ -824,8 +829,7 @@ public final class DCPMediaExtractor {
         let err = Pipe()
         proc.standardOutput = out
         proc.standardError = err
-        process = proc
-        try proc.run()
+        try start(proc)
         let stdout = PipeDrain(out.fileHandleForReading, onChunk: onStdout)
         let stderrData = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
@@ -834,7 +838,6 @@ public final class DCPMediaExtractor {
         // and the rest then reached onStdout on this thread while the last
         // chunk still was on the handler's.
         stdout.wait()
-        process = nil
         if cancelled { throw ExtractError.cancelled }
         guard proc.terminationStatus == 0 else {
             let tail = String(data: stderrData, encoding: .utf8)?
