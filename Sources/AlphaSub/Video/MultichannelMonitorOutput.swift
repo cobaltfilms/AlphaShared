@@ -28,6 +28,11 @@ import AlphaSubCore
 //
 // At any other speed — shuttle, reverse, a still frame — this outputs silence
 // and the tap leaves AVPlayer's own sound alone, so JKL is still heard.
+//
+// The OUTPUT meters are taken here, on the rendered buffer, after the routing
+// and the trim: the tap's meters show the programme before routing, these
+// show what the interface was given. A solo is a routing too
+// (`AudioRoutingMatrix.soloing`), handed over with `setMatrix` like any other.
 
 public final class MultichannelMonitorOutput: @unchecked Sendable {
 
@@ -68,37 +73,71 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
     private var presentationLatency: Double = 0
     private var mixScratch: [Float]
     private var readScratch: [Float]
+    /// The largest absolute sample on each output since the meters last
+    /// took them, after the routing and the monitor trim: what left for the
+    /// interface. `outputChannels` wide, allocated once, under `lock`. A raw
+    /// buffer rather than an array: an array the main thread had copied would
+    /// be copied again on its next write here — an allocation on the render
+    /// thread.
+    private let outputPeaks: UnsafeMutablePointer<Float>
+    /// Whether anything was rendered into `outputPeaks` since they were taken.
+    private var outputPeaksWritten = false
 
     private static let maximumFrames = 8_192
 
     /// Opens `deviceUID` (nil: the system's default output) for `outputs`
     /// channels — fewer if the interface has fewer.
-    public init(deviceUID: String?, outputs: Int, matrix: AudioRoutingMatrix,
-                sampleRate: Double = 48_000) throws {
-        self.sampleRate = sampleRate > 0 ? sampleRate : 48_000
+    public convenience init(deviceUID: String?, outputs: Int, matrix: AudioRoutingMatrix,
+                            sampleRate: Double = 48_000) throws {
         guard let device = deviceUID.flatMap(AudioOutputDevices.deviceID(forUID:))
                 ?? AudioOutputDevices.defaultOutputDevice() else {
             throw Failure.noSuchDevice
         }
+        let available = max(1, AudioOutputDevices.outputChannelCount(of: device))
+        self.init(device: device, deviceUID: deviceUID, outputChannels: min(outputs, available),
+                  matrix: matrix, sampleRate: sampleRate,
+                  latency: AudioOutputDevices.presentationLatency(of: device))
+        // Every stored property is set by now, so a throw here still runs
+        // `deinit`, which disposes of a half-opened unit and the peaks.
+        try open()
+    }
+
+    /// An output with no interface behind it: nothing is opened and nothing
+    /// plays, but the settings, `accept` and the meters behave as on a real
+    /// one. For tests — of this package, and of an app that wants to see the
+    /// routing it hands over (`currentMatrix`).
+    public static func offline(outputs: Int, matrix: AudioRoutingMatrix,
+                               sampleRate: Double = 48_000) -> MultichannelMonitorOutput {
+        MultichannelMonitorOutput(device: AudioObjectID(kAudioObjectUnknown), deviceUID: nil,
+                                  outputChannels: outputs, matrix: matrix,
+                                  sampleRate: sampleRate, latency: 0)
+    }
+
+    private init(device: AudioDeviceID, deviceUID: String?, outputChannels channels: Int,
+                 matrix: AudioRoutingMatrix, sampleRate: Double, latency: Double) {
+        self.sampleRate = sampleRate > 0 ? sampleRate : 48_000
         deviceID = device
         self.deviceUID = deviceUID
-        let available = max(1, AudioOutputDevices.outputChannelCount(of: device))
-        outputChannels = max(1, min(outputs, available))
+        outputChannels = max(1, channels)
         var fitted = matrix
         fitted.resize(outputs: outputChannels, sources: matrix.sources)
         self.matrix = fitted
         mixScratch = [Float](repeating: 0, count: Self.maximumFrames * outputChannels)
         readScratch = [Float](repeating: 0, count: Self.maximumFrames * AudioRoutingMatrix.maximumChannels)
-        presentationLatency = AudioOutputDevices.presentationLatency(of: device)
-        try open()
+        outputPeaks = UnsafeMutablePointer<Float>.allocate(capacity: outputChannels)
+        outputPeaks.initialize(repeating: 0, count: outputChannels)
+        presentationLatency = latency
     }
 
     deinit {
+        // The unit first: once it is disposed no render can still be
+        // writing into the peaks.
         if let unit {
             AudioOutputUnitStop(unit)
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
         }
+        outputPeaks.deallocate()
     }
 
     // MARK: Settings, from any thread
@@ -107,6 +146,12 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
         var fitted = new
         fitted.resize(outputs: outputChannels, sources: new.sources)
         lock.lock(); matrix = fitted; lock.unlock()
+    }
+
+    /// The routing being played, as fitted to this output's width: what
+    /// `setMatrix` was last handed, solo included.
+    public var currentMatrix: AudioRoutingMatrix {
+        lock.withLock { matrix }
     }
 
     public func setMasterGainDB(_ dB: Double) {
@@ -132,6 +177,52 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
         lock.withLock {
             self.timebase = timebase
             nextRead = .min
+        }
+    }
+
+    // MARK: Output meters, from the main thread
+
+    /// The largest absolute sample on each of the interface's outputs since
+    /// the last call — after the routing, any solo in it, and the monitor
+    /// trim: what was handed to the interface — and starts again from
+    /// silence. `peaks` is made `outputChannels` wide. Returns false when
+    /// nothing was played since (paused, shuttle, muted, or a rate the output
+    /// was not opened at), so a meter can fall rather than read a level.
+    ///
+    /// For a display timer: it takes the render thread's lock for a copy of
+    /// a few floats, as the settings above do.
+    @discardableResult
+    public func takeOutputPeaks(into peaks: inout [Float]) -> Bool {
+        if peaks.count != outputChannels {
+            peaks = [Float](repeating: 0, count: outputChannels)
+        }
+        let width = outputChannels
+        // The buffer is made unique before the lock is taken, so no copy of
+        // it is ever made while the render thread waits.
+        return peaks.withUnsafeMutableBufferPointer { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return false }
+            lock.lock()
+            defer { lock.unlock() }
+            base.update(from: outputPeaks, count: width)
+            outputPeaks.update(repeating: 0, count: width)
+            let written = outputPeaksWritten
+            outputPeaksWritten = false
+            return written
+        }
+    }
+
+    /// Raises `peaks[c]` to the largest absolute sample of channel `c` in
+    /// `frames` interleaved frames `channels` wide. Real-time safe.
+    static func accumulatePeaks(of samples: UnsafePointer<Float>, channels: Int, frames: Int,
+                                into peaks: UnsafeMutablePointer<Float>) {
+        guard channels > 0, frames > 0 else { return }
+        var s = samples
+        for _ in 0..<frames {
+            for channel in 0..<channels {
+                let a = abs(s[channel])
+                if a > peaks[channel] { peaks[channel] = a }
+            }
+            s += channels
         }
     }
 
@@ -226,7 +317,9 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
     /// The rate the unit was opened at, which the source must match.
     public var openedSampleRate: Double { sampleRate }
 
-    private func render(timeStamp: AudioTimeStamp, frames: Int,
+    /// The output unit's callback. Internal rather than private so a test can
+    /// drive it on an `offline` output.
+    func render(timeStamp: AudioTimeStamp, frames: Int,
                         into ioData: UnsafeMutablePointer<AudioBufferList>?) {
         guard let ioData else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(ioData)
@@ -262,6 +355,10 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
             matrix.apply(source: readBase, sourceChannels: channels, frameCount: count,
                          into: out, masterGain: masterGain)
         }
+        // Metered after everything that changes what is heard, and on the
+        // buffer itself: the output meters read what the interface was given.
+        Self.accumulatePeaks(of: out, channels: width, frames: count, into: outputPeaks)
+        outputPeaksWritten = true
     }
 }
 

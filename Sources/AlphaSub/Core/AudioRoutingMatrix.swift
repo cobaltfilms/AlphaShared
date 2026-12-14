@@ -154,6 +154,71 @@ public struct AudioRoutingMatrix: Equatable, Sendable {
         return (0..<min(count, sources)).filter { !used.contains($0) }
     }
 
+    /// Sources that reach at least one output that is not muted: what can be
+    /// heard of the programme through this routing.
+    public var heardSources: Set<Int> { Set(taps.map(\.source)) }
+
+    // MARK: Solo, for monitoring
+
+    /// This routing with only `soloed` heard: every crosspoint from any other
+    /// source is taken off, and the soloed ones keep their outputs and gains
+    /// (solo in place, as on a desk — the centre of a downmix is still heard
+    /// on both sides, at −3 dB). An empty set is the routing unchanged.
+    ///
+    /// A MONITORING transform. It is meant for what is handed to an output
+    /// while the operator listens, never for what is stored: the matrix a
+    /// destination keeps, a preset, a package and its hashes know nothing of
+    /// it. A soloed source that reaches no output is silence, not a new
+    /// connection — `heardSources` tells a caller which solos will be heard.
+    ///
+    /// `auditioningUnrouted` changes that last rule, for a listener's own
+    /// speakers: a soloed source this routing sends nowhere is then heard on
+    /// outputs 1 and 2 at −3 dB each — the law a fold gives a centre channel,
+    /// so an audition is never louder than the routed sound — or on output 1
+    /// alone, at unity, on a one-output matrix. A desk's solo bus does the
+    /// same for a channel the programme does not carry (an LFE or a
+    /// hearing-impaired track on a stereo monitor). The routing's mutes are
+    /// kept: an audition never unmutes an output, so with outputs 1–2 muted it
+    /// is silent (`auditionOutputs` is then empty), and no soloed crosspoint
+    /// is put back on an output the routing muted. Off by default: a routing
+    /// that leaves for a projection chain (SDI) must stay what was chosen.
+    /// `auditionedSources` names the sources this would add.
+    public func soloing(_ soloed: Set<Int>, auditioningUnrouted: Bool = false) -> AudioRoutingMatrix {
+        guard !soloed.isEmpty else { return self }
+        let auditioned = auditioningUnrouted ? auditionedSources(soloing: soloed) : []
+        var result = self
+        for output in 0..<outputs {
+            for source in 0..<sources where !soloed.contains(source) {
+                result.gains[output * sources + source] = 0
+            }
+        }
+        if !auditioned.isEmpty {
+            let gain: Float = outputs == 1 ? 1 : Self.auditionGain
+            for source in auditioned {
+                for output in auditionOutputs { result.gains[output * sources + source] = gain }
+            }
+        }
+        result.compile()
+        return result
+    }
+
+    /// −3 dB: an auditioned channel on each of outputs 1 and 2.
+    public static let auditionGain = Float(pow(10, -3.0 / 20))
+
+    /// Where `soloing(_:auditioningUnrouted: true)` puts an unrouted solo:
+    /// outputs 1 and 2 (1 alone on a one-output matrix), less any the
+    /// routing mutes. Empty: an audition would be silent.
+    public var auditionOutputs: [Int] {
+        (0..<min(2, outputs)).filter { !mutedOutputs.contains($0) }
+    }
+
+    /// The soloed sources, within this matrix, that it sends to no unmuted
+    /// output — the ones `soloing(_:auditioningUnrouted: true)` would put on
+    /// outputs 1–2, and that a plain solo would leave silent.
+    public func auditionedSources(soloing soloed: Set<Int>) -> Set<Int> {
+        soloed.filter { $0 >= 0 && $0 < sources }.subtracting(heardSources)
+    }
+
     private mutating func compile() {
         var compiled: [Tap] = []
         for output in 0..<outputs where !mutedOutputs.contains(output) {
