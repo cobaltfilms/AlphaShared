@@ -23,7 +23,12 @@ import AlphaSubCore
 ///   territory after it (`JP-EN`) reads as territory `JP`, rating `EN`;
 /// - a lone territory-rating field whose two halves are both registry
 ///   language codes (`HU-KN`: Hungarian, Kannada) reads as a language field;
-/// - a rating with no territory (`EN-FR_PG`) reads as territory `PG`.
+/// - a rating with no territory (`EN-FR_PG`) reads as territory `PG`;
+/// - a language field with an unknown code followed by a territory-rating
+///   made of two language codes (`EN-CZ_BE-NL`) is swapped: language
+///   `BE-NL`, territory `EN`, rating `CZ`. Not swapping when the first
+///   field's first code is a known language would misread `BE-AL_EN-FR` and
+///   `UK-PG_EN-FR` instead (Belarusian and Ukrainian are registry codes).
 public struct ISDCFNameParser {
     public var title: String?
     public var contentType: String?
@@ -393,6 +398,12 @@ public struct ISDCFNameBuilder {
     /// Caption suffix closing the language field — `CCAP`, `OCAP` or
     /// `OPNCAP` (`ISDCFNameParser.captionSuffixes`); empty = none.
     public var captions: String = ""
+    /// The territory, written in the name with the registry's NAME code:
+    /// a CPL spelling of `territoryPairs`, typed or stored, is rewritten —
+    /// `GB` → `UK`, `001` → `INT`, `003` → `NAM`, `419` → `LAS`, `AN` →
+    /// `ANT`, `RS` → `CS`, `CW` → `CUW` (`nameTerritory(_:)`). So a Version
+    /// File named after an OV whose name carries the CPL code differs from
+    /// it in this field.
     public var territory: String = "INT"
     /// Local rating appended to the territory ("BE-12"); empty = none.
     public var rating: String = ""

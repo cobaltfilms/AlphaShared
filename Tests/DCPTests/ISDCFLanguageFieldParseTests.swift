@@ -135,6 +135,12 @@ final class ISDCFLanguageFieldParseTests: XCTestCase {
         XCTAssertEqual(p.languageField, "EN-FR")
         XCTAssertEqual(p.territory, "PG")
         XCTAssertNil(p.rating)
+        // An unknown-code language before a territory-rating of two
+        // language codes: swapped.
+        p = ISDCFNameParser.parse(Self.name("EN-CZ_BE-NL"))
+        XCTAssertEqual(p.languageField, "BE-NL")
+        XCTAssertEqual(p.territory, "EN")
+        XCTAssertEqual(p.rating, "CZ")
     }
 
     func testEveryForm() {
