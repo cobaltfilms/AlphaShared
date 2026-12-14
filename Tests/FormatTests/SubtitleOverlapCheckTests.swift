@@ -486,7 +486,7 @@ final class SubtitleOverlapCheckTests: XCTestCase {
         let lines = DCPWrittenPlacement.lines(of: three[0], in: t, settings: .init(track: t, options: ExportOptions()),
                                               dialect: .smpte)
         let stacksThem = lines[0].vposition != lines[1].vposition
-        XCTAssertFalse(stacksThem, "[merge] becomes true: 22.0, 15.0, 8.0")
+        XCTAssertTrue(stacksThem, "22.0, 15.0, 8.0 since the exporters stack any number of lines")
         for format in [FormatID.dcp_smpte, .dcp_interop] {
             let report = export(three, as: format)
             XCTAssertEqual(report.collisions, [])

@@ -16,12 +16,12 @@ final class DCPExportGoldenTests: XCTestCase {
     /// SHA-256 of each export, `<Id>`, `<SubtitleID>` and `<IssueDate>`
     /// blanked (`DCPGoldenTrack.normalised`).
     private let golden: [String: String] = [
-        "default|defaults|smpte": "56583c17255964686d9d0d3878a222e7757395c15ba74a6c97d0b35fc17496a3",
-        "default|defaults|interop": "22a78708169c9cf87fc1b18d60b39faf38ae2895f2f2ab295f59d78ce587e03a",
+        "default|defaults|smpte": "ea39a6f2cd713421ef574f3d4886335e05fa4c25c790a8d7494f33496902d2bc",   // cue 3 stacked: not what v1.7.7 wrote
+        "default|defaults|interop": "cff314968d9a19c21034495344365971dcb513b21046b0c4a3439d8236e6b149",   // cue 3 stacked: not what v1.7.7 wrote
         "default|from settings|smpte": "8041a456dba685251fbea3e1861d0fcc10ba7b382104579b4b93667f16855788",
         "default|from settings|interop": "3a0706cbe7cdda844418f0384926bd245f2be33d2fbcd2ac8d9420d1dad65ef6",
-        "default|tuned|smpte": "feca40d42cd6f51d96cc1417f38221713229abb1e78ab391c859ae5713ec3271",
-        "default|tuned|interop": "b552cfdb2a8c0d81d5095f98521cf077c285f20690b0012723b3e9b640f696df",
+        "default|tuned|smpte": "2a2e51b46ac6913eaa328e4114afc2a451a38bfc5f32278ef900dd45ebf1060f",   // cue 3 stacked: not what v1.7.7 wrote
+        "default|tuned|interop": "8ab3fb923b76dc6d9b7e10b9ac1721426ddfda56c831252c220281da64a89fb5",   // cue 3 stacked: not what v1.7.7 wrote
         "percent|defaults|smpte": "e0990c238c79c02fba0e95d01d37d425e79aee11f36c8e677a8dac1bf716e9ba",
         "percent|defaults|interop": "f92762c2050d309b5d62cd4f540f461e68a845cf5ed7b49e581b1c228c8e5109",
         "percent|from settings|smpte": "8041a456dba685251fbea3e1861d0fcc10ba7b382104579b4b93667f16855788",
@@ -54,10 +54,13 @@ final class DCPExportGoldenTests: XCTestCase {
 
     /// The placements of the default export, legible: `Valign Vposition
     /// Halign Hposition` of every `<Text>`, cue by cue. Also the record of
-    /// what the exporters do today, good and bad — the three-line cue, the
-    /// teletext row and the line shift written on ONE Vposition (cues 3, 11
-    /// and 12) are faults that pre-date the overlap check, which reports
-    /// them; they are pinned here so that fixing them is a deliberate change.
+    /// what the exporters do today, good and bad — the teletext row and the
+    /// line shift written on ONE Vposition (cues 11 and 12) are faults that
+    /// pre-date the overlap check, which reports them; they are pinned here
+    /// so that fixing them is a deliberate change. Cue 3, three lines at the
+    /// default bottom position, was written 8.0, 8.0, 8.0 by v1.7.7 and is
+    /// stacked since the exporters stack any number of lines there: the
+    /// only difference from v1.7.7 in the four digests marked above.
     func testThePlacementsOfTheDefaultExport() throws {
         let track = DCPGoldenTrack.track()
         let document = try XMLDocument(data: try DCPSMPTEExporter.export([track], options: nil))
@@ -71,7 +74,7 @@ final class DCPExportGoldenTests: XCTestCase {
         XCTAssertEqual(written, [
             ["bottom 8.0 center 0.0"],
             ["bottom 15.0 center 0.0", "bottom 8.0 center 0.0"],
-            ["bottom 8.0 center 0.0", "bottom 8.0 center 0.0", "bottom 8.0 center 0.0"],
+            ["bottom 22.0 center 0.0", "bottom 15.0 center 0.0", "bottom 8.0 center 0.0"],
             ["top 8.0 center 0.0"],
             ["top 8.0 center 0.0", "top 15.0 center 0.0", "top 22.0 center 0.0"],
             ["center 0.0 center 0.0"],
