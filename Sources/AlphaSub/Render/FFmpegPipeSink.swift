@@ -85,11 +85,27 @@ final class FFmpegPipeSink {
         args += ["-f", job.preset.container == .mxf ? "mxf" : "mov", job.outputURL.path]
 
         try? FileManager.default.removeItem(at: job.outputURL)
-        process.executableURL = URL(fileURLWithPath: ffmpeg)
-        process.arguments = args
+        configure(tool: ffmpeg, arguments: args)
+    }
+
+    /// Test seam: any tool in ffmpeg's place, fed frames of `width`×`height`.
+    init(tool: String, arguments: [String], width: Int, height: Int) {
+        self.width = width
+        self.height = height
+        bytesPerFrame = width * height * 4
+        configure(tool: tool, arguments: arguments)
+    }
+
+    private func configure(tool: String, arguments: [String]) {
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
         process.standardInput = stdinPipe
         process.standardError = stderrPipe
         process.standardOutput = FileHandle.nullDevice
+        // A write to an ffmpeg that has died returns EPIPE instead of raising
+        // SIGPIPE, whose default action ends the app in the middle of an
+        // export. This descriptor only: the rest of the process is untouched.
+        _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
     }
 
     private func ffRate(_ fps: Double) -> String {
@@ -137,17 +153,34 @@ final class FFmpegPipeSink {
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let rowBytes = width * 4
         let handle = stdinPipe.fileHandleForWriting
-        if bytesPerRow == rowBytes {
-            let data = Data(bytesNoCopy: base, count: bytesPerFrame, deallocator: .none)
-            try handle.write(contentsOf: data)
-        } else {
-            var frame = Data(capacity: bytesPerFrame)
-            for row in 0..<height {
-                frame.append(Data(bytesNoCopy: base.advanced(by: row * bytesPerRow),
-                                  count: rowBytes, deallocator: .none))
+        do {
+            if bytesPerRow == rowBytes {
+                let data = Data(bytesNoCopy: base, count: bytesPerFrame, deallocator: .none)
+                try handle.write(contentsOf: data)
+            } else {
+                var frame = Data(capacity: bytesPerFrame)
+                for row in 0..<height {
+                    frame.append(Data(bytesNoCopy: base.advanced(by: row * bytesPerRow),
+                                      count: rowBytes, deallocator: .none))
+                }
+                try handle.write(contentsOf: frame)
             }
-            try handle.write(contentsOf: frame)
+        } catch {
+            throw failure(writing: error)
         }
+    }
+
+    /// A frame could not be written: ffmpeg has gone (EPIPE) or is going.
+    /// Its exit status and the end of its stderr say why; "broken pipe" does
+    /// not, and the caller's error path only cancels. Closing stdin first
+    /// lets an ffmpeg that is somehow still alive reach its end and exit.
+    private func failure(writing error: Error) -> Error {
+        try? stdinPipe.fileHandleForWriting.close()
+        process.waitUntilExit()
+        stderrDrain?.wait()
+        guard process.terminationStatus != 0 else { return error }
+        return PipeError.encodeFailed(status: process.terminationStatus,
+                                      stderr: stderrLog.string ?? "")
     }
 
     func cancel() {
