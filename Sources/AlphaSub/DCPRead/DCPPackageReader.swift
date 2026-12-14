@@ -429,8 +429,8 @@ public enum DCPPackageReader {
             composition.editRateDen = rate.editRateDen
         }
         // The CPL's subtitle language, read from its ISDCF title
-        // (AQuietSea_SHR_S-239_EN-FR_… → FR, …_EN-XX_… → XX, …_FR-EN-NL_… →
-        // EN-NL), case as written: a lower-case code says "burned in".
+        // (AQuietSea_SHR_S-239_EN-FR_… → FR, …_EN-XX_… → XX), upper-cased
+        // and the first code only, because it is compared and written back.
         //
         // Into `titleLanguage`, NOT `language`. `language` means "the operator
         // chose this", and writing the title's code there made an imported

@@ -1,5 +1,6 @@
 import XCTest
 @testable import AlphaSubDCPNaming
+@testable import AlphaSubDCPRead
 
 // MARK: - The language field, in every form the convention allows
 //
@@ -7,78 +8,132 @@ import XCTest
 // language field, and only that form. A name whose language field was in
 // another valid form (`EN-EN-CCAP`, `FR-EN-NL`, `EN-FR+NL`) or absent had its
 // territory-rating field (`US-PG`, `BE-AL`) read as the language, and the
-// territory was lost. Every code must now be a registry language code.
+// territory was lost.
+//
+// Language and territory are now read by position: with two candidates
+// between the aspect field and the audio configuration, the first is the
+// language (unknown codes kept as written) and the second the territory. The
+// registry only decides a lone candidate.
 
 final class ISDCFLanguageFieldParseTests: XCTestCase {
 
     private struct Case {
-        let name: String
-        let languageField: String?
-        let audio: String?
-        let subtitle: String?
-        let codes: [String]
-        let captions: String?
-        let territory: String?
-        let rating: String?
+        var middle: String
+        var languageField: String?
+        var audio: String?
+        var subtitle: String?
+        var field: String?
+        var codes: [String]
+        var captions: String? = nil
+        var territory: String?
+        var rating: String? = nil
     }
 
+    private static let tail = "51_2K_XYZ_20260726_DEMO_SMPTE_VF"
+    private static func name(_ middle: String) -> String { "AQuietSea_FTR_F_\(middle)_\(tail)" }
+
     private static let cases: [Case] = [
-        Case(name: "AQuietSea_FTR_F_EN-FR_BE-AL_51_2K_XYZ_20260726_DEMO_SMPTE_VF",
-             languageField: "EN-FR", audio: "EN", subtitle: "FR", codes: ["FR"],
-             captions: nil, territory: "BE", rating: "AL"),
-        Case(name: "AQuietSea_FTR_F_EN-XX_INT_51_2K_XYZ_20260726_DEMO_SMPTE_OV",
-             languageField: "EN-XX", audio: "EN", subtitle: "XX", codes: ["XX"],
-             captions: nil, territory: "INT", rating: nil),
-        // Lower case = burned in. The case is the claim, so it is kept.
-        Case(name: "AQuietSea_FTR_F_EN-fr_FR_51_2K_XYZ_20260726_DEMO_SMPTE_VF",
-             languageField: "EN-fr", audio: "EN", subtitle: "fr", codes: ["fr"],
-             captions: nil, territory: "FR", rating: nil),
-        Case(name: "AQuietSea_FTR_F_EN-EN-CCAP_US-PG_51_2K_XYZ_20260726_DEMO_SMPTE_VF",
-             languageField: "EN-EN-CCAP", audio: "EN", subtitle: "EN", codes: ["EN"],
-             captions: "CCAP", territory: "US", rating: "PG"),
-        Case(name: "AQuietSea_FTR_F_EN-FR-OCAP_FR_51_2K_XYZ_20260726_DEMO_SMPTE_VF",
-             languageField: "EN-FR-OCAP", audio: "EN", subtitle: "FR", codes: ["FR"],
-             captions: "OCAP", territory: "FR", rating: nil),
-        Case(name: "AQuietSea_FTR_F_FR-EN-NL_BE-AL_51_2K_XYZ_20260726_DEMO_SMPTE_VF",
-             languageField: "FR-EN-NL", audio: "FR", subtitle: "EN-NL", codes: ["EN", "NL"],
-             captions: nil, territory: "BE", rating: "AL"),
-        Case(name: "AQuietSea_FTR_F_EN-FR+NL_BE-AL_51_2K_XYZ_20260726_DEMO_SMPTE_VF",
-             languageField: "EN-FR+NL", audio: "EN", subtitle: "FR+NL", codes: ["FR", "NL"],
-             captions: nil, territory: "BE", rating: "AL"),
-        // The convention's own example: Swiss German, French and Italian subtitles.
-        Case(name: "AQuietSea_FTR_F_GSW-FR-IT_CH_51_2K_XYZ_20260726_DEMO_SMPTE_VF",
-             languageField: "GSW-FR-IT", audio: "GSW", subtitle: "FR-IT", codes: ["FR", "IT"],
-             captions: nil, territory: "CH", rating: nil),
+        // Classic forms.
+        Case(middle: "EN-FR_BE-AL", languageField: "EN-FR", audio: "EN", subtitle: "FR", field: "FR",
+             codes: ["FR"], territory: "BE", rating: "AL"),
+        Case(middle: "EN-XX_INT", languageField: "EN-XX", audio: "EN", subtitle: "XX", field: "XX",
+             codes: ["XX"], territory: "INT"),
+        Case(middle: "XX-XX_INT", languageField: "XX-XX", audio: "XX", subtitle: "XX", field: "XX",
+             codes: ["XX"], territory: "INT"),
+        Case(middle: "EN-FR_US-13", languageField: "EN-FR", audio: "EN", subtitle: "FR", field: "FR",
+             codes: ["FR"], territory: "US", rating: "13"),
+        // Lower case = burned in: compared upper-cased, written back as written.
+        Case(middle: "EN-fr_FR", languageField: "EN-fr", audio: "EN", subtitle: "FR", field: "fr",
+             codes: ["FR"], territory: "FR"),
+        Case(middle: "en-fr_FR", languageField: "en-fr", audio: "EN", subtitle: "FR", field: "fr",
+             codes: ["FR"], territory: "FR"),
+        // Three-letter and four-letter registry codes.
+        Case(middle: "EN-QMS_CN", languageField: "EN-QMS", audio: "EN", subtitle: "QMS", field: "QMS",
+             codes: ["QMS"], territory: "CN"),
+        Case(middle: "EN-LAS_MX", languageField: "EN-LAS", audio: "EN", subtitle: "LAS", field: "LAS",
+             codes: ["LAS"], territory: "MX"),
+        // Captions.
+        Case(middle: "EN-EN-CCAP_US-PG", languageField: "EN-EN-CCAP", audio: "EN", subtitle: "EN",
+             field: "EN", codes: ["EN"], captions: "CCAP", territory: "US", rating: "PG"),
+        Case(middle: "EN-FR-OCAP_FR", languageField: "EN-FR-OCAP", audio: "EN", subtitle: "FR",
+             field: "FR", codes: ["FR"], captions: "OCAP", territory: "FR"),
+        Case(middle: "EN-EN-ccap_US", languageField: "EN-EN-ccap", audio: "EN", subtitle: "EN",
+             field: "EN", codes: ["EN"], captions: "CCAP", territory: "US"),
+        Case(middle: "EN-CCAP_US", languageField: "EN-CCAP", audio: "EN", subtitle: nil, field: nil,
+             codes: [], captions: "CCAP", territory: "US"),
+        // Several subtitle languages.
+        Case(middle: "FR-EN-NL_BE-AL", languageField: "FR-EN-NL", audio: "FR", subtitle: "EN",
+             field: "EN-NL", codes: ["EN", "NL"], territory: "BE", rating: "AL"),
+        Case(middle: "EN-FR+NL_BE-AL", languageField: "EN-FR+NL", audio: "EN", subtitle: "FR",
+             field: "FR+NL", codes: ["FR", "NL"], territory: "BE", rating: "AL"),
+        Case(middle: "GSW-FR-IT_CH", languageField: "GSW-FR-IT", audio: "GSW", subtitle: "FR",
+             field: "FR-IT", codes: ["FR", "IT"], territory: "CH"),
+        Case(middle: "EN-FR-NL-DE_BE", languageField: "EN-FR-NL-DE", audio: "EN", subtitle: "FR",
+             field: "FR-NL-DE", codes: ["FR", "NL", "DE"], territory: "BE"),
+        Case(middle: "EN-XX-NL_BE", languageField: "EN-XX-NL", audio: "EN", subtitle: "XX",
+             field: "XX-NL", codes: ["XX", "NL"], territory: "BE"),
         // SL in a language field is Slovenian, not sign language.
-        Case(name: "AQuietSea_FTR_F_EN-SL_SI_51_2K_XYZ_20260726_DEMO_SMPTE_VF",
-             languageField: "EN-SL", audio: "EN", subtitle: "SL", codes: ["SL"],
-             captions: nil, territory: "SI", rating: nil),
-        // No language field, and a lettered rating: the rating field is the
-        // territory, not the language.
-        Case(name: "ExampleFilm_FTR_F_US-PG_51_2K_XYZ_20260726_DEMO_SMPTE_OV",
-             languageField: nil, audio: nil, subtitle: nil, codes: [],
-             captions: nil, territory: "US", rating: "PG"),
-        Case(name: "ExampleFilm_FTR_F_BE-AL_51_2K_XYZ_20260726_DEMO_SMPTE_OV",
-             languageField: nil, audio: nil, subtitle: nil, codes: [],
-             captions: nil, territory: "BE", rating: "AL"),
-        // No territory field: the language field is still the language.
-        Case(name: "ExampleFilm_SHR_S-239_EN-XX_51_2K_XYZ_20260726_DEMO_IOP_OV",
-             languageField: "EN-XX", audio: "EN", subtitle: "XX", codes: ["XX"],
-             captions: nil, territory: nil, rating: nil),
+        Case(middle: "EN-SL_SI", languageField: "EN-SL", audio: "EN", subtitle: "SL", field: "SL",
+             codes: ["SL"], territory: "SI"),
+        // Codes outside the registry, followed by the real territory: the
+        // position says which is which, and the territory is not lost.
+        Case(middle: "EN-CZ_CZ-15", languageField: "EN-CZ", audio: "EN", subtitle: "CZ", field: "CZ",
+             codes: ["CZ"], territory: "CZ", rating: "15"),
+        Case(middle: "JP-EN_JP", languageField: "JP-EN", audio: "JP", subtitle: "EN", field: "EN",
+             codes: ["EN"], territory: "JP"),
+        Case(middle: "EN-DK_DK", languageField: "EN-DK", audio: "EN", subtitle: "DK", field: "DK",
+             codes: ["DK"], territory: "DK"),
+        Case(middle: "EN-GR_GR", languageField: "EN-GR", audio: "EN", subtitle: "GR", field: "GR",
+             codes: ["GR"], territory: "GR"),
+        Case(middle: "EN-SP_ES", languageField: "EN-SP", audio: "EN", subtitle: "SP", field: "SP",
+             codes: ["SP"], territory: "ES"),
+        Case(middle: "EN-UA_UA", languageField: "EN-UA", audio: "EN", subtitle: "UA", field: "UA",
+             codes: ["UA"], territory: "UA"),
+        Case(middle: "CN-EN_CN", languageField: "CN-EN", audio: "CN", subtitle: "EN", field: "EN",
+             codes: ["EN"], territory: "CN"),
+        Case(middle: "EN-GB_UK-15", languageField: "EN-GB", audio: "EN", subtitle: "GB", field: "GB",
+             codes: ["GB"], territory: "UK", rating: "15"),
+        // A lone candidate: the registry decides.
+        Case(middle: "US-PG", languageField: nil, audio: nil, subtitle: nil, field: nil, codes: [],
+             territory: "US", rating: "PG"),
+        Case(middle: "BE-AL", languageField: nil, audio: nil, subtitle: nil, field: nil, codes: [],
+             territory: "BE", rating: "AL"),
+        Case(middle: "US-13", languageField: nil, audio: nil, subtitle: nil, field: nil, codes: [],
+             territory: "US", rating: "13"),
+        Case(middle: "EN-FR", languageField: "EN-FR", audio: "EN", subtitle: "FR", field: "FR",
+             codes: ["FR"], territory: nil),
     ]
 
     func testEveryForm() {
         for c in Self.cases {
-            let p = ISDCFNameParser.parse(c.name)
-            XCTAssertEqual(p.languageField, c.languageField, c.name)
-            XCTAssertEqual(p.audioLanguage, c.audio, c.name)
-            XCTAssertEqual(p.subtitleLanguage, c.subtitle, c.name)
-            XCTAssertEqual(p.subtitleLanguages, c.codes, c.name)
-            XCTAssertEqual(p.captions, c.captions, c.name)
-            XCTAssertEqual(p.territory, c.territory, c.name)
-            XCTAssertEqual(p.rating, c.rating, c.name)
-            XCTAssertEqual(p.audioConfig, "51", c.name)
-            XCTAssertEqual(p.resolution, "2K", c.name)
+            let name = Self.name(c.middle)
+            let p = ISDCFNameParser.parse(name)
+            XCTAssertEqual(p.languageField, c.languageField, name)
+            XCTAssertEqual(p.audioLanguage, c.audio, name)
+            XCTAssertEqual(p.subtitleLanguage, c.subtitle, name)
+            XCTAssertEqual(p.subtitleField, c.field, name)
+            XCTAssertEqual(p.subtitleLanguages, c.codes, name)
+            XCTAssertEqual(p.captions, c.captions, name)
+            XCTAssertEqual(p.territory, c.territory, name)
+            XCTAssertEqual(p.rating, c.rating, name)
+            XCTAssertEqual(p.audioConfig, "51", name)
+            XCTAssertEqual(p.resolution, "2K", name)
+        }
+    }
+
+    /// Fields before the content type are the rest of a title that had an
+    /// underscore in it, not a language field.
+    func testTitlesWithHyphensAndUnderscores() {
+        let names: [(String, String)] = [
+            ("En-Fr_FTR_F_EN-NL_BE_\(Self.tail)", "En-Fr"),
+            ("Le_Fr-En_FTR_F_EN-NL_BE_\(Self.tail)", "Le"),
+            ("No_Way-Out_FTR_F_EN-FR_BE_\(Self.tail)", "No"),
+        ]
+        for (name, title) in names {
+            let p = ISDCFNameParser.parse(name)
+            XCTAssertEqual(p.title, title, name)
+            XCTAssertEqual(p.audioLanguage, "EN", name)
+            XCTAssertEqual(p.territory, "BE", name)
         }
     }
 
@@ -97,34 +152,49 @@ final class ISDCFLanguageFieldParseTests: XCTestCase {
         }
     }
 
-    /// Parse → build gives the name back, for every name that has every
-    /// field (the builder always writes all of them, as the convention asks).
-    func testRoundTripThroughTheBuilder() throws {
+    private func rebuilt(_ name: String) throws -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd"
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        for c in Self.cases where c.languageField != nil && c.territory != nil {
-            let p = ISDCFNameParser.parse(c.name)
-            var b = ISDCFNameBuilder(title: try XCTUnwrap(p.title))
-            b.contentType = try XCTUnwrap(p.contentType)
-            b.aspect = try XCTUnwrap(p.aspect)
-            b.audioLanguage = try XCTUnwrap(p.audioLanguage)
-            b.subtitleLanguage = try XCTUnwrap(p.subtitleLanguage)
-            b.preservesSubtitleCase = true
-            b.captions = p.captions ?? ""
-            b.territory = try XCTUnwrap(p.territory)
-            b.rating = p.rating ?? ""
-            b.audioConfig = try XCTUnwrap(p.audioConfig)
-            b.resolution = try XCTUnwrap(p.resolution)
-            b.studio = try XCTUnwrap(p.studio)
-            b.facility = try XCTUnwrap(p.facility)
-            b.standard = try XCTUnwrap(p.standard)
-            b.packageType = try XCTUnwrap(p.packageType)
-            let dateField = try XCTUnwrap(c.name.split(separator: "_")
-                .first { $0.count == 8 && $0.allSatisfy(\.isNumber) })
-            b.date = try XCTUnwrap(formatter.date(from: String(dateField)))
-            XCTAssertEqual(b.build(), c.name)
+        let p = ISDCFNameParser.parse(name)
+        var b = ISDCFNameBuilder(title: try XCTUnwrap(p.title))
+        b.contentType = try XCTUnwrap(p.contentType)
+        b.aspect = try XCTUnwrap(p.aspect)
+        b.audioLanguage = try XCTUnwrap(p.audioLanguage)
+        b.subtitleLanguage = p.subtitleField ?? ""
+        b.preservesSubtitleCase = true
+        b.captions = p.captions ?? ""
+        b.territory = try XCTUnwrap(p.territory)
+        b.rating = p.rating ?? ""
+        b.audioConfig = try XCTUnwrap(p.audioConfig)
+        b.resolution = try XCTUnwrap(p.resolution)
+        b.studio = try XCTUnwrap(p.studio)
+        b.facility = try XCTUnwrap(p.facility)
+        b.standard = try XCTUnwrap(p.standard)
+        b.packageType = try XCTUnwrap(p.packageType)
+        let dateField = try XCTUnwrap(name.split(separator: "_")
+            .first { $0.count == 8 && $0.allSatisfy(\.isNumber) })
+        b.date = try XCTUnwrap(formatter.date(from: String(dateField)))
+        return b.build()
+    }
+
+    /// Parse → build gives the name back, for every name that has every
+    /// field (the builder always writes all of them, as the convention asks)
+    /// and writes its audio code and caption suffix upper-case.
+    func testRoundTripThroughTheBuilder() throws {
+        let normalised = ["en-fr_FR", "EN-EN-ccap_US"]   // see the next test
+        for c in Self.cases where c.languageField != nil && c.territory != nil && c.field != nil
+            && !normalised.contains(c.middle) {
+            let name = Self.name(c.middle)
+            XCTAssertEqual(try rebuilt(name), name)
         }
+    }
+
+    /// The builder normalises what has no meaning in lower case: the audio
+    /// code and the caption suffix. The subtitle part keeps its case.
+    func testTheBuilderNormalisesAudioAndCaptions() throws {
+        XCTAssertEqual(try rebuilt(Self.name("en-fr_FR")), Self.name("EN-fr_FR"))
+        XCTAssertEqual(try rebuilt(Self.name("EN-EN-ccap_US")), Self.name("EN-EN-CCAP_US"))
     }
 
     /// The builder upper-cases the subtitle part unless told the case is
@@ -138,5 +208,21 @@ final class ISDCFLanguageFieldParseTests: XCTestCase {
         XCTAssertEqual(b.segments().first { $0.field == .language }?.value, "EN-fr+NL")
         b.captions = "ccap"
         XCTAssertEqual(b.segments().first { $0.field == .language }?.value, "EN-fr+NL-CCAP")
+    }
+}
+
+/// What a package's name tells the readers that compare it: one upper-case
+/// code, never the case or the shape of the field as written.
+final class TitleLanguageForReadersTests: XCTestCase {
+    func testSubtitleDCNCIsOneUpperCaseCode() {
+        let tail = "BE_51_2K_XYZ_20260726_DEMO_SMPTE_VF"
+        for (field, expected) in [("EN-fr", "FR"), ("en-xx", "XX"), ("EN-FR-NL", "FR"),
+                                  ("EN-FR+NL", "FR"), ("EN-EN-CCAP", "EN")] {
+            let title = "AQuietSea_FTR_F_\(field)_\(tail)"
+            var c = DCPComposition(standard: .smpte, title: title, editRateNum: 24, editRateDen: 1)
+            c.titleLanguage = ISDCFNameParser.parse(title).subtitleLanguage
+            XCTAssertEqual(c.subtitleDCNC { _ in nil }, expected, field)
+            XCTAssertEqual(c.audioDCNC, "EN", field)
+        }
     }
 }
