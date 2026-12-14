@@ -71,6 +71,59 @@ final class DirectWAVExtractionTests: XCTestCase {
         XCTAssertEqual(DCPMediaExtractor.cachedDiscreteAudioURL(for: composition, channelLimit: 6), wav)
     }
 
+    /// Two passes on one encrypted sound — a re-read still running when the
+    /// composition is loaded again — each decrypt to a file of their own: one
+    /// shared by name was rewritten and deleted under the other's ffmpeg.
+    func testTwoPassesOnOneEncryptedSoundDecryptToFilesOfTheirOwn() throws {
+        let frames = 48
+        let mxf = scratch.appendingPathComponent("\(UUID().uuidString).mxf")
+        _ = try SMPTEMXFWriter.writeSilence(channels: 6, editRateNum: 24, durationFrames: frames,
+                                            interOpLabels: false, assetUUID: UUID(), to: mxf)
+        let keyID = UUID()
+        var sound = DCPAssetRef(kind: .sound, editRateNum: 24, intrinsicDuration: frames,
+                                duration: frames, filePath: mxf.path)
+        sound.keyID = keyID
+        let composition = DCPComposition(standard: .smpte, title: "encrypted",
+                                         reels: [DCPReel(sound: sound)])
+        defer { try? FileManager.default.removeItem(at: DCPMediaExtractor.cacheDirectory(for: composition)) }
+
+        // A stand-in asdcp-unwrap: says where it writes, writes part of the
+        // "plaintext", waits so the two passes overlap, then all of it.
+        let log = scratch.appendingPathComponent("outputs.log")
+        let tool = scratch.appendingPathComponent("asdcp-unwrap")
+        try """
+            #!/bin/sh
+            echo "$4" >> "\(log.path)"
+            head -c 100 "$3" > "$4"
+            sleep 0.5
+            cat "$3" > "$4"
+            """.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+
+        var results: [Result<URL, Error>?] = [nil, nil]
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: 2) { pass in
+            let extractor = DCPMediaExtractor()
+            extractor.contentKeys = [keyID: Data(repeating: 0x42, count: 16)]
+            extractor.asdcpUnwrapOverride = tool.path
+            let result = Result { try extractor.extractDiscreteAudio(composition: composition, channelLimit: nil) }
+            lock.lock(); results[pass] = result; lock.unlock()
+        }
+
+        let outputs = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(outputs.count, 2)
+        XCTAssertEqual(Set(outputs).count, 2, "the two passes decrypted to one file: \(outputs)")
+        for result in results {
+            let wav = try XCTUnwrap(result).get()
+            let data = try Data(contentsOf: wav)
+            XCTAssertEqual(data.count, 44 + frames * 2_000 * 6 * 2)
+            XCTAssertTrue(data.dropFirst(44).allSatisfy { $0 == 0 }, "silence in, silence out")
+        }
+        let leftovers = try FileManager.default.contentsOfDirectory(
+            atPath: DCPMediaExtractor.cacheDirectory(for: composition).path).filter { $0.hasPrefix("decrypt-") }
+        XCTAssertEqual(leftovers, [], "decrypted essence left on disk")
+    }
+
     func testHeaderMatchesTheOneWrittenBefore() {
         // The bytes the copy-behind-a-header path wrote, for 1 s of 5.1.
         let header = DCPMediaExtractor.wavHeader(dataBytes: 576_000, channels: 6,

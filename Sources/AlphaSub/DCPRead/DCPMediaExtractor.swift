@@ -554,7 +554,10 @@ public final class DCPMediaExtractor {
                 guard let key = contentKeys[keyID] else {
                     throw ExtractError.failed(String(localized: "The sound track is encrypted and its content key is missing."))
                 }
-                let plainWAV = dir.appendingPathComponent("decrypt-\(sound.uuid.uuidString.lowercased()).wav")
+                // This pass's own, like the raw file above: it is deleted when
+                // the pass ends, so a second pass on the same sound (a reload,
+                // a re-read, the other app) must never read or remove it.
+                let plainWAV = dir.appendingPathComponent(Self.decryptScratchName(for: sound))
                 try decryptSoundMXF(at: path, key: key, to: plainWAV)
                 tempDecrypted.append(plainWAV)
                 path = plainWAV.path
@@ -683,12 +686,19 @@ public final class DCPMediaExtractor {
             throw ExtractError.failed(String(localized: "The sound track is encrypted and its content key is missing."))
         }
         let out = Self.cacheDirectory(for: composition)
-            .appendingPathComponent("decrypt-\(sound.uuid.uuidString.lowercased()).wav")
+            .appendingPathComponent(Self.decryptScratchName(for: sound))
         try FileManager.default.createDirectory(at: out.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         try decryptSoundMXF(at: path, key: key, to: out)
         PrivateFiles.restrict(out)
         return (out.path, out)
+    }
+
+    /// A decrypted sound's scratch file, one per pass: named by the sound
+    /// alone, two passes wrote, read and deleted one file. The `decrypt-`
+    /// shape is what the cache sweep clears after a crash.
+    static func decryptScratchName(for sound: DCPAssetRef) -> String {
+        "decrypt-\(sound.uuid.uuidString.lowercased())-\(UUID().uuidString.lowercased()).wav"
     }
 
     /// Decrypts a SMPTE 429-6 encrypted sound MXF to a plaintext WAV using
