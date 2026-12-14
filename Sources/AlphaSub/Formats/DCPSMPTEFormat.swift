@@ -753,10 +753,14 @@ public struct DCPSMPTEExporter: FormatExporter {
         case .row(let r):
             return String(r)
         case .safeArea(.bottom):
-            if totalBlocks == 2 {
-                return String(format: "%.1f", blockIndex == 0 ? (baseVPosition + lineHeight) : baseVPosition)
-            }
-            return String(format: "%.1f", baseVPosition)
+            // The last line sits on the base and each line before it one
+            // line height higher, for any number of lines. Only two lines
+            // used to be stacked: a cue of three or more was written with
+            // every line at the base, one over the other. One and two lines
+            // are written exactly as they were.
+            let linesBelow = totalBlocks - 1 - blockIndex
+            return String(format: "%.1f", linesBelow > 0 ? baseVPosition + Double(linesBelow) * lineHeight
+                                                         : baseVPosition)
         case .safeArea(.center):
             // ST 428-7 Table 6: with Valign="center", Vposition is the
             // baseline's offset FROM the centre, positive = down. "50.0" put

@@ -663,7 +663,16 @@ public struct DCPInterOpExporter: FormatExporter {
             // Measured down from the top edge; lines stack downward from the
             // top one instead of all sharing its VPosition.
             return String(format: "%.1f", baseVPosition + Double(blockIndex) * lineHeight)
-        default: // bottom-anchored default, lines stacked upward
+        case .safeArea(.bottom):
+            // The last line sits on the base and each line before it one
+            // line height higher, for any number of lines. Only two lines
+            // used to be stacked: a cue of three or more was written with
+            // every line at the base, one over the other. One and two lines
+            // are written exactly as they were.
+            let linesBelow = totalBlocks - 1 - blockIndex
+            return String(format: "%.1f", linesBelow > 0 ? baseVPosition + Double(linesBelow) * lineHeight
+                                                         : baseVPosition)
+        default: // rows and line shifts: written as before (two lines stacked, no other number)
             if totalBlocks == 2 {
                 return String(format: "%.1f", blockIndex == 0 ? (baseVPosition + lineHeight) : baseVPosition)
             }
