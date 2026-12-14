@@ -335,14 +335,29 @@ public struct DCPKeyBundle: Codable, Sendable {
         Self.allStored().reduce(into: Set<UUID>()) { $0.formUnion(conflictingKeyIDs(with: $1)) }
     }
 
+    /// One key file put on disk by `writeKeepingOthers`.
+    struct PlacedFile {
+        var url: URL
+        /// No file was at `url` before (or the one there was moved aside).
+        var created: Bool
+        /// Where the file previously at `url` was moved, if it was.
+        var movedAside: URL?
+    }
+
     /// Writes `data` as `directory/name`, first moving aside a file already
     /// there that holds keys this bundle does not — so the conventional
     /// `<package>.dcpdig` beside a package is this package's, and the one it
     /// would have replaced survives under a name of its own.
-    private func writeKeepingOthers(_ data: Data, named name: String, in directory: URL) throws -> URL {
+    ///
+    /// The write is durable and read back (`writeVerified`). If it fails, a
+    /// file moved aside is moved back, so nothing that was there is lost.
+    func writeKeepingOthers(_ data: Data, named name: String, in directory: URL) throws -> PlacedFile {
         let url = directory.appendingPathComponent(name)
         let fm = FileManager.default
+        var movedAside: URL?
+        var existed = false
         if fm.fileExists(atPath: url.path) {
+            existed = true
             let existing = try? Self.loadAny(from: url)
             if existing.map({ !covers($0) }) ?? true {
                 let stem = (name as NSString).deletingPathExtension
@@ -355,10 +370,30 @@ public struct DCPKeyBundle: Codable, Sendable {
                     aside = directory.appendingPathComponent("\(stem)_\(tag)-\(n).\(ext)")
                 }
                 try fm.moveItem(at: url, to: aside)
+                movedAside = aside
+                existed = false
             }
         }
-        try PrivateFiles.write(data, to: url)
-        return url
+        do {
+            try writeVerified(data, to: url, created: !existed)
+        } catch {
+            if let movedAside { try? fm.moveItem(at: movedAside, to: url) }
+            throw error
+        }
+        return PlacedFile(url: url, created: !existed, movedAside: movedAside)
+    }
+
+    /// Writes `data` to `url` durably (flushed, `close` checked) and reads it
+    /// back: only a file that gives every key of this bundle back, with the
+    /// same value, counts as written. A file this call created and could not
+    /// verify is removed.
+    func writeVerified(_ data: Data, to url: URL, created: Bool) throws {
+        try PrivateFiles.write(data, to: url, durable: true)
+        let back = try? Self.loadAny(from: url)
+        guard let back, back.covers(self) else {
+            if created { try? FileManager.default.removeItem(at: url) }
+            throw KeyFileError.notVerified(url)
+        }
     }
 
     /// Stores this bundle in the keystore under `keystoreFilename`, never
@@ -387,7 +422,7 @@ public struct DCPKeyBundle: Codable, Sendable {
             let name = n == 1 ? keystoreFilename : "\(stem)-\(n).dcpdig"
             let url = directory.appendingPathComponent(name)
             guard FileManager.default.fileExists(atPath: url.path) else {
-                try PrivateFiles.write(Data(dcpDigXML().utf8), to: url)
+                try writeVerified(Data(dcpDigXML().utf8), to: url, created: true)
                 return url
             }
             if let existing = try? Self.loadAny(from: url), existing.covers(self) {
@@ -695,29 +730,83 @@ public struct DCPKeyBundle: Codable, Sendable {
             /// names files and folders, never key material.
             public var reason: String
         }
-        /// Every file written, in destination order.
+        /// A file that was at a destination and moved aside for this one.
+        public struct MovedFile: Sendable {
+            public var original: URL
+            public var aside: URL
+        }
+        /// Every file written and read back, in destination order.
         public var written: [URL] = []
         /// The destinations that could not be written, each with its reason.
         public var failures: [Failure] = []
-        /// True when no destination the operator chose could be written and
-        /// the key file was saved beside the package even though that option
-        /// was off.
-        public var savedBesidePackageAsLastResort = false
+        /// The key files beside the package or in the key folder that did not
+        /// exist before this call — what `rollBack()` removes.
+        public var created: [URL] = []
+        /// Files moved aside to make room, put back by `rollBack()`.
+        public var movedAside: [MovedFile] = []
+        /// Which destinations hold the keys.
+        public var savedTo: [KeyFileDestination] = []
+
+        /// Undoes this call's key files beside the package and in the key
+        /// folder, for an export that failed or was cancelled after its keys
+        /// were secured: the files it created are removed and any file moved
+        /// aside goes back. A file that was already there is never removed.
+        ///
+        /// The keystore entry stays. The store never ships, is private to this
+        /// Mac, and is append-only by design (nothing in it is ever deleted
+        /// automatically); a leftover entry for a package that was not
+        /// finished costs nothing, a deleted one that was needed costs the
+        /// package.
+        public func rollBack() {
+            let fm = FileManager.default
+            for url in created { try? fm.removeItem(at: url) }
+            for moved in movedAside where !fm.fileExists(atPath: moved.original.path) {
+                try? fm.moveItem(at: moved.aside, to: moved.original)
+            }
+        }
     }
 
-    /// The content keys of an encrypted package could be saved nowhere. The
-    /// package is unlockable by no one; the message says why and where the
-    /// encrypted essence was left. It carries no key material, in its text or
-    /// its associated values.
+    /// What was left on disk when the keys could be saved nowhere.
+    public enum LeftOnDisk: Sendable, Equatable {
+        /// Nothing: no key file, and no package (the check before an export).
+        case nothing
+        /// No key file. Says nothing about anything else the caller wrote.
+        case noKeyFile
+        /// A package folder with no CPL, PKL or ASSETMAP: empty, or holding
+        /// encrypted essence that can never be unlocked.
+        case unfinishedPackage(URL)
+    }
+
+    /// Securing content keys failed. No case carries key material, in its
+    /// text or its associated values.
     public enum KeyFileError: LocalizedError {
-        case notSaved(packageURL: URL, reasons: [String])
+        /// No destination could take the keys.
+        case notSaved(reasons: [String], left: LeftOnDisk)
+        /// `write(besides:)`: some destinations took the keys, others did not.
+        case partlySaved(written: [URL], reasons: [String])
+        /// The file was written but reading it back did not give every key.
+        case notVerified(URL)
 
         public var errorDescription: String? {
             switch self {
-            case .notSaved(let packageURL, let reasons):
+            case .notSaved(let reasons, let left):
                 let why = reasons.joined(separator: "; ")
-                let path = packageURL.path
-                return String(localized: "The content keys of this encrypted package could not be saved anywhere (\(why)). Without them it can never be unlocked. The encrypted package was left at “\(path)”: delete it, make a key destination writable, and export again.")
+                switch left {
+                case .nothing:
+                    return String(localized: "The content keys could not be saved in any of the chosen key destinations (\(why)). Nothing was written: make a key destination writable, or choose another, and export again.")
+                case .noKeyFile:
+                    return String(localized: "The content keys could not be saved in any of the chosen key destinations (\(why)). No key file was written.")
+                case .unfinishedPackage(let url):
+                    let path = url.path
+                    return String(localized: "The content keys could not be saved in any of the chosen key destinations (\(why)). The export stopped before writing the CPL, PKL and ASSETMAP. The package folder “\(path)” was left with what had been written so far, which can never be unlocked: delete it, make a key destination writable, and export again.")
+                }
+            case .partlySaved(let written, let reasons):
+                let files = written.map(\.lastPathComponent).joined(separator: ", ")
+                let why = reasons.joined(separator: "; ")
+                return String(localized: "The content keys were saved to \(files), but not everywhere that was chosen (\(why)).")
+            case .notVerified(let url):
+                let name = url.lastPathComponent
+                return String(localized: "“\(name)” was written, but reading it back did not give every content key.")
             }
         }
     }
@@ -728,29 +817,37 @@ public struct DCPKeyBundle: Codable, Sendable {
     /// without a conversion step.
     ///
     /// The files written. Throws when the bundle is invalid (nothing is
-    /// written) or when no copy could be written anywhere; a destination that
-    /// failed while another succeeded is only in `secure(besides:destinations:)`'s
-    /// report.
+    /// written), and whenever a destination failed: `KeyFileError.notSaved`
+    /// when none took the keys, `.partlySaved` (naming the files that were
+    /// written) when some did. Every destination is tried before it throws.
+    /// An export should call `secure(besides:destinations:)`, which returns
+    /// the partial outcome instead of throwing it.
     @discardableResult
     public func write(besides packageURL: URL,
                       destinations: DigestDestinations = .default) throws -> [URL] {
-        try secure(besides: packageURL, destinations: destinations).written
+        let report = try secure(besides: packageURL, destinations: destinations)
+        guard report.failures.isEmpty else {
+            throw KeyFileError.partlySaved(
+                written: report.written,
+                reasons: report.failures.map { "\($0.destination.displayName): \($0.reason)" })
+        }
+        return report.written
     }
 
-    /// Puts the keys somewhere before an encrypted export is called done.
+    /// Puts the keys in every chosen destination before an encrypted export
+    /// is called done.
     ///
     /// Every destination is tried on its own — beside the package (when
     /// chosen), the key folder (when set) and the keystore (always) — so one
-    /// that fails never skips the others. If none of them could be written,
-    /// the key file is saved beside the package as a last resort even when
-    /// that option is off, and the report says so. If even that fails, this
-    /// throws `KeyFileError.notSaved`, naming each cause.
+    /// that fails never skips the others. Each copy is flushed to the device
+    /// and read back before it counts. A destination that was not chosen is
+    /// never written: "beside the package" off means no key file beside the
+    /// package, whatever else fails. When no destination took the keys this
+    /// throws `KeyFileError.notSaved(reasons:left: .noKeyFile)`.
     ///
     /// Before this, the destinations were written in sequence and the first
     /// failure skipped the rest: with "beside the package" off and the key
-    /// folder unreachable, the keystore copy was never attempted, and the
-    /// export finished with an encrypted package whose keys were nowhere on
-    /// disk and a warning.
+    /// folder unreachable, the keystore copy was never attempted.
     ///
     /// Throws without writing anything when the bundle is invalid.
     @discardableResult
@@ -764,33 +861,46 @@ public struct DCPKeyBundle: Codable, Sendable {
 
         /// One directory's worth of copies. Sibling, not inside: a key file
         /// must never ship inside the DCP folder. Every copy is 0600 — it
-        /// unlocks the package, wherever it sits.
-        func writeInto(_ directory: URL) throws {
-            report.written.append(try writeKeepingOthers(
-                data, named: Self.digestFilename(for: packageName), in: directory))
+        /// unlocks the package, wherever it sits. The destination holds the
+        /// keys once our own copy is written; the easyDCP copy beside it is an
+        /// extra, whose failure is reported without undoing the first.
+        func writeInto(_ directory: URL, _ destination: KeyFileDestination) throws {
+            func place(_ data: Data, _ name: String) throws {
+                let placed = try bundle.writeKeepingOthers(data, named: name, in: directory)
+                report.written.append(placed.url)
+                if placed.created { report.created.append(placed.url) }
+                if let aside = placed.movedAside {
+                    report.movedAside.append(.init(original: placed.url, aside: aside))
+                }
+            }
+            try place(data, Self.digestFilename(for: packageName))
             if let easyData {
-                report.written.append(try writeKeepingOthers(
-                    easyData, named: Self.easyDCPDigestFilename(for: packageName), in: directory))
+                do { try place(easyData, Self.easyDCPDigestFilename(for: packageName)) } catch {
+                    report.failures.append(.init(destination: destination,
+                                                 reason: error.localizedDescription))
+                }
             }
         }
         func attempt(_ destination: KeyFileDestination, _ body: () throws -> Void) {
-            do { try body() } catch {
+            do {
+                try body()
+                report.savedTo.append(destination)
+            } catch {
                 report.failures.append(.init(destination: destination,
                                              reason: error.localizedDescription))
             }
         }
-        let besideDirectory = packageURL.deletingLastPathComponent()
 
         // 1. Beside the package.
         if destinations.besidePackage {
-            attempt(.besidePackage) { try writeInto(besideDirectory) }
+            attempt(.besidePackage) { try writeInto(packageURL.deletingLastPathComponent(), .besidePackage) }
         }
 
         // 2. The operator's vault folder.
         if let folder = destinations.folder {
             attempt(.folder(folder)) {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try writeInto(folder)
+                try writeInto(folder, .folder(folder))
             }
         }
 
@@ -800,20 +910,71 @@ public struct DCPKeyBundle: Codable, Sendable {
         //    delivery copy goes, not asking to be left with none.
         attempt(.keystore) { report.written.append(try bundle.storeValidatedInKeystore()) }
 
-        // 4. Last resort: a key file beside the package that was not asked for
-        //    is better than an encrypted package no one can ever unlock.
-        if report.written.isEmpty, !destinations.besidePackage {
-            report.savedBesidePackageAsLastResort = true
-            attempt(.besidePackage) { try writeInto(besideDirectory) }
-            if report.written.isEmpty { report.savedBesidePackageAsLastResort = false }
-        }
-
-        guard !report.written.isEmpty else {
+        guard !report.savedTo.isEmpty else {
             throw KeyFileError.notSaved(
-                packageURL: packageURL,
-                reasons: report.failures.map { "\($0.destination.displayName): \($0.reason)" })
+                reasons: report.failures.map { "\($0.destination.displayName): \($0.reason)" },
+                left: .noKeyFile)
         }
         return report
+    }
+
+    /// Checks, before an encrypted export writes anything, that at least one
+    /// of the destinations `secure(besides:destinations:)` would use can take
+    /// a key file: in each, a small file is written the same way (durably,
+    /// 0600) and read back, then removed. Throws `KeyFileError.notSaved(…,
+    /// left: .nothing)` when none can, so hours of encoding are not spent on a
+    /// package whose keys would have nowhere to go. Returns the destinations
+    /// that failed, when others passed.
+    ///
+    /// A key folder that does not exist yet is created, as the export would.
+    @discardableResult
+    public static func checkDestinations(besides packageURL: URL,
+                                         destinations: DigestDestinations = .default) throws
+        -> [KeyFileReport.Failure] {
+        var failures: [KeyFileReport.Failure] = []
+        var passed = 0
+        func probe(_ destination: KeyFileDestination, _ directory: () throws -> URL) {
+            do {
+                let dir = try directory()
+                let url = dir.appendingPathComponent(".alphashared-keycheck-\(UUID().uuidString)")
+                let payload = Data(UUID().uuidString.utf8)
+                try PrivateFiles.write(payload, to: url, durable: true)
+                defer { try? FileManager.default.removeItem(at: url) }
+                guard (try? Data(contentsOf: url)) == payload else {
+                    throw KeyFileError.notVerified(url)
+                }
+                passed += 1
+            } catch {
+                failures.append(.init(destination: destination, reason: error.localizedDescription))
+            }
+        }
+        if destinations.besidePackage {
+            probe(.besidePackage) { packageURL.deletingLastPathComponent() }
+        }
+        if let folder = destinations.folder {
+            probe(.folder(folder)) {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                return folder
+            }
+        }
+        probe(.keystore) {
+            let dir = keystoreDirectory
+            try PrivateFiles.ensureDirectory(dir)
+            return dir
+        }
+        guard passed > 0 else {
+            throw KeyFileError.notSaved(
+                reasons: failures.map { "\($0.destination.displayName): \($0.reason)" },
+                left: .nothing)
+        }
+        return failures
+    }
+
+    /// Whether `hex` is an AES-128 content key as a key file holds it: 32
+    /// hexadecimal digits (surrounding white space and case aside).
+    public static func isAESKeyHex(_ hex: String) -> Bool {
+        let h = hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return h.count == 32 && h.unicodeScalars.allSatisfy(hexDigits.contains)
     }
 
     public static func load(from url: URL) throws -> DCPKeyBundle {

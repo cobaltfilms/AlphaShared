@@ -11,9 +11,11 @@ import AlphaSubFormats
 // unreachable, the keystore copy was never attempted, and the export finished
 // with an encrypted package whose keys existed nowhere on disk — and a warning.
 //
-// Now every destination is tried on its own, the key file goes beside the
-// package as a last resort when no chosen destination could be written, and
-// when even that fails the export fails.
+// Now every chosen destination is tried on its own and each copy is read back;
+// a destination that was not chosen is never written (no last resort beside
+// the package); the keys are secured before the CPL, PKL and ASSETMAP, after a
+// check made before any essence; and a failure after that undoes this export's
+// key files.
 //
 // "Unreachable" here is a path whose parent is a file, or a read-only folder.
 
@@ -38,7 +40,7 @@ final class KeyFileSecuringTests: XCTestCase {
     }
 
     override func tearDown() {
-        for url in readOnly {
+        for url in readOnly + [outDir].compactMap({ $0 }) {
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         }
         DCPKeyBundle.keystoreDirectoryOverride = nil
@@ -57,11 +59,11 @@ final class KeyFileSecuringTests: XCTestCase {
         readOnly.append(url)
     }
 
-    private func bundle() -> DCPKeyBundle {
-        DCPKeyBundle(packageName: packageName,
+    private func bundle(_ name: String? = nil, keyHex: String? = nil) -> DCPKeyBundle {
+        DCPKeyBundle(packageName: name ?? packageName,
                      contentTitle: "AQuietSea",
                      createdISO8601: "2026-12-14T10:00:00+00:00",
-                     keys: [DCPKeyBundle.Key(keyType: "MDSK", keyID: UUID(), keyHex: keyHex,
+                     keys: [DCPKeyBundle.Key(keyType: "MDSK", keyID: UUID(), keyHex: keyHex ?? self.keyHex,
                                              cplID: UUID(), assetID: UUID(), reelID: UUID(),
                                              annotationText: "subtitle", cplName: "AQuietSea")],
                      isInterop: false)
@@ -70,23 +72,50 @@ final class KeyFileSecuringTests: XCTestCase {
     private var besideFile: URL { outDir.appendingPathComponent(DCPKeyBundle.digestFilename(for: packageName)) }
     private var storeFiles: [URL] { DCPKeyBundle.storedFiles(forPackage: packageName) }
     private func exists(_ url: URL) -> Bool { fm.fileExists(atPath: url.path) }
+    private func names(in url: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: url.path)) ?? []).sorted() }
 
-    private func destinations(beside: Bool, folder: URL?) -> DCPKeyBundle.DigestDestinations {
-        .init(besidePackage: beside, folder: folder)
+    private func destinations(beside: Bool, folder: URL?, easy: Bool = false) -> DCPKeyBundle.DigestDestinations {
+        .init(besidePackage: beside, folder: folder, alsoEasyDCPCompatible: easy)
     }
 
     private func failed(_ report: DCPKeyBundle.KeyFileReport) -> [DCPKeyBundle.KeyFileDestination] {
         report.failures.map(\.destination)
     }
 
+    /// The file holds every key of `b`, with its value, and only its owner
+    /// can read it.
+    private func assertHoldsTheKeys(_ url: URL, of b: DCPKeyBundle,
+                                    file: StaticString = #filePath, line: UInt = #line) throws {
+        let back = try DCPKeyBundle.loadAny(from: url)
+        XCTAssertTrue(back.covers(try b.validated()), "\(url.lastPathComponent)", file: file, line: line)
+        let mode = (try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(mode, 0o600, file: file, line: line)
+    }
+
+    private func assertNotSaved(_ error: Error, left expected: DCPKeyBundle.LeftOnDisk,
+                                file: StaticString = #filePath, line: UInt = #line) {
+        guard case DCPKeyBundle.KeyFileError.notSaved(let reasons, let left) = error else {
+            return XCTFail("unexpected \(error)", file: file, line: line)
+        }
+        XCTAssertFalse(reasons.isEmpty, file: file, line: line)
+        XCTAssertEqual(left, expected, file: file, line: line)
+        for text in [error.localizedDescription, "\(error)", String(reflecting: error)] {
+            XCTAssertNil(text.range(of: "[0-9a-fA-F]{32}", options: .regularExpression),
+                         "never key material: \(text)", file: file, line: line)
+        }
+    }
+
     // MARK: Each combination, on the bundle
 
     func testBesideOnStoreReachable() throws {
-        let report = try bundle().secure(besides: packageURL, destinations: destinations(beside: true, folder: nil))
-        XCTAssertTrue(exists(besideFile))
+        let b = bundle()
+        let report = try b.secure(besides: packageURL, destinations: destinations(beside: true, folder: nil))
+        try assertHoldsTheKeys(besideFile, of: b)
         XCTAssertEqual(storeFiles.count, 1)
+        try assertHoldsTheKeys(storeFiles[0], of: b)
         XCTAssertTrue(report.failures.isEmpty)
-        XCTAssertFalse(report.savedBesidePackageAsLastResort)
+        XCTAssertEqual(report.savedTo, [.besidePackage, .keystore])
+        XCTAssertEqual(report.created, [besideFile], "the store entry is not the export's to undo")
     }
 
     func testBesideOnStoreUnreachable() throws {
@@ -94,7 +123,7 @@ final class KeyFileSecuringTests: XCTestCase {
         let report = try bundle().secure(besides: packageURL, destinations: destinations(beside: true, folder: nil))
         XCTAssertTrue(exists(besideFile))
         XCTAssertEqual(failed(report), [.keystore])
-        XCTAssertEqual(report.written, [besideFile])
+        XCTAssertEqual(report.savedTo, [.besidePackage])
     }
 
     /// Beside the package failing no longer skips the keystore.
@@ -104,7 +133,6 @@ final class KeyFileSecuringTests: XCTestCase {
         XCTAssertFalse(exists(besideFile))
         XCTAssertEqual(storeFiles.count, 1)
         XCTAssertEqual(failed(report), [.besidePackage])
-        XCTAssertFalse(report.savedBesidePackageAsLastResort)
     }
 
     func testBesideFailingAndStoreUnreachableThrows() throws {
@@ -112,7 +140,7 @@ final class KeyFileSecuringTests: XCTestCase {
         makeStoreUnreachable()
         XCTAssertThrowsError(try bundle().secure(besides: packageURL,
                                                  destinations: destinations(beside: true, folder: nil))) {
-            assertNotSaved($0)
+            assertNotSaved($0, left: .noKeyFile)
         }
     }
 
@@ -122,68 +150,124 @@ final class KeyFileSecuringTests: XCTestCase {
         let report = try bundle().secure(besides: packageURL,
                                          destinations: destinations(beside: false, folder: unreachable))
         XCTAssertEqual(storeFiles.count, 1)
-        XCTAssertFalse(exists(besideFile), "the store held the keys, so beside stays off")
+        XCTAssertFalse(exists(besideFile), "beside is off")
         XCTAssertEqual(failed(report), [.folder(unreachable)])
-        XCTAssertFalse(report.savedBesidePackageAsLastResort)
+        XCTAssertEqual(report.savedTo, [.keystore])
+    }
+
+    func testBesideOnFolderFailing() throws {
+        let report = try bundle().secure(besides: packageURL,
+                                         destinations: destinations(beside: true, folder: unreachable))
+        XCTAssertTrue(exists(besideFile))
+        XCTAssertEqual(storeFiles.count, 1)
+        XCTAssertEqual(failed(report), [.folder(unreachable)])
+        XCTAssertEqual(report.savedTo, [.besidePackage, .keystore])
     }
 
     func testFolderReachableStoreUnreachable() throws {
         let vault = scratch.appendingPathComponent("vault")
+        let b = bundle()
         makeStoreUnreachable()
-        let report = try bundle().secure(besides: packageURL,
-                                         destinations: destinations(beside: false, folder: vault))
-        XCTAssertTrue(exists(vault.appendingPathComponent(DCPKeyBundle.digestFilename(for: packageName))))
+        let report = try b.secure(besides: packageURL, destinations: destinations(beside: false, folder: vault))
+        try assertHoldsTheKeys(vault.appendingPathComponent(DCPKeyBundle.digestFilename(for: packageName)), of: b)
         XCTAssertFalse(exists(besideFile))
         XCTAssertEqual(failed(report), [.keystore])
-        XCTAssertFalse(report.savedBesidePackageAsLastResort)
     }
 
-    func testFolderAndStoreUnreachableFallsBackToBesideThePackage() throws {
+    /// Fail closed: with beside off, the keys are never written beside the
+    /// package — on a delivery drive that is the drive — whatever else fails.
+    func testBesideOffEverythingElseFailingThrowsAndWritesNothingBeside() throws {
         makeStoreUnreachable()
-        let report = try bundle().secure(besides: packageURL,
-                                         destinations: destinations(beside: false, folder: unreachable))
-        XCTAssertTrue(exists(besideFile))
-        XCTAssertTrue(report.savedBesidePackageAsLastResort)
-        XCTAssertEqual(failed(report), [.folder(unreachable), .keystore])
-        XCTAssertEqual(report.written, [besideFile])
+        for folder in [unreachable, nil] as [URL?] {
+            XCTAssertThrowsError(try bundle().secure(besides: packageURL,
+                                                     destinations: destinations(beside: false, folder: folder))) {
+                assertNotSaved($0, left: .noKeyFile)
+            }
+            XCTAssertEqual(names(in: outDir), [packageName], "nothing beside the package")
+        }
     }
 
-    func testNoFolderStoreUnreachableBesideOffFallsBackToBesideThePackage() throws {
+    /// The easyDCP copy failing does not undo our own copy beside it: the
+    /// destination holds the keys, and the failure is reported.
+    func testTheEasyDCPCopyFailingIsReportedAndOurCopyStays() throws {
+        // A name whose `-easyDCP.dcpdig` file cannot exist while its
+        // `.dcpdig` can: the temporary file PrivateFiles writes first is 43
+        // bytes longer than its final name, and a file name stops at 255.
+        let longName = String(repeating: "A", count: 200)
+        let pkg = outDir.appendingPathComponent(longName)
+        let b = bundle(longName)
+        let report = try b.secure(besides: pkg, destinations: destinations(beside: true, folder: nil, easy: true))
+        let native = outDir.appendingPathComponent(DCPKeyBundle.digestFilename(for: longName))
+        try assertHoldsTheKeys(native, of: b)
+        XCTAssertFalse(exists(outDir.appendingPathComponent(DCPKeyBundle.easyDCPDigestFilename(for: longName))))
+        XCTAssertTrue(report.savedTo.contains(.besidePackage))
+        XCTAssertTrue(report.failures.contains { $0.destination == .besidePackage }, "\(report.failures)")
+        XCTAssertFalse(names(in: outDir).contains { $0.hasSuffix(".tmp") }, "no temporary file left")
+    }
+
+    func testEasyDCPCopyContentWhenItWorks() throws {
+        let b = bundle()
+        _ = try b.secure(besides: packageURL, destinations: destinations(beside: true, folder: nil, easy: true))
+        let easy = outDir.appendingPathComponent(DCPKeyBundle.easyDCPDigestFilename(for: packageName))
+        try assertHoldsTheKeys(easy, of: b)
+        XCTAssertTrue(try String(contentsOf: easy, encoding: .utf8).contains("FHG_DCP_DIGEST"))
+    }
+
+    /// Read back: a file that does not give every key back is not counted,
+    /// and one this call created is removed.
+    func testAFileThatDoesNotReadBackIsNotWritten() throws {
+        let b = try bundle().validated()
+        let other = try bundle(keyHex: String(repeating: "c3", count: 16)).validated()
+        let url = outDir.appendingPathComponent("check.dcpdig")
+        XCTAssertThrowsError(try b.writeVerified(Data(other.dcpDigXML().utf8), to: url, created: true)) {
+            guard case DCPKeyBundle.KeyFileError.notVerified = $0 else { return XCTFail("\($0)") }
+        }
+        XCTAssertFalse(exists(url))
+    }
+
+    // MARK: write(besides:) keeps its contract
+
+    func testWriteThrowsWhenAChosenDestinationFailed() throws {
+        XCTAssertThrowsError(try bundle().write(besides: packageURL,
+                                                destinations: destinations(beside: false, folder: unreachable))) {
+            guard case DCPKeyBundle.KeyFileError.partlySaved(let written, let reasons) = $0 else {
+                return XCTFail("\($0)")
+            }
+            XCTAssertEqual(written, self.storeFiles, "the store copy was still written, and is named")
+            XCTAssertEqual(reasons.count, 1)
+        }
         makeStoreUnreachable()
-        let report = try bundle().secure(besides: packageURL, destinations: destinations(beside: false, folder: nil))
-        XCTAssertTrue(exists(besideFile))
-        XCTAssertTrue(report.savedBesidePackageAsLastResort)
+        XCTAssertThrowsError(try bundle().write(besides: packageURL,
+                                                destinations: destinations(beside: false, folder: nil))) {
+            assertNotSaved($0, left: .noKeyFile)
+        }
+        XCTAssertFalse(exists(besideFile), "never a silent copy beside the package")
     }
 
-    func testEverythingUnreachableThrows() throws {
+    func testWriteReturnsTheFilesWhenEveryDestinationTookThem() throws {
+        let written = try bundle().write(besides: packageURL, destinations: destinations(beside: true, folder: nil))
+        XCTAssertEqual(written, [besideFile] + storeFiles)
+    }
+
+    // MARK: The check before any essence
+
+    func testTheCheckRefusesWhenNoDestinationCanTakeAFile() throws {
         try makeReadOnly(outDir)
         makeStoreUnreachable()
-        XCTAssertThrowsError(try bundle().secure(besides: packageURL,
-                                                 destinations: destinations(beside: false, folder: unreachable))) {
-            assertNotSaved($0)
+        XCTAssertThrowsError(try DCPKeyBundle.checkDestinations(
+            besides: packageURL, destinations: destinations(beside: true, folder: unreachable))) {
+            assertNotSaved($0, left: .nothing)
         }
-        XCTAssertFalse(exists(besideFile))
     }
 
-    /// `write(besides:)` keeps its shape: the files, or a throw when there
-    /// are none.
-    func testWriteReturnsWhatSecureWrote() throws {
-        let written = try bundle().write(besides: packageURL,
-                                         destinations: destinations(beside: false, folder: unreachable))
-        XCTAssertEqual(written, storeFiles)
-    }
-
-    private func assertNotSaved(_ error: Error, file: StaticString = #filePath, line: UInt = #line) {
-        guard case DCPKeyBundle.KeyFileError.notSaved(let url, let reasons) = error else {
-            return XCTFail("unexpected \(error)", file: file, line: line)
-        }
-        XCTAssertEqual(url, packageURL, file: file, line: line)
-        XCTAssertFalse(reasons.isEmpty, file: file, line: line)
-        let text = error.localizedDescription
-        XCTAssertTrue(text.contains(packageURL.path), "says where the encrypted package was left",
-                      file: file, line: line)
-        XCTAssertFalse(text.lowercased().contains(keyHex), "never the key", file: file, line: line)
-        XCTAssertFalse("\(error)".lowercased().contains(keyHex), file: file, line: line)
+    func testTheCheckPassesOnOneDestinationAndLeavesNoFile() throws {
+        let vault = scratch.appendingPathComponent("vault")
+        makeStoreUnreachable()
+        let failures = try DCPKeyBundle.checkDestinations(
+            besides: packageURL, destinations: destinations(beside: true, folder: vault))
+        XCTAssertEqual(failures.map(\.destination), [.keystore])
+        XCTAssertEqual(names(in: outDir), [packageName])
+        XCTAssertEqual(names(in: vault), [])
     }
 
     // MARK: Through the writer
@@ -199,9 +283,11 @@ final class KeyFileSecuringTests: XCTestCase {
 
     /// A subtitle-only encrypted OV: no picture or sound to rewrap, so it
     /// encrypts in milliseconds.
-    private func request(beside: Bool, folder: URL?) -> DCPPackageWriter.Request {
+    private func request(beside: Bool, folder: URL?,
+                         source: DCPComposition? = nil) -> DCPPackageWriter.Request {
         var r = DCPPackageWriter.Request(
             packageName: packageName, contentKind: "test", standard: .smpte,
+            sourceComposition: source, mediaMode: .reference,
             versions: [DCPPackageWriter.SubtitleVersion(
                 cplName: "AQuietSea_FR",
                 reels: [DCPPackageWriter.ReelSubtitles(track: track())])],
@@ -219,58 +305,142 @@ final class KeyFileSecuringTests: XCTestCase {
         return outDir
     }
 
-    func testWriterReachesTheStoreWhenTheFolderIsUnreachable() throws {
+    func testWriterReportsWhereTheKeysWent() throws {
         let result = try DCPPackageWriter.write(request(beside: false, folder: unreachable),
                                                 into: try writerOutDir())
-        XCTAssertEqual(storeFiles.count, 1)
+        let report = try XCTUnwrap(result.keyFileReport)
+        XCTAssertEqual(report.savedTo, [.keystore])
+        XCTAssertEqual(report.failures.map(\.destination), [.folder(unreachable)])
         XCTAssertFalse(exists(besideFile))
-        XCTAssertFalse(result.contentKeys.isEmpty)
-        XCTAssertTrue(result.warnings.contains { $0.contains(unreachable.path) },
-                      "the folder that failed is named: \(result.warnings)")
+        XCTAssertTrue(result.warnings.contains { $0.contains(unreachable.path) }, "\(result.warnings)")
+        let stored = try DCPKeyBundle.loadAny(from: try XCTUnwrap(storeFiles.first))
+        XCTAssertEqual(Set(stored.keys.map(\.keyID)).count, result.contentKeys.count)
     }
 
-    func testWriterFallsBackToBesideThePackageAndSaysSo() throws {
+    /// Nothing can take the keys: refused before any essence, nothing left.
+    func testWriterRefusesBeforeAnyEssence() throws {
         makeStoreUnreachable()
-        let result = try DCPPackageWriter.write(request(beside: false, folder: unreachable),
-                                                into: try writerOutDir())
-        XCTAssertTrue(exists(besideFile))
-        XCTAssertTrue(result.warnings.contains { $0.contains("although that option is off") },
-                      "\(result.warnings)")
+        let out = try writerOutDir()
+        XCTAssertThrowsError(try DCPPackageWriter.write(request(beside: false, folder: unreachable), into: out)) {
+            assertNotSaved($0, left: .nothing)
+        }
+        XCTAssertEqual(names(in: out), [], "no package folder, no key file")
     }
 
-    /// Nothing writable: the export fails, naming the package it left.
-    func testWriterFailsWhenTheKeysCanBeSavedNowhere() throws {
+    /// A loaded OV key that is not a key: refused before anything is written,
+    /// and the message carries no key material.
+    func testWriterRefusesAMalformedInheritedKeyFirst() throws {
+        var picture = DCPAssetRef(kind: .picture, editRateNum: 24, intrinsicDuration: 48, duration: 48)
+        picture.frameRateRaw = "24 1"
+        picture.aspectRaw = "2048 858"
+        let keyID = UUID()
+        picture.keyID = keyID
+        var ov = DCPComposition(standard: .smpte, title: "ExampleFilm_OV", editRateNum: 24, editRateDen: 1)
+        ov.reels = [DCPReel(picture: picture, sound: nil)]
+        var r = request(beside: true, folder: nil, source: ov)
+        let malformed = "0123456789abcdef0123456789abcde"   // 31 digits
+        r.sourceContentKeys = [keyID: malformed]
+        let out = try writerOutDir()
+        XCTAssertThrowsError(try DCPPackageWriter.write(r, into: out)) { error in
+            guard case DCPPackageWriter.WriteError.sourceKeyMalformed(let reel, let kind) = error else {
+                return XCTFail("\(error)")
+            }
+            XCTAssertEqual(reel, 1)
+            XCTAssertEqual(kind, "picture")
+            XCTAssertFalse(error.localizedDescription.contains(malformed))
+        }
+        XCTAssertEqual(names(in: out), [])
+    }
+
+    /// The check passed, then the keys could not be written after all: the
+    /// export stops before the CPL, PKL and ASSETMAP.
+    func testWriterFailsBeforeTheCPLWhenTheKeysCanBeSavedNowhere() throws {
         makeStoreUnreachable()
         var r = request(beside: true, folder: nil)
         let out = try writerOutDir()
-        // Once the package folder exists, take away the right to create
-        // anything else beside it: the package itself stays writable.
-        let lock = DirectoryLock(directory: outDir, once: packageURL)
-        readOnly.append(outDir)   // so tearDown restores it
+        // Once the package folder exists (after the check), take away the
+        // right to create anything beside it.
+        let lock = DirectoryLock(directory: outDir)
         r.isCancelled = { lock.lockIfReady(); return false }
-        XCTAssertThrowsError(try DCPPackageWriter.write(r, into: out)) { error in
-            guard case DCPKeyBundle.KeyFileError.notSaved(let url, _) = error else {
-                return XCTFail("unexpected \(error)")
-            }
-            XCTAssertEqual(url.standardizedFileURL.path, packageURL.standardizedFileURL.path)
-            XCTAssertTrue(error.localizedDescription.contains(packageURL.lastPathComponent))
-            XCTAssertNil(error.localizedDescription.range(of: "[0-9a-fA-F]{32}", options: .regularExpression),
-                         "no key material")
+        XCTAssertThrowsError(try DCPPackageWriter.write(r, into: out)) {
+            // Its parent is read-only, so even the empty package folder
+            // cannot be removed: the error names it.
+            assertNotSaved($0, left: .unfinishedPackage(packageURL.standardizedFileURL))
         }
-        XCTAssertTrue(lock.locked, "the lock ran after the package folder existed")
+        XCTAssertTrue(lock.locked)
+        XCTAssertEqual(names(in: out), [packageName], "no key copy beside the package")
+        XCTAssertEqual(names(in: packageURL), [], "no CPL, PKL, ASSETMAP or VOLINDEX")
+    }
+
+    /// The same with essence already in the package folder: it is named.
+    func testWriterNamesTheUnfinishedPackageItLeaves() throws {
+        makeStoreUnreachable()
+        // Essence already there (as a rewrap would have written it).
+        try Data("essence".utf8).write(to: packageURL.appendingPathComponent("picture.mxf"))
+        var r = request(beside: true, folder: nil)
+        let lock = DirectoryLock(directory: outDir)
+        r.isCancelled = { lock.lockIfReady(); return false }
+        XCTAssertThrowsError(try DCPPackageWriter.write(r, into: outDir)) { error in
+            guard case DCPKeyBundle.KeyFileError.notSaved(_, .unfinishedPackage(let url)) = error else {
+                return XCTFail("\(error)")
+            }
+            XCTAssertEqual(url.standardizedFileURL.path, self.packageURL.standardizedFileURL.path)
+            XCTAssertTrue(error.localizedDescription.contains(self.packageURL.lastPathComponent))
+        }
+        let left = names(in: packageURL)
+        XCTAssertEqual(left, ["picture.mxf"], "no CPL, PKL, ASSETMAP or VOLINDEX")
         XCTAssertFalse(exists(besideFile))
+    }
+
+    /// Cancelled after the keys were secured: this export's key files go,
+    /// a file that was there before comes back, the store entry stays.
+    func testACancelAfterTheKeysUndoesThisExportsKeyFiles() throws {
+        // A key file of another title already sits where ours goes.
+        let other = try bundle(keyHex: String(repeating: "c3", count: 16)).validated()
+        let previous = Data(other.dcpDigXML().utf8)
+        let out = try writerOutDir()
+        try previous.write(to: besideFile)
+        var r = request(beside: true, folder: nil)
+        let cancel = CancelAfterKeys(watch: outDir, previous: previous, file: besideFile)
+        r.isCancelled = { cancel.shouldCancel() }
+        XCTAssertThrowsError(try DCPPackageWriter.write(r, into: out)) {
+            XCTAssertTrue($0 is CancellationError, "\($0)")
+        }
+        XCTAssertTrue(cancel.cancelled)
+        XCTAssertEqual(try Data(contentsOf: besideFile), previous, "the file that was there is back")
+        XCTAssertEqual(names(in: outDir).filter { $0.hasSuffix(".dcpdig") }, [besideFile.lastPathComponent],
+                       "no copy of this export's keys left beside the package")
+        XCTAssertEqual(storeFiles.count, 1, "the store entry stays")
     }
 }
 
-/// Makes `directory` read-only the first time it is asked after `once` exists.
+/// Makes `directory` read-only the second time the writer polls for a
+/// cancel: the first poll is on entry, the second after the package folder
+/// exists and the destinations were checked.
 private final class DirectoryLock: @unchecked Sendable {
     let directory: URL
-    let once: URL
+    private var calls = 0
     private(set) var locked = false
-    init(directory: URL, once: URL) { self.directory = directory; self.once = once }
+    init(directory: URL) { self.directory = directory }
     func lockIfReady() {
-        guard !locked, FileManager.default.fileExists(atPath: once.path) else { return }
+        calls += 1
+        guard !locked, calls == 2 else { return }
         locked = true
         try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+    }
+}
+
+/// Cancels the export the first time it is asked after this export's key
+/// file has replaced `previous` beside the package.
+private final class CancelAfterKeys: @unchecked Sendable {
+    let watch: URL
+    let previous: Data
+    let file: URL
+    private(set) var cancelled = false
+    init(watch: URL, previous: Data, file: URL) { self.watch = watch; self.previous = previous; self.file = file }
+    func shouldCancel() -> Bool {
+        if cancelled { return true }
+        if let now = try? Data(contentsOf: file), now != previous { cancelled = true }
+        return cancelled
     }
 }

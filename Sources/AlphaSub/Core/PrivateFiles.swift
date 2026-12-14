@@ -52,11 +52,18 @@ public enum PrivateFiles {
     /// not even for an instant: the bytes go into a new file created 0600
     /// (`O_EXCL`, `O_NOFOLLOW`) beside the destination, which is then renamed
     /// over it. A symbolic link at `url` is replaced, never followed.
-    public static func write(_ data: Data, to url: URL) throws {
+    ///
+    /// `durable`: the bytes are flushed to the device (`F_FULLFSYNC`, else
+    /// `fsync`) before the rename, and the folder after it, so "written" means
+    /// on the disk — for files whose loss cannot be undone, such as content
+    /// keys. A failing `close` is an error either way: a network volume may
+    /// report its write error only there.
+    public static func write(_ data: Data, to url: URL, durable: Bool = false) throws {
         let temp = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        func posixError() -> Error { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         var failure: Error?
         data.withUnsafeBytes { raw in
             var offset = 0
@@ -64,22 +71,33 @@ public enum PrivateFiles {
                 let n = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
                 if n < 0 {
                     if errno == EINTR { continue }
-                    failure = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    failure = posixError()
                     return
                 }
                 offset += n
             }
         }
         if failure == nil, fchmod(fd, 0o600) != 0 {
-            failure = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            failure = posixError()
         }
-        close(fd)
+        if failure == nil, durable, fcntl(fd, F_FULLFSYNC) != 0, fsync(fd) != 0 {
+            failure = posixError()
+        }
+        if close(fd) != 0, failure == nil {
+            failure = posixError()
+        }
         if failure == nil, rename(temp.path, url.path) != 0 {
-            failure = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            failure = posixError()
         }
         if let failure {
             unlink(temp.path)
             throw failure
+        }
+        if durable {
+            // The rename itself, on the device. Best effort: some file
+            // systems refuse to sync a folder, and the file is already there.
+            let dir = open(url.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
+            if dir >= 0 { _ = fsync(dir); close(dir) }
         }
     }
 

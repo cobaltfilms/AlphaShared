@@ -146,7 +146,7 @@ Multi-file exports (e.g. DCP with font bundles) use `ExportResult` with multiple
 
 ## Localization
 
-`Localization/Shared.xcstrings` holds the 916 keys **shared code** renders.
+`Localization/Shared.xcstrings` holds the 920 keys **shared code** renders.
 Nothing here compiles a `.lproj`: `LocalizedStringKey` resolves against
 `Bundle.main`, which is the running app's bundle, so each app merges this
 catalog with its own and compiles the union.

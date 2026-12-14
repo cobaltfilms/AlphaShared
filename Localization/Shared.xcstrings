@@ -17965,82 +17965,242 @@
         }
       }
     },
-    "None of the chosen key destinations could be written, so the content-key file was saved beside the package, although that option is off. Move it somewhere safe: beside the package, it travels with it.": {
+    "The content key loaded for reel %@'s %@ is not a valid key (32 hexadecimal digits), so the package's key file could not carry it. Load the Original Version's keys again (or its KDM) and export again. Nothing was written.": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aucune des destinations de clés choisies n’a pu être écrite : le fichier de clés de contenu a donc été enregistré à côté du paquet, bien que cette option soit désactivée. Mettez-le en lieu sûr : à côté du paquet, il voyage avec lui."
+            "value": "La clé de contenu chargée pour le %2$@ de la bobine %1$@ n’est pas une clé valide (32 chiffres hexadécimaux) : le fichier de clés du paquet ne pourrait pas la porter. Rechargez les clés de l’Original Version (ou sa KDM) et exportez à nouveau. Rien n’a été écrit."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Keines der gewählten Schlüsselziele konnte beschrieben werden, daher wurde die Inhaltsschlüsseldatei neben dem Paket gespeichert, obwohl diese Option ausgeschaltet ist. Bringen Sie sie an einen sicheren Ort: Neben dem Paket reist sie mit ihm."
+            "value": "Der für das %2$@ von Akt %1$@ geladene Inhaltsschlüssel ist kein gültiger Schlüssel (32 Hexadezimalziffern), daher könnte die Schlüsseldatei des Pakets ihn nicht enthalten. Laden Sie die Schlüssel der Original Version (oder ihre KDM) erneut und exportieren Sie noch einmal. Es wurde nichts geschrieben."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Geen van de gekozen sleutelbestemmingen kon worden beschreven, dus het bestand met contentsleutels is naast het pakket opgeslagen, hoewel die optie uit staat. Zet het op een veilige plek: naast het pakket reist het mee."
+            "value": "De contentsleutel die voor de %2$@ van akt %1$@ is geladen, is geen geldige sleutel (32 hexadecimale cijfers), dus het sleutelbestand van het pakket kan hem niet bevatten. Laad de sleutels van de Original Version (of de KDM) opnieuw en exporteer opnieuw. Er is niets geschreven."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "No se ha podido escribir en ninguno de los destinos de claves elegidos, así que el archivo de claves de contenido se ha guardado junto al paquete, aunque esa opción está desactivada. Guárdalo en un lugar seguro: junto al paquete, viaja con él."
+            "value": "La clave de contenido cargada para el %2$@ de la bobina %1$@ no es una clave válida (32 dígitos hexadecimales), así que el archivo de claves del paquete no podría contenerla. Vuelve a cargar las claves del Original Version (o su KDM) y exporta de nuevo. No se ha escrito nada."
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nenhum dos destinos de chaves escolhidos pôde ser escrito, por isso o ficheiro de chaves de conteúdo foi guardado ao lado do pacote, embora essa opção esteja desativada. Guarde-o num local seguro: ao lado do pacote, viaja com ele."
+            "value": "A chave de conteúdo carregada para o %2$@ da bobina %1$@ não é uma chave válida (32 dígitos hexadecimais), por isso o ficheiro de chaves do pacote não a poderia conter. Carregue novamente as chaves da Original Version (ou a sua KDM) e exporte de novo. Nada foi escrito."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nessuna delle destinazioni delle chiavi scelte è stata scrivibile, quindi il file delle chiavi di contenuto è stato salvato accanto al pacchetto, anche se quell’opzione è disattivata. Mettilo in un posto sicuro: accanto al pacchetto, viaggia con esso."
+            "value": "La chiave di contenuto caricata per il %2$@ della bobina %1$@ non è una chiave valida (32 cifre esadecimali), quindi il file delle chiavi del pacchetto non potrebbe contenerla. Ricarica le chiavi dell’Original Version (o la sua KDM) ed esporta di nuovo. Non è stato scritto nulla."
           }
         }
       }
     },
-    "The content keys of this encrypted package could not be saved anywhere (%@). Without them it can never be unlocked. The encrypted package was left at “%@”: delete it, make a key destination writable, and export again.": {
+    "The content keys could not be saved in any of the chosen key destinations (%@). No key file was written.": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Les clés de contenu de ce paquet chiffré n’ont pu être enregistrées nulle part (%1$@). Sans elles, il ne pourra jamais être déverrouillé. Le paquet chiffré a été laissé dans « %2$@ » : supprimez-le, rendez une destination de clés accessible en écriture et exportez à nouveau."
+            "value": "Les clés de contenu n’ont pu être enregistrées dans aucune des destinations de clés choisies (%1$@). Aucun fichier de clés n’a été écrit."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Die Inhaltsschlüssel dieses verschlüsselten Pakets konnten nirgends gespeichert werden (%1$@). Ohne sie lässt es sich nie entsperren. Das verschlüsselte Paket liegt unter „%2$@“: Löschen Sie es, machen Sie ein Schlüsselziel beschreibbar und exportieren Sie erneut."
+            "value": "Die Inhaltsschlüssel konnten in keinem der gewählten Schlüsselziele gespeichert werden (%1$@). Es wurde keine Schlüsseldatei geschrieben."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "De contentsleutels van dit versleutelde pakket konden nergens worden opgeslagen (%1$@). Zonder die sleutels kan het nooit worden ontgrendeld. Het versleutelde pakket staat in “%2$@”: verwijder het, maak een sleutelbestemming beschrijfbaar en exporteer opnieuw."
+            "value": "De contentsleutels konden in geen van de gekozen sleutelbestemmingen worden opgeslagen (%1$@). Er is geen sleutelbestand geschreven."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Las claves de contenido de este paquete cifrado no se han podido guardar en ningún sitio (%1$@). Sin ellas no podrá desbloquearse nunca. El paquete cifrado se ha dejado en «%2$@»: elimínalo, haz que un destino de claves admita escritura y vuelve a exportar."
+            "value": "No se han podido guardar las claves de contenido en ninguno de los destinos de claves elegidos (%1$@). No se ha escrito ningún archivo de claves."
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Não foi possível guardar as chaves de conteúdo deste pacote cifrado em lado nenhum (%1$@). Sem elas, nunca poderá ser desbloqueado. O pacote cifrado ficou em «%2$@»: apague-o, torne um destino de chaves gravável e exporte novamente."
+            "value": "Não foi possível guardar as chaves de conteúdo em nenhum dos destinos de chaves escolhidos (%1$@). Nenhum ficheiro de chaves foi escrito."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Le chiavi di contenuto di questo pacchetto cifrato non sono state salvate da nessuna parte (%1$@). Senza di esse non potrà mai essere sbloccato. Il pacchetto cifrato è stato lasciato in “%2$@”: eliminalo, rendi scrivibile una destinazione delle chiavi ed esporta di nuovo."
+            "value": "Le chiavi di contenuto non sono state salvate in nessuna delle destinazioni delle chiavi scelte (%1$@). Nessun file delle chiavi è stato scritto."
+          }
+        }
+      }
+    },
+    "The content keys could not be saved in any of the chosen key destinations (%@). Nothing was written: make a key destination writable, or choose another, and export again.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les clés de contenu n’ont pu être enregistrées dans aucune des destinations de clés choisies (%1$@). Rien n’a été écrit : rendez une destination de clés accessible en écriture, ou choisissez-en une autre, et exportez à nouveau."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Inhaltsschlüssel konnten in keinem der gewählten Schlüsselziele gespeichert werden (%1$@). Es wurde nichts geschrieben: Machen Sie ein Schlüsselziel beschreibbar oder wählen Sie ein anderes, und exportieren Sie erneut."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De contentsleutels konden in geen van de gekozen sleutelbestemmingen worden opgeslagen (%1$@). Er is niets geschreven: maak een sleutelbestemming beschrijfbaar of kies een andere, en exporteer opnieuw."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se han podido guardar las claves de contenido en ninguno de los destinos de claves elegidos (%1$@). No se ha escrito nada: haz que un destino de claves admita escritura, o elige otro, y vuelve a exportar."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível guardar as chaves de conteúdo em nenhum dos destinos de chaves escolhidos (%1$@). Nada foi escrito: torne um destino de chaves gravável, ou escolha outro, e exporte novamente."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le chiavi di contenuto non sono state salvate in nessuna delle destinazioni delle chiavi scelte (%1$@). Non è stato scritto nulla: rendi scrivibile una destinazione delle chiavi, o scegline un’altra, ed esporta di nuovo."
+          }
+        }
+      }
+    },
+    "The content keys could not be saved in any of the chosen key destinations (%@). The export stopped before writing the CPL, PKL and ASSETMAP. The package folder “%@” was left with what had been written so far, which can never be unlocked: delete it, make a key destination writable, and export again.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les clés de contenu n’ont pu être enregistrées dans aucune des destinations de clés choisies (%1$@). L’export s’est arrêté avant d’écrire la CPL, la PKL et l’ASSETMAP. Le dossier du paquet « %2$@ » a été laissé avec ce qui avait déjà été écrit, qui ne pourra jamais être déverrouillé : supprimez-le, rendez une destination de clés accessible en écriture et exportez à nouveau."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Inhaltsschlüssel konnten in keinem der gewählten Schlüsselziele gespeichert werden (%1$@). Der Export wurde vor dem Schreiben von CPL, PKL und ASSETMAP beendet. Der Paketordner „%2$@“ enthält, was bis dahin geschrieben wurde, und lässt sich nie entsperren: Löschen Sie ihn, machen Sie ein Schlüsselziel beschreibbar und exportieren Sie erneut."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De contentsleutels konden in geen van de gekozen sleutelbestemmingen worden opgeslagen (%1$@). De export is gestopt voordat de CPL, PKL en ASSETMAP werden geschreven. De pakketmap “%2$@” bevat wat tot dan toe was geschreven en kan nooit worden ontgrendeld: verwijder hem, maak een sleutelbestemming beschrijfbaar en exporteer opnieuw."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se han podido guardar las claves de contenido en ninguno de los destinos de claves elegidos (%1$@). La exportación se ha detenido antes de escribir la CPL, la PKL y el ASSETMAP. La carpeta del paquete «%2$@» se ha quedado con lo escrito hasta entonces, que nunca podrá desbloquearse: elimínala, haz que un destino de claves admita escritura y vuelve a exportar."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível guardar as chaves de conteúdo em nenhum dos destinos de chaves escolhidos (%1$@). A exportação parou antes de escrever a CPL, a PKL e o ASSETMAP. A pasta do pacote «%2$@» ficou com o que já tinha sido escrito, que nunca poderá ser desbloqueado: apague-a, torne um destino de chaves gravável e exporte novamente."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le chiavi di contenuto non sono state salvate in nessuna delle destinazioni delle chiavi scelte (%1$@). L’esportazione si è fermata prima di scrivere CPL, PKL e ASSETMAP. La cartella del pacchetto “%2$@” è rimasta con ciò che era stato scritto finora, che non potrà mai essere sbloccato: eliminala, rendi scrivibile una destinazione delle chiavi ed esporta di nuovo."
+          }
+        }
+      }
+    },
+    "The content keys were saved to %@, but not everywhere that was chosen (%@).": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les clés de contenu ont été enregistrées dans %1$@, mais pas partout où c’était demandé (%2$@)."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Inhaltsschlüssel wurden in %1$@ gespeichert, aber nicht überall, wo es gewählt war (%2$@)."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De contentsleutels zijn opgeslagen in %1$@, maar niet overal waar dat gekozen was (%2$@)."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las claves de contenido se han guardado en %1$@, pero no en todos los destinos elegidos (%2$@)."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "As chaves de conteúdo foram guardadas em %1$@, mas não em todos os destinos escolhidos (%2$@)."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le chiavi di contenuto sono state salvate in %1$@, ma non in tutte le destinazioni scelte (%2$@)."
+          }
+        }
+      }
+    },
+    "“%@” was written, but reading it back did not give every content key.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "« %1$@ » a été écrit, mais sa relecture n’a pas rendu toutes les clés de contenu."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%1$@“ wurde geschrieben, aber beim Zurücklesen kamen nicht alle Inhaltsschlüssel zurück."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” is geschreven, maar bij het teruglezen kwamen niet alle contentsleutels terug."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%1$@» se ha escrito, pero al volver a leerlo no se han recuperado todas las claves de contenido."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%1$@» foi escrito, mas ao relê-lo não se recuperaram todas as chaves de conteúdo."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” è stato scritto, ma rileggendolo non sono tornate tutte le chiavi di contenuto."
           }
         }
       }
