@@ -153,6 +153,10 @@ public final class SmoothTimecodeNSLabel: NSTextField {
     /// published path can never format the same instant differently.
     private static func text(seconds: Double, engine: PlaybackEngine,
                              reelLocal: Bool) -> String? {
+        // The end of the media reads as its last frame, as the engine's own
+        // readout does (`PlaybackEngine.displayedTime`).
+        let seconds = PlaybackEngine.displayedTime(seconds, duration: engine.duration,
+                                                   frameRate: engine.frameRate.value)
         if reelLocal {
             return PlaybackEngine.reelLocalTimecodeString(
                 for: seconds,

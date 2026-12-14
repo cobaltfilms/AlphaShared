@@ -76,6 +76,22 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     private var isLinearPCMAudioOnly = false
     /// Notices the player stopping by itself while running backwards.
     private var rateObservation: NSKeyValueObservation?
+    /// The current item's end-of-play notification, replaced with the item.
+    private var endObserver: NSObjectProtocol?
+    /// One numbering of loads. Every `load(url:)` and `unload()` takes the
+    /// next number (`loadRequest`) when it is asked; the item on the player is
+    /// the one whose number is `loadToken`. A load mounts only if its number
+    /// is still the newest asked for — a newer load or an unload supersedes
+    /// it — and anything reported for an item (its end, a seek landing)
+    /// counts only under the number it was mounted with. A load that fails
+    /// mounts nothing and leaves `loadToken` to the item still playing.
+    private(set) var loadRequest = 0
+    private(set) var loadToken = 0
+    /// Where the current item stopped when it played to its end; nil once
+    /// anything else has happened (see `play`).
+    private(set) var endedAt: Double?
+    /// Where a seek asked of `seek(to:)` is going, until it lands.
+    private var seekTarget: Double?
 
     public var onTimeChanged: ((Double) -> Void)?
     public var onPlaybackStarted: (() -> Void)?
@@ -307,12 +323,34 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
 
     deinit {
         rateObservation?.invalidate()
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let observer = timeObserver {
             player.removeTimeObserver(observer)
         }
     }
 
-    public func load(url: URL) async {
+    /// Returns false only when a newer load or an `unload()` superseded this
+    /// one before it mounted; a file that cannot be read returns true, as
+    /// the caller then goes on exactly as it did before there was an answer.
+    @discardableResult
+    public func load(url: URL) async -> Bool {
+        let request = await MainActor.run { reserveLoad() }
+        return await load(url: url, reserved: request)
+    }
+
+    /// Takes the next load number now, on the main thread, at the moment the
+    /// host decides to load — so that an `unload()` or another load asked
+    /// after this point is numbered after it, which `load(url:)` cannot
+    /// promise: an async call starts after a hop, and its number is taken
+    /// then. Pass the number to `load(url:reserved:)`.
+    public func reserveLoad() -> Int {
+        loadRequest &+= 1
+        return loadRequest
+    }
+
+    /// `load(url:)` under a number taken with `reserveLoad()`.
+    @discardableResult
+    public func load(url: URL, reserved request: Int) async -> Bool {
         let asset = AVAsset(url: url)
 
         let duration: CMTime
@@ -320,12 +358,15 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
             duration = try await asset.load(.duration)
         } catch {
             print("PlaybackEngine: Failed to load duration: \(error)")
-            return
+            return true
         }
 
         let linearPCMOnly = await Self.isLinearPCMAudioOnly(asset)
 
-        await MainActor.run {
+        return await MainActor.run { () -> Bool in
+            // Superseded while it read the file — another load, or an unload
+            // that emptied the player on purpose: this item must not land.
+            guard self.loadRequest == request else { return false }
             let playerItem = AVPlayerItem(asset: asset)
             self.stopReverseShuttle()
             self.isLinearPCMAudioOnly = linearPCMOnly
@@ -374,6 +415,18 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async { self?.displaySize = size }
             }
 
+            // The end of THIS item, and of no other: a re-read swaps the item
+            // while the old one may still be reporting.
+            self.loadToken = request
+            self.endedAt = nil
+            self.seekTarget = nil
+            if let observer = self.endObserver { NotificationCenter.default.removeObserver(observer) }
+            let token = self.loadToken
+            self.endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime, object: playerItem, queue: .main) { [weak self] _ in
+                    self?.itemDidPlayToEnd(token: token)
+                }
+
             self.audioTapInstalled = false
             self.player.replaceCurrentItem(with: playerItem)
             // The item's clock is what the routed output follows.
@@ -391,7 +444,42 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
                     }
                 }
             }
+            return true
         }
+    }
+
+    /// Empties the transport: no item, nothing to play or hear, the clock at
+    /// zero. For a host whose next media cannot be loaded (nothing to play, a
+    /// missing key), so the previous media is not left playable under it.
+    /// Additive: nothing in the engine calls it, and `load(url:)` works after
+    /// it as after any other item.
+    public func unload() {
+        pause()
+        stopReverseShuttle()
+        statusObservation?.invalidate()
+        statusObservation = nil
+        durationObservation?.invalidate()
+        durationObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        presentationSizeObservation?.invalidate()
+        presentationSizeObservation = nil
+        // An end or a seek still reported by the item going away is not ours,
+        // and a load still reading its file must not mount after this.
+        loadRequest &+= 1
+        loadToken = loadRequest
+        endedAt = nil
+        seekTarget = nil
+        if let observer = endObserver { NotificationCenter.default.removeObserver(observer) }
+        endObserver = nil
+        audioTapInstalled = false
+        player.replaceCurrentItem(with: nil)
+        monitorOutput?.setTimebase(nil)
+        isVideoLoaded = false
+        displaySize = .zero
+        duration = 0
+        rate = 1.0
+        updateTime(time: 0)
     }
 
     /// Schedules an audio-mix rebuild to happen once playback is idle. Rebuilds
@@ -567,9 +655,46 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         sink(pb, itemTime)
     }
 
+    /// The operator's Play. At the end it starts again from the start (see
+    /// below); a host resuming by itself uses `resume()`, which never does.
     public func play() {
         stopReverseShuttle()
         guard player.currentItem?.status != .failed else { return }
+        // Play at the end starts again from the start, as a deck or an NLE
+        // does: the item has nothing left to play from there, and a rate set
+        // on it would stop again at once. At the end means the item played
+        // to it and nothing has moved the playhead since (`endedAt`, cleared
+        // by every seek, scrub, step and reverse), or the playhead is on the
+        // last frame. Both from the engine's own position — the player's lags
+        // a seek still in flight — and a seek in flight counts as where it
+        // is going.
+        let ended = endedAt != nil
+        endedAt = nil
+        if ended || Self.isOnLastFrame(seekTarget ?? currentTime, duration: duration,
+                                      frameRate: frameRate.value) {
+            seek(to: 0)
+        }
+        startForward()
+    }
+
+    /// Plays on from where the transport is, for a host resuming by itself —
+    /// after a load, at the end of a wait for sound, after a sound re-read —
+    /// never the operator's Play. It never jumps: on the last frame, or where
+    /// the item ended, there is nothing to play on into, and it stays paused.
+    public func resume() {
+        stopReverseShuttle()
+        guard player.currentItem?.status != .failed else { return }
+        guard endedAt == nil,
+              !Self.isOnLastFrame(seekTarget ?? currentTime, duration: duration,
+                                  frameRate: frameRate.value)
+        else {
+            if direction != .paused { pause() }
+            return
+        }
+        startForward()
+    }
+
+    private func startForward() {
         // Running, the transport clock is the right one for both picture and
         // overlay; a value left over from the last parked position would pin
         // the overlay to a frame the playhead has left.
@@ -674,6 +799,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     /// no GOP to stall on; the player runs it backwards on its own clock, and
     /// the follower gets a time that moves smoothly at the rate asked for.
     private func startReverseShuttle() {
+        endedAt = nil
         stopReverseShuttle()
         guard rate < 0 else { return }
 
@@ -776,7 +902,45 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         pause()
     }
 
+    /// The current item played to its end (`AVPlayerItemDidPlayToEndTime`,
+    /// for the item loaded under `token`). AVPlayer has stopped by itself —
+    /// `actionAtItemEnd` is `.pause` — and says so only through its rate, so
+    /// without this the engine went on reporting forward play: the pause
+    /// symbol on a stopped transport, a first Play spent pausing, and a seek
+    /// that left the picture still under that pause symbol.
+    ///
+    /// The notification, not the rate: a rate of 0 is also a stall, an item
+    /// being swapped, a seek, the wait for sound — all of which must go on
+    /// playing. This is posted only when the item really reached its end.
+    func itemDidPlayToEnd(token: Int) {
+        guard token == loadToken else { return }
+        // Not mid-scrub: the drag owns the transport and restores it.
+        guard rateBeforeScrub == nil else { return }
+        // Running backwards, the player posts the same notification at the
+        // START of the item. That stop is `reverseDidStopIfNeeded`'s, as it
+        // always was; this one is for the end reached going forward.
+        guard direction != .reverse, direction != .reverseFast, player.rate >= 0 else { return }
+        let stoppedAt = player.currentTime().seconds
+        // …and it can arrive after the reverse observer has already parked
+        // the transport there, the direction then telling nothing. The end
+        // reached going forward is at the end.
+        guard !stoppedAt.isFinite || duration <= 0
+                || Self.isOnLastFrame(stoppedAt, duration: duration, frameRate: frameRate.value)
+        else { return }
+        endedAt = stoppedAt.isFinite ? stoppedAt : duration
+        if direction != .paused { pause() }
+        updateTime(time: endedAt ?? duration)
+    }
+
+    /// Whether `position` is on the last frame or past it: at or after the
+    /// start of the last frame, with a thousandth of a second for rounding.
+    static func isOnLastFrame(_ position: Double, duration: Double, frameRate: Double) -> Bool {
+        guard position.isFinite, duration > 0, frameRate > 0 else { return false }
+        return position >= duration - 1 / frameRate - 0.001
+    }
+
     private func reverseStep(by step: Double) {
+        endedAt = nil
         guard !isReverseStepInFlight else { return }
         let newTime = max(currentTime - step, 0)
         guard newTime != currentTime else {
@@ -801,10 +965,19 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         // timebase offset, which can land before 0 for a cue that precedes the
         // video window.
         let clamped = max(0, time)
+        // The playhead has been put somewhere: Play plays from here. Where it
+        // is going is kept until it lands, for Play pressed before then.
+        endedAt = nil
+        seekTarget = clamped
         let timescale = Int32(frameRate.value.rounded())
         let cmTime = CMTime(seconds: clamped, preferredTimescale: timescale > 0 ? timescale : 600)
+        // A seek on an item since replaced or unloaded reports a time that is
+        // no longer the transport's.
+        let token = loadToken
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            self?.updateTime(time: clamped)
+            guard let self, self.loadToken == token else { return }
+            if self.seekTarget == clamped { self.seekTarget = nil }
+            self.updateTime(time: clamped)
         }
     }
 
@@ -827,6 +1000,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
 
     /// Call for every drag update (and for a plain click). Coalesces seeks.
     public func scrub(to time: Double) {
+        endedAt = nil
         let t = max(0, min(time, duration))
         updateTime(time: t)                            // immediate UI feedback
         let timescale = Int32(frameRate.value.rounded())
@@ -881,7 +1055,10 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         // the clock directly, so neither loses smoothness.
         let interval = CMTime(seconds: 1.0 / 30.0, preferredTimescale: timescale)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            self?.updateTime(time: time.seconds)
+            // No item (unloaded): nothing to report, whatever time the player
+            // gives — it can report the old item's once more as it goes.
+            guard let self, time.seconds.isFinite, self.player.currentItem != nil else { return }
+            self.updateTime(time: time.seconds)
         }
     }
 
@@ -890,13 +1067,30 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         updateTimecodeDisplay()
     }
 
+    /// The time a timecode READOUT shows: the end of the media as its last
+    /// frame. A player that played to the end (or a seek, scrub or step to
+    /// it) stands at `duration`, the END of the last frame: shown as is it
+    /// reads one frame past the last, the duration itself, while the picture
+    /// shows the last frame. Any earlier time is left exactly as it is —
+    /// within the last frame's own span it already names that frame.
+    ///
+    /// Display only. `currentTime` keeps the time itself: an out point marked
+    /// at the end is the duration (ends are exclusive), and subtitle lookup
+    /// and anything frame-accurate read it unchanged.
+    public static func displayedTime(_ time: Double, duration: Double, frameRate: Double) -> Double {
+        guard duration > 0, frameRate > 0, time.isFinite, time >= duration else { return time }
+        return max(0, duration - 1 / frameRate)
+    }
+
     private func updateTimecodeDisplay() {
         // Primary display: composition time — continuous from the first
         // reel's zero, consistent with the cue table and the export's
         // per-reel slicing. Reel-local time is auxiliary (see
         // `reelLocalTimecodeString`).
-        currentTimecode = Timecode.fromSeconds(currentTime + timecodeOrigin.seconds,
-                                               frameRate: frameRate)
+        currentTimecode = Timecode.fromSeconds(
+            Self.displayedTime(currentTime, duration: duration, frameRate: frameRate.value)
+                + timecodeOrigin.seconds,
+            frameRate: frameRate)
     }
 
     /// Auxiliary reel-local timecode for a multi-reel DCP (each reel starts
@@ -904,7 +1098,8 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     /// projects. Informational only — the primary display and the cue model
     /// are composition-time.
     public var reelLocalTimecodeString: String? {
-        Self.reelLocalTimecodeString(for: currentTime,
+        Self.reelLocalTimecodeString(for: Self.displayedTime(currentTime, duration: duration,
+                                                             frameRate: frameRate.value),
                                      reelBoundaries: reelBoundaries,
                                      frameRate: frameRate)
     }
