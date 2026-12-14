@@ -78,8 +78,14 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     private var rateObservation: NSKeyValueObservation?
     /// The current item's end-of-play notification, replaced with the item.
     private var endObserver: NSObjectProtocol?
-    /// Counts loads: an end reported for an item that is no longer the one
-    /// loaded is ignored.
+    /// One numbering of loads. Every `load(url:)` and `unload()` takes the
+    /// next number (`loadRequest`) when it is asked; the item on the player is
+    /// the one whose number is `loadToken`. A load mounts only if its number
+    /// is still the newest asked for — a newer load or an unload supersedes
+    /// it — and anything reported for an item (its end, a seek landing)
+    /// counts only under the number it was mounted with. A load that fails
+    /// mounts nothing and leaves `loadToken` to the item still playing.
+    private(set) var loadRequest = 0
     private(set) var loadToken = 0
     /// Where the current item stopped when it played to its end; nil once
     /// anything else has happened (see `play`).
@@ -324,6 +330,10 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     }
 
     public func load(url: URL) async {
+        let request = await MainActor.run { () -> Int in
+            self.loadRequest &+= 1
+            return self.loadRequest
+        }
         let asset = AVAsset(url: url)
 
         let duration: CMTime
@@ -337,6 +347,9 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         let linearPCMOnly = await Self.isLinearPCMAudioOnly(asset)
 
         await MainActor.run {
+            // Superseded while it read the file — another load, or an unload
+            // that emptied the player on purpose: this item must not land.
+            guard self.loadRequest == request else { return }
             let playerItem = AVPlayerItem(asset: asset)
             self.stopReverseShuttle()
             self.isLinearPCMAudioOnly = linearPCMOnly
@@ -387,7 +400,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
 
             // The end of THIS item, and of no other: a re-read swaps the item
             // while the old one may still be reporting.
-            self.loadToken &+= 1
+            self.loadToken = request
             self.endedAt = nil
             self.seekTarget = nil
             if let observer = self.endObserver { NotificationCenter.default.removeObserver(observer) }
@@ -433,8 +446,10 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         itemStatusObservation = nil
         presentationSizeObservation?.invalidate()
         presentationSizeObservation = nil
-        // An end or a seek still reported by the item going away is not ours.
-        loadToken &+= 1
+        // An end or a seek still reported by the item going away is not ours,
+        // and a load still reading its file must not mount after this.
+        loadRequest &+= 1
+        loadToken = loadRequest
         endedAt = nil
         seekTarget = nil
         if let observer = endObserver { NotificationCenter.default.removeObserver(observer) }
@@ -622,6 +637,8 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         sink(pb, itemTime)
     }
 
+    /// The operator's Play. At the end it starts again from the start (see
+    /// below); a host resuming by itself uses `resume()`, which never does.
     public func play() {
         stopReverseShuttle()
         guard player.currentItem?.status != .failed else { return }
@@ -639,6 +656,27 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
                                       frameRate: frameRate.value) {
             seek(to: 0)
         }
+        startForward()
+    }
+
+    /// Plays on from where the transport is, for a host resuming by itself —
+    /// after a load, at the end of a wait for sound, after a sound re-read —
+    /// never the operator's Play. It never jumps: on the last frame, or where
+    /// the item ended, there is nothing to play on into, and it stays paused.
+    public func resume() {
+        stopReverseShuttle()
+        guard player.currentItem?.status != .failed else { return }
+        guard endedAt == nil,
+              !Self.isOnLastFrame(seekTarget ?? currentTime, duration: duration,
+                                  frameRate: frameRate.value)
+        else {
+            if direction != .paused { pause() }
+            return
+        }
+        startForward()
+    }
+
+    private func startForward() {
         // Running, the transport clock is the right one for both picture and
         // overlay; a value left over from the last parked position would pin
         // the overlay to a frame the playhead has left.
@@ -915,9 +953,13 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         seekTarget = clamped
         let timescale = Int32(frameRate.value.rounded())
         let cmTime = CMTime(seconds: clamped, preferredTimescale: timescale > 0 ? timescale : 600)
+        // A seek on an item since replaced or unloaded reports a time that is
+        // no longer the transport's.
+        let token = loadToken
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            if self?.seekTarget == clamped { self?.seekTarget = nil }
-            self?.updateTime(time: clamped)
+            guard let self, self.loadToken == token else { return }
+            if self.seekTarget == clamped { self.seekTarget = nil }
+            self.updateTime(time: clamped)
         }
     }
 
@@ -995,7 +1037,10 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         // the clock directly, so neither loses smoothness.
         let interval = CMTime(seconds: 1.0 / 30.0, preferredTimescale: timescale)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            self?.updateTime(time: time.seconds)
+            // No item (unloaded): nothing to report, whatever time the player
+            // gives — it can report the old item's once more as it goes.
+            guard let self, time.seconds.isFinite, self.player.currentItem != nil else { return }
+            self.updateTime(time: time.seconds)
         }
     }
 

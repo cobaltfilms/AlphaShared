@@ -285,6 +285,84 @@ final class EndOfItemTests: XCTestCase {
         XCTAssertEqual(engine.duration, 1, accuracy: 0.01)
     }
 
+    // MARK: A host's resume is not the operator's Play
+
+    /// After a load (a CPL shortened under the playhead), a resume on the last
+    /// frame stays there, paused — it never jumps to the start and rolls.
+    @MainActor
+    func testResumeOnTheLastFrameStaysThere() async throws {
+        let engine = try await loadedEngine(try makeWAV(seconds: 1))
+        try await settle(engine, at: engine.duration - 1.0 / 25)
+        engine.resume()
+        XCTAssertEqual(engine.direction, .paused)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(engine.currentTime, engine.duration - 1.0 / 25, accuracy: 0.01, "no jump to the start")
+
+        // Where the item ended: the same.
+        try await settle(engine, at: engine.duration)
+        engine.itemDidPlayToEnd(token: engine.loadToken)
+        engine.resume()
+        XCTAssertEqual(engine.direction, .paused)
+    }
+
+    @MainActor
+    func testResumeElsewherePlaysOnFromThere() async throws {
+        let engine = try await loadedEngine(try makeWAV(seconds: 2))
+        engine.seek(to: 0.6)            // in flight: counts as where it is going
+        engine.resume()
+        XCTAssertEqual(engine.direction, .forward)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertGreaterThanOrEqual(engine.playerView?.currentTime().seconds ?? 0, 0.59)
+        engine.pause()
+    }
+
+    // MARK: One numbering of loads
+
+    /// An unload while a load is still reading its file: the load does not
+    /// mount, and the emptied player stays empty.
+    @MainActor
+    func testALoadSupersededByAnUnloadDoesNotMount() async throws {
+        let engine = PlaybackEngine()
+        engine.localOutputMuted = true
+        let url = try makeWAV(seconds: 2)
+        let before = engine.loadRequest
+        let loading = Task { await engine.load(url: url) }
+        // The load has asked (taken its number) and is reading the file; the
+        // unload comes in the same turn, before it can mount.
+        while engine.loadRequest == before { await Task.yield() }
+        engine.unload()
+        await loading.value
+        XCTAssertEqual(engine.loadToken, engine.loadRequest, "the unload is the current one")
+        XCTAssertNil(engine.playerView?.currentItem, "the superseded load did not mount")
+        XCTAssertFalse(engine.isVideoLoaded)
+    }
+
+    /// A newer load supersedes an older one still reading.
+    @MainActor
+    func testANewerLoadWins() async throws {
+        let engine = PlaybackEngine()
+        engine.localOutputMuted = true
+        let first = try makeWAV(seconds: 3, name: "first.wav")
+        let second = try makeWAV(seconds: 1, name: "second.wav")
+        let before = engine.loadRequest
+        let older = Task { await engine.load(url: first) }
+        while engine.loadRequest == before { await Task.yield() }
+        await engine.load(url: second)
+        await older.value
+        for _ in 0..<100 where !engine.isVideoLoaded { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(engine.duration, 1, accuracy: 0.05, "the newer load's item")
+    }
+
+    /// A seek on an item since unloaded does not write its time.
+    @MainActor
+    func testASeekLandingAfterAnUnloadIsIgnored() async throws {
+        let engine = try await loadedEngine(try makeWAV(seconds: 2))
+        engine.seek(to: 1.5)
+        engine.unload()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(engine.currentTime, 0)
+    }
+
     // MARK: Pure rules
 
     func testOnlyTheEndIsShownAsTheLastFrame() {
