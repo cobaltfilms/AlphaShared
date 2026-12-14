@@ -663,48 +663,157 @@ public struct DCPKeyBundle: Codable, Sendable {
         safePackageName(packageName) + "-easyDCP.dcpdig"
     }
 
+    /// One place a copy of the key file goes.
+    public enum KeyFileDestination: Sendable, Equatable {
+        /// `<package>.dcpdig` next to the package folder.
+        case besidePackage
+        /// The operator's key folder (`DigestDestinations.folder`).
+        case folder(URL)
+        /// This Mac's content key store (`keystoreDirectory`).
+        case keystore
+
+        /// Where, as a phrase for a message to the operator ("could not be
+        /// saved <displayName>"). Never holds key material.
+        public var displayName: String {
+            switch self {
+            case .besidePackage:
+                return String(localized: "beside the package")
+            case .folder(let url):
+                let path = url.path
+                return String(localized: "in the key folder “\(path)”")
+            case .keystore:
+                return String(localized: "in this Mac's content key store")
+            }
+        }
+    }
+
+    /// What `secure(besides:destinations:)` managed to do.
+    public struct KeyFileReport: Sendable {
+        public struct Failure: Sendable {
+            public var destination: KeyFileDestination
+            /// The file system's own reason (`localizedDescription`), which
+            /// names files and folders, never key material.
+            public var reason: String
+        }
+        /// Every file written, in destination order.
+        public var written: [URL] = []
+        /// The destinations that could not be written, each with its reason.
+        public var failures: [Failure] = []
+        /// True when no destination the operator chose could be written and
+        /// the key file was saved beside the package even though that option
+        /// was off.
+        public var savedBesidePackageAsLastResort = false
+    }
+
+    /// The content keys of an encrypted package could be saved nowhere. The
+    /// package is unlockable by no one; the message says why and where the
+    /// encrypted essence was left. It carries no key material, in its text or
+    /// its associated values.
+    public enum KeyFileError: LocalizedError {
+        case notSaved(packageURL: URL, reasons: [String])
+
+        public var errorDescription: String? {
+            switch self {
+            case .notSaved(let packageURL, let reasons):
+                let why = reasons.joined(separator: "; ")
+                let path = packageURL.path
+                return String(localized: "The content keys of this encrypted package could not be saved anywhere (\(why)). Without them it can never be unlocked. The encrypted package was left at “\(path)”: delete it, make a key destination writable, and export again.")
+            }
+        }
+    }
+
     /// Writes the bundle to the chosen destinations AND into the keystore, as a
     /// `.dcpdig` digest — the format easyDCP and the rest of the industry
     /// already read, so an encrypted package we wrote can be opened elsewhere
     /// without a conversion step.
+    ///
+    /// The files written. Throws when the bundle is invalid (nothing is
+    /// written) or when no copy could be written anywhere; a destination that
+    /// failed while another succeeded is only in `secure(besides:destinations:)`'s
+    /// report.
     @discardableResult
     public func write(besides packageURL: URL,
                       destinations: DigestDestinations = .default) throws -> [URL] {
+        try secure(besides: packageURL, destinations: destinations).written
+    }
+
+    /// Puts the keys somewhere before an encrypted export is called done.
+    ///
+    /// Every destination is tried on its own — beside the package (when
+    /// chosen), the key folder (when set) and the keystore (always) — so one
+    /// that fails never skips the others. If none of them could be written,
+    /// the key file is saved beside the package as a last resort even when
+    /// that option is off, and the report says so. If even that fails, this
+    /// throws `KeyFileError.notSaved`, naming each cause.
+    ///
+    /// Before this, the destinations were written in sequence and the first
+    /// failure skipped the rest: with "beside the package" off and the key
+    /// folder unreachable, the keystore copy was never attempted, and the
+    /// export finished with an encrypted package whose keys were nowhere on
+    /// disk and a warning.
+    ///
+    /// Throws without writing anything when the bundle is invalid.
+    @discardableResult
+    public func secure(besides packageURL: URL,
+                       destinations: DigestDestinations = .default) throws -> KeyFileReport {
         let bundle = try validated()
         let data = Data(bundle.dcpDigXML().utf8)
         let easyData = destinations.alsoEasyDCPCompatible
             ? Data(bundle.dcpDigXML(flavour: .easyDCPCompatible).utf8) : nil
-        var written: [URL] = []
+        var report = KeyFileReport()
 
         /// One directory's worth of copies. Sibling, not inside: a key file
         /// must never ship inside the DCP folder. Every copy is 0600 — it
         /// unlocks the package, wherever it sits.
         func writeInto(_ directory: URL) throws {
-            written.append(try writeKeepingOthers(data, named: Self.digestFilename(for: packageName),
-                                                  in: directory))
+            report.written.append(try writeKeepingOthers(
+                data, named: Self.digestFilename(for: packageName), in: directory))
             if let easyData {
-                written.append(try writeKeepingOthers(
+                report.written.append(try writeKeepingOthers(
                     easyData, named: Self.easyDCPDigestFilename(for: packageName), in: directory))
             }
         }
+        func attempt(_ destination: KeyFileDestination, _ body: () throws -> Void) {
+            do { try body() } catch {
+                report.failures.append(.init(destination: destination,
+                                             reason: error.localizedDescription))
+            }
+        }
+        let besideDirectory = packageURL.deletingLastPathComponent()
 
         // 1. Beside the package.
         if destinations.besidePackage {
-            try writeInto(packageURL.deletingLastPathComponent())
+            attempt(.besidePackage) { try writeInto(besideDirectory) }
         }
 
         // 2. The operator's vault folder.
         if let folder = destinations.folder {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try writeInto(folder)
+            attempt(.folder(folder)) {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try writeInto(folder)
+            }
         }
 
         // 3. Durable keystore copy — ALWAYS, whatever the destinations say.
         //    It is the failsafe that makes a lost key file survivable, and an
         //    operator who unticks "beside the package" is choosing where the
         //    delivery copy goes, not asking to be left with none.
-        written.append(try bundle.storeValidatedInKeystore())
-        return written
+        attempt(.keystore) { report.written.append(try bundle.storeValidatedInKeystore()) }
+
+        // 4. Last resort: a key file beside the package that was not asked for
+        //    is better than an encrypted package no one can ever unlock.
+        if report.written.isEmpty, !destinations.besidePackage {
+            report.savedBesidePackageAsLastResort = true
+            attempt(.besidePackage) { try writeInto(besideDirectory) }
+            if report.written.isEmpty { report.savedBesidePackageAsLastResort = false }
+        }
+
+        guard !report.written.isEmpty else {
+            throw KeyFileError.notSaved(
+                packageURL: packageURL,
+                reasons: report.failures.map { "\($0.destination.displayName): \($0.reason)" })
+        }
+        return report
     }
 
     public static func load(from url: URL) throws -> DCPKeyBundle {

@@ -1464,7 +1464,12 @@ public enum DCPPackageWriter {
 
         // Content-key failsafe: persist the keys so a KDM can be issued from
         // any workstation later, independent of the signer certificate. If
-        // these are lost, the encrypted DCP is unrecoverable.
+        // these are lost, the encrypted DCP is unrecoverable — so the export is
+        // not done until they are somewhere. `secure` tries every destination
+        // on its own, falls back to beside the package, and throws when even
+        // that fails: an encrypted package whose keys exist nowhere is a failed
+        // export, not one with a warning. It used to be a warning, and the
+        // first failing destination skipped the keystore copy.
         if encrypting && !bundleKeys.isEmpty {
             let bundle = DCPKeyBundle(
                 packageName: request.packageName,
@@ -1472,12 +1477,16 @@ public enum DCPPackageWriter {
                 createdISO8601: isoDate(),
                 keys: bundleKeys,
                 isInterop: request.standard == .interop)
-            do {
-                let written = try bundle.write(besides: packageURL,
-                                               destinations: request.keyDestinations)
-                warnings.append(String(localized: "Encrypted: content keys saved to \(written.map { $0.lastPathComponent }.joined(separator: ", ")). Keep the .dcpdig file safe — it is required to issue KDMs and cannot be recovered."))
-            } catch {
-                warnings.append(String(localized: "WARNING: could not save the content-key file (\(error.localizedDescription)). Without it the encrypted DCP cannot be unlocked — re-export."))
+            let report = try bundle.secure(besides: packageURL,
+                                           destinations: request.keyDestinations)
+            warnings.append(String(localized: "Encrypted: content keys saved to \(report.written.map { $0.lastPathComponent }.joined(separator: ", ")). Keep the .dcpdig file safe — it is required to issue KDMs and cannot be recovered."))
+            for failure in report.failures {
+                let destination = failure.destination.displayName
+                let reason = failure.reason
+                warnings.append(String(localized: "The content-key file could not be saved \(destination) (\(reason)). The copies listed above hold the keys."))
+            }
+            if report.savedBesidePackageAsLastResort {
+                warnings.append(String(localized: "None of the chosen key destinations could be written, so the content-key file was saved beside the package, although that option is off. Move it somewhere safe: beside the package, it travels with it."))
             }
         }
         return Result(packageURL: packageURL, warnings: warnings, contentKeys: contentKeys)
