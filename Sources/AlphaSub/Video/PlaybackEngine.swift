@@ -84,6 +84,8 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     /// Where the current item stopped when it played to its end; nil once
     /// anything else has happened (see `play`).
     private(set) var endedAt: Double?
+    /// Where a seek asked of `seek(to:)` is going, until it lands.
+    private var seekTarget: Double?
 
     public var onTimeChanged: ((Double) -> Void)?
     public var onPlaybackStarted: (() -> Void)?
@@ -387,6 +389,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
             // while the old one may still be reporting.
             self.loadToken &+= 1
             self.endedAt = nil
+            self.seekTarget = nil
             if let observer = self.endObserver { NotificationCenter.default.removeObserver(observer) }
             let token = self.loadToken
             self.endObserver = NotificationCenter.default.addObserver(
@@ -592,15 +595,17 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         guard player.currentItem?.status != .failed else { return }
         // Play at the end starts again from the start, as a deck or an NLE
         // does: the item has nothing left to play from there, and a rate set
-        // on it would stop again at once. Only while the playhead is still
-        // where the item ended: a seek, a step or a shuttle since then plays
-        // from where the operator put it.
-        if let ended = endedAt {
-            endedAt = nil
-            let now = player.currentTime().seconds
-            if Self.isStillAtEnd(now: now, endedAt: ended, frameRate: frameRate.value) {
-                seek(to: 0)
-            }
+        // on it would stop again at once. At the end means the item played
+        // to it and nothing has moved the playhead since (`endedAt`, cleared
+        // by every seek, scrub, step and reverse), or the playhead is on the
+        // last frame. Both from the engine's own position — the player's lags
+        // a seek still in flight — and a seek in flight counts as where it
+        // is going.
+        let ended = endedAt != nil
+        endedAt = nil
+        if ended || Self.isOnLastFrame(seekTarget ?? currentTime, duration: duration,
+                                      frameRate: frameRate.value) {
+            seek(to: 0)
         }
         // Running, the transport clock is the right one for both picture and
         // overlay; a value left over from the last parked position would pin
@@ -706,6 +711,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     /// no GOP to stall on; the player runs it backwards on its own clock, and
     /// the follower gets a time that moves smoothly at the rate asked for.
     private func startReverseShuttle() {
+        endedAt = nil
         stopReverseShuttle()
         guard rate < 0 else { return }
 
@@ -827,21 +833,26 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         // always was; this one is for the end reached going forward.
         guard direction != .reverse, direction != .reverseFast, player.rate >= 0 else { return }
         let stoppedAt = player.currentTime().seconds
+        // …and it can arrive after the reverse observer has already parked
+        // the transport there, the direction then telling nothing. The end
+        // reached going forward is at the end.
+        guard !stoppedAt.isFinite || duration <= 0
+                || Self.isOnLastFrame(stoppedAt, duration: duration, frameRate: frameRate.value)
+        else { return }
         endedAt = stoppedAt.isFinite ? stoppedAt : duration
         if direction != .paused { pause() }
-        // The last frame, not the end of the last frame: `updateTime` shows
-        // the end as the frame it closes.
         updateTime(time: endedAt ?? duration)
     }
 
-    /// Whether `now` is still the place the item ended, within half a frame.
-    static func isStillAtEnd(now: Double, endedAt: Double, frameRate: Double) -> Bool {
-        guard now.isFinite, endedAt.isFinite else { return false }
-        let half = 0.5 / max(1, frameRate)
-        return abs(now - endedAt) <= half
+    /// Whether `position` is on the last frame or past it: at or after the
+    /// start of the last frame, with a thousandth of a second for rounding.
+    static func isOnLastFrame(_ position: Double, duration: Double, frameRate: Double) -> Bool {
+        guard position.isFinite, duration > 0, frameRate > 0 else { return false }
+        return position >= duration - 1 / frameRate - 0.001
     }
 
     private func reverseStep(by step: Double) {
+        endedAt = nil
         guard !isReverseStepInFlight else { return }
         let newTime = max(currentTime - step, 0)
         guard newTime != currentTime else {
@@ -866,9 +877,14 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         // timebase offset, which can land before 0 for a cue that precedes the
         // video window.
         let clamped = max(0, time)
+        // The playhead has been put somewhere: Play plays from here. Where it
+        // is going is kept until it lands, for Play pressed before then.
+        endedAt = nil
+        seekTarget = clamped
         let timescale = Int32(frameRate.value.rounded())
         let cmTime = CMTime(seconds: clamped, preferredTimescale: timescale > 0 ? timescale : 600)
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            if self?.seekTarget == clamped { self?.seekTarget = nil }
             self?.updateTime(time: clamped)
         }
     }
@@ -892,6 +908,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
 
     /// Call for every drag update (and for a plain click). Coalesces seeks.
     public func scrub(to time: Double) {
+        endedAt = nil
         let t = max(0, min(time, duration))
         updateTime(time: t)                            // immediate UI feedback
         let timescale = Int32(frameRate.value.rounded())
@@ -951,17 +968,21 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     }
 
     private func updateTime(time: Double) {
-        currentTime = Self.displayedTime(time, duration: duration, frameRate: frameRate.value)
+        currentTime = time
         updateTimecodeDisplay()
     }
 
-    /// The end of the media is shown as its last frame. A player that played
-    /// to the end (or a seek, scrub or step to it) stands at `duration`, the
-    /// END of the last frame: shown as is it reads one frame past the last,
-    /// the duration itself, while the picture and the reel counter show the
-    /// last frame. Any earlier time is left exactly as it is — within the
-    /// last frame's own span it already names that frame.
-    static func displayedTime(_ time: Double, duration: Double, frameRate: Double) -> Double {
+    /// The time a timecode READOUT shows: the end of the media as its last
+    /// frame. A player that played to the end (or a seek, scrub or step to
+    /// it) stands at `duration`, the END of the last frame: shown as is it
+    /// reads one frame past the last, the duration itself, while the picture
+    /// shows the last frame. Any earlier time is left exactly as it is —
+    /// within the last frame's own span it already names that frame.
+    ///
+    /// Display only. `currentTime` keeps the time itself: an out point marked
+    /// at the end is the duration (ends are exclusive), and subtitle lookup
+    /// and anything frame-accurate read it unchanged.
+    public static func displayedTime(_ time: Double, duration: Double, frameRate: Double) -> Double {
         guard duration > 0, frameRate > 0, time.isFinite, time >= duration else { return time }
         return max(0, duration - 1 / frameRate)
     }
@@ -971,8 +992,10 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         // reel's zero, consistent with the cue table and the export's
         // per-reel slicing. Reel-local time is auxiliary (see
         // `reelLocalTimecodeString`).
-        currentTimecode = Timecode.fromSeconds(currentTime + timecodeOrigin.seconds,
-                                               frameRate: frameRate)
+        currentTimecode = Timecode.fromSeconds(
+            Self.displayedTime(currentTime, duration: duration, frameRate: frameRate.value)
+                + timecodeOrigin.seconds,
+            frameRate: frameRate)
     }
 
     /// Auxiliary reel-local timecode for a multi-reel DCP (each reel starts
@@ -980,7 +1003,8 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     /// projects. Informational only — the primary display and the cue model
     /// are composition-time.
     public var reelLocalTimecodeString: String? {
-        Self.reelLocalTimecodeString(for: currentTime,
+        Self.reelLocalTimecodeString(for: Self.displayedTime(currentTime, duration: duration,
+                                                             frameRate: frameRate.value),
                                      reelBoundaries: reelBoundaries,
                                      frameRate: frameRate)
     }

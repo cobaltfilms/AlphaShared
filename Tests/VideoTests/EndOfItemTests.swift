@@ -78,9 +78,10 @@ final class EndOfItemTests: XCTestCase {
         XCTAssertEqual(engine.direction, .paused, "the transport shows Play")
         XCTAssertEqual(engine.playerView?.rate, 0)
         XCTAssertNotNil(engine.endedAt)
-        XCTAssertEqual(engine.currentTime, engine.duration - 1.0 / 25, accuracy: 0.001,
-                       "the last frame, not the duration")
-        XCTAssertEqual(engine.currentTimecode, Timecode.fromSeconds(engine.duration - 1.0 / 25, frameRate: .fps25))
+        XCTAssertEqual(engine.currentTime, engine.duration, accuracy: 0.001,
+                       "the playback time itself is unchanged: an out point marked here is the duration")
+        XCTAssertEqual(engine.currentTimecode, Timecode.fromSeconds(engine.duration - 1.0 / 25, frameRate: .fps25),
+                       "the readout shows the last frame, not the duration")
 
         // One press: from the start.
         engine.togglePlayPause()
@@ -109,6 +110,63 @@ final class EndOfItemTests: XCTestCase {
         engine.pause()
     }
 
+    /// A ruler click, then Play before the seek has landed: from the click,
+    /// not from the start (the player still reports the end until it lands).
+    @MainActor
+    func testPlayBeforeASeekLandsPlaysFromTheSeek() async throws {
+        let engine = try await loadedEngine(try makeWAV(seconds: 1))
+        try await settle(engine, at: 0.8)
+        engine.play()
+        try await waitUntil { engine.direction == .paused }
+        XCTAssertNotNil(engine.endedAt)
+
+        engine.seek(to: 0.4)            // no wait: Play at once
+        XCTAssertNil(engine.endedAt, "a seek clears the end")
+        engine.play()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertGreaterThanOrEqual(engine.playerView?.currentTime().seconds ?? 0, 0.39,
+                                    "from the click, not from the start")
+        engine.pause()
+    }
+
+    /// Steps, scrubs and reverse clear the end too.
+    @MainActor
+    func testEveryMoveOfThePlayheadClearsTheEnd() async throws {
+        let engine = try await loadedEngine(try makeWAV(seconds: 1))
+        for move in 0..<3 {
+            try await settle(engine, at: engine.duration)
+            engine.itemDidPlayToEnd(token: engine.loadToken)
+            XCTAssertNotNil(engine.endedAt)
+            switch move {
+            case 0: engine.stepBackward()
+            case 1: engine.beginScrubbing(); engine.scrub(to: 0.3); engine.endScrubbing()
+            default: engine.shuttleReverse(); engine.pause()
+            }
+            XCTAssertNil(engine.endedAt, "move \(move)")
+        }
+    }
+
+    /// Stepped onto the last frame, with no end recorded: one Play starts
+    /// again from the start, as after an end.
+    @MainActor
+    func testPlayOnTheLastFrameRestartsFromTheStart() async throws {
+        let engine = try await loadedEngine(try makeWAV(seconds: 1))
+        try await settle(engine, at: engine.duration - 1.0 / 25)
+        XCTAssertNil(engine.endedAt)
+        engine.togglePlayPause()
+        XCTAssertEqual(engine.direction, .forward, "one press plays")
+        try await waitUntil { engine.currentTime < 0.5 }
+        XCTAssertLessThan(engine.currentTime, 0.5, "from the start")
+        engine.pause()
+
+        // The frame before the last is not the end.
+        try await settle(engine, at: engine.duration - 2.0 / 25)
+        engine.play()
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertGreaterThan(engine.playerView?.currentTime().seconds ?? 0, 0.5)
+        engine.pause()
+    }
+
     // MARK: Only the end of THIS item
 
     @MainActor
@@ -132,6 +190,7 @@ final class EndOfItemTests: XCTestCase {
         NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: other)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertNil(engine.endedAt, "another item's end")
+        try await settle(engine, at: engine.duration)
         NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime,
                                         object: engine.playerView?.currentItem)
         try await waitUntil { engine.endedAt != nil }
@@ -199,6 +258,16 @@ final class EndOfItemTests: XCTestCase {
         engine.pause()
     }
 
+    /// The same notification posted at the START (reverse into the start),
+    /// after the transport is already parked there: not an end.
+    @MainActor
+    func testAnEndPostedAtTheStartIsNotTheEnd() async throws {
+        let engine = try await loadedEngine(try makeWAV(seconds: 1))
+        try await settle(engine, at: 0)
+        engine.itemDidPlayToEnd(token: engine.loadToken)
+        XCTAssertNil(engine.endedAt)
+    }
+
     // MARK: Pure rules
 
     func testOnlyTheEndIsShownAsTheLastFrame() {
@@ -210,10 +279,11 @@ final class EndOfItemTests: XCTestCase {
         XCTAssertEqual(PlaybackEngine.displayedTime(3, duration: 0, frameRate: 25), 3, "no duration yet")
     }
 
-    func testPlayRestartsOnlyFromWhereTheItemEnded() {
-        XCTAssertTrue(PlaybackEngine.isStillAtEnd(now: 150, endedAt: 150, frameRate: 25))
-        XCTAssertTrue(PlaybackEngine.isStillAtEnd(now: 149.99, endedAt: 150, frameRate: 25))
-        XCTAssertFalse(PlaybackEngine.isStillAtEnd(now: 149.9, endedAt: 150, frameRate: 25), "sought since")
-        XCTAssertFalse(PlaybackEngine.isStillAtEnd(now: .nan, endedAt: 150, frameRate: 25))
+    func testTheLastFrameIsTheEndForPlay() {
+        XCTAssertTrue(PlaybackEngine.isOnLastFrame(150, duration: 150, frameRate: 25))
+        XCTAssertTrue(PlaybackEngine.isOnLastFrame(149.96, duration: 150, frameRate: 25), "the last frame")
+        XCTAssertFalse(PlaybackEngine.isOnLastFrame(149.92, duration: 150, frameRate: 25), "the one before")
+        XCTAssertFalse(PlaybackEngine.isOnLastFrame(.nan, duration: 150, frameRate: 25))
+        XCTAssertFalse(PlaybackEngine.isOnLastFrame(0, duration: 0, frameRate: 25), "nothing loaded")
     }
 }
