@@ -393,9 +393,10 @@ public enum DCPPackageWriter {
         /// failed the check while another passed — the export goes on, since
         /// the keys still have somewhere to go, but an operator who wanted a
         /// copy there can stop it now (`isCancelled` is asked right after)
-        /// rather than learn it hours later. The same failures are in the
-        /// result's warnings. Not called when every destination passed, nor
-        /// when none did (that throws).
+        /// rather than learn it hours later. Reported here only: the result's
+        /// warnings say what happened when the keys were written, which may
+        /// differ. Not called when every destination passed, nor when none
+        /// did (that throws).
         public var keyDestinationProblems: (@Sendable ([DCPKeyBundle.KeyFileReport.Failure]) -> Void)?
 
         /// CPL `ContentVersion/LabelText`, when the composition names one.
@@ -728,14 +729,13 @@ public enum DCPPackageWriter {
         // somewhere to go, and the keys it inherits must be keys. Either
         // failing after hours of encoding would leave an encrypted package
         // no one can unlock.
-        var keyDestinationFailures: [DCPKeyBundle.KeyFileReport.Failure] = []
         if encrypting {
             do {
                 try Self.checkSourceKeys(request)
-                keyDestinationFailures = try DCPKeyBundle.checkDestinations(
+                let problems = try DCPKeyBundle.checkDestinations(
                     besides: packageURL, destinations: request.keyDestinations)
-                if !keyDestinationFailures.isEmpty, let tell = request.keyDestinationProblems {
-                    tell(keyDestinationFailures)
+                if !problems.isEmpty, let tell = request.keyDestinationProblems {
+                    tell(problems)
                     try throwIfCancelled()
                 }
             } catch {
@@ -1555,20 +1555,11 @@ public enum DCPPackageWriter {
         // which chosen destination did not take them.
         if let keyFileReport {
             warnings.append(String(localized: "Encrypted: content keys saved to \(keyFileReport.written.map { $0.lastPathComponent }.joined(separator: ", ")). Keep the .dcpdig file safe — it is required to issue KDMs and cannot be recovered."))
-            for failure in keyFileReport.failures where !keyDestinationFailures.contains(where: {
-                $0.destination == failure.destination
-            }) {
+            for failure in keyFileReport.failures {
                 let destination = failure.destination.displayName
                 let reason = failure.reason
                 warnings.append(String(localized: "The content-key file could not be saved \(destination) (\(reason)). The copies listed above hold the keys."))
             }
-        }
-        // The destinations the check before encoding found unusable (and told
-        // `keyDestinationProblems` about) stay in the result's warnings too.
-        for failure in keyDestinationFailures {
-            let destination = failure.destination.displayName
-            let reason = failure.reason
-            warnings.append(String(localized: "The content-key file could not be saved \(destination) (\(reason)). The copies listed above hold the keys."))
         }
         return Result(packageURL: packageURL, warnings: warnings, contentKeys: contentKeys,
                       keyFileReport: keyFileReport)

@@ -335,18 +335,12 @@ public struct DCPKeyBundle: Codable, Sendable {
         Self.allStored().reduce(into: Set<UUID>()) { $0.formUnion(conflictingKeyIDs(with: $1)) }
     }
 
-    /// Whether this bundle and `other` hold exactly the same keys, with the
-    /// same values — the identity a rollback checks before it removes a file.
-    func hasSameKeys(as other: DCPKeyBundle) -> Bool {
-        keyTable == other.keyTable
-    }
-
     /// One key file put on disk by `writeKeepingOthers`.
     struct PlacedFile {
         var url: URL
-        /// This call wrote the file at `url`; false when a byte-identical
-        /// file was already there and was left as it was.
-        var created: Bool
+        /// What this call wrote at `url`, to know it again; nil when a
+        /// byte-identical file was already there and was left as it was.
+        var created: KeyFileUndo.CreatedFile?
         /// The file previously at `url`, moved aside for this one.
         var movedAside: KeyFileUndo.MovedFile?
     }
@@ -370,7 +364,7 @@ public struct DCPKeyBundle: Codable, Sendable {
                 guard let back = try? Self.loadAny(from: url), back.covers(self) else {
                     throw KeyFileError.notVerified(url)
                 }
-                return PlacedFile(url: url, created: false, movedAside: nil)
+                return PlacedFile(url: url, created: nil, movedAside: nil)
             }
             let existing = try? Self.loadAny(from: url)
             let stem = (name as NSString).deletingPathExtension
@@ -394,7 +388,7 @@ public struct DCPKeyBundle: Codable, Sendable {
             }
             throw error
         }
-        return PlacedFile(url: url, created: true, movedAside: movedAside)
+        return PlacedFile(url: url, created: .init(url: url, data: data), movedAside: movedAside)
     }
 
     /// Writes `data` to `url` durably (flushed, `close` checked) and reads it
@@ -785,34 +779,58 @@ public struct DCPKeyBundle: Codable, Sendable {
             }
         }
 
-        let bundle: DCPKeyBundle
-        var created: [URL] = []
+        /// A file this export wrote, and how to know it again: the digest
+        /// of the exact bytes written and its file number. The key table is
+        /// not enough — two exports that only carry inherited keys (an
+        /// encrypted VF generating none) hold the same keys under different
+        /// CPLs, and each file is its own export's.
+        struct CreatedFile: Sendable {
+            var url: URL
+            var digest: SHA256.Digest
+            var fileNumber: UInt64?
+
+            init(url: URL, data: Data) {
+                self.url = url
+                digest = SHA256.hash(data: data)
+                fileNumber = KeyFileUndo.fileNumber(url)
+            }
+
+            /// Whether `candidate` is this file — at its own path, or renamed
+            /// aside by another export: same file number, same bytes.
+            func isAt(_ candidate: URL) -> Bool {
+                guard let fileNumber, KeyFileUndo.fileNumber(candidate) == fileNumber,
+                      let bytes = try? Data(contentsOf: candidate) else { return false }
+                return SHA256.hash(data: bytes) == digest
+            }
+        }
+
+        var created: [CreatedFile] = []
         var movedAside: [MovedFile] = []
+
+        init() {}
 
         static func fileNumber(_ url: URL) -> UInt64? {
             ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.systemFileNumber]
                 as? NSNumber)?.uint64Value
         }
 
-        /// Undoes the key files, removing only what reads back with exactly
-        /// this bundle's keys — never a file another export put at the same
-        /// path, even one that moved this export's file aside (that copy is
-        /// found under its new name and removed there). Returns what could
-        /// not be undone, as paths; none of it is key material.
+        /// Undoes the key files, removing only a file this export wrote —
+        /// the same file (number) with the same bytes it wrote — never a file
+        /// another export put at the same path, even one holding the same
+        /// keys. When another export moved this one's file aside, it is found
+        /// under its new name and removed there. Returns what could not be
+        /// undone, as paths; none of it is key material.
         package func rollBack() -> [KeyFileLeftover] {
             let fm = FileManager.default
             var leftovers: [KeyFileLeftover] = []
-            func isOurs(_ url: URL) -> Bool {
-                guard let other = try? DCPKeyBundle.loadAny(from: url) else { return false }
-                return bundle.hasSameKeys(as: other)
-            }
             func remove(_ url: URL) {
                 do { try fm.removeItem(at: url) } catch {
                     leftovers.append(.init(url: url, kind: .notRemoved))
                 }
             }
-            for url in created {
-                if fm.fileExists(atPath: url.path), isOurs(url) {
+            for file in created {
+                let url = file.url
+                if file.isAt(url) {
                     remove(url)
                     continue
                 }
@@ -823,12 +841,13 @@ public struct DCPKeyBundle: Codable, Sendable {
                 let name = url.lastPathComponent
                 let stem = (name as NSString).deletingPathExtension
                 let ext = (name as NSString).pathExtension
-                let siblings = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
+                let moved = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
                     .filter { $0.hasPrefix(stem + "_") && ($0 as NSString).pathExtension == ext }
                     .map { directory.appendingPathComponent($0) }
-                    .filter(isOurs)
-                siblings.forEach(remove)
-                if siblings.isEmpty, fm.fileExists(atPath: url.path) {
+                    .first(where: file.isAt)
+                if let moved {
+                    remove(moved)
+                } else if fm.fileExists(atPath: url.path) {
                     leftovers.append(.init(url: url, kind: .replaced))
                 }
             }
@@ -987,7 +1006,7 @@ public struct DCPKeyBundle: Codable, Sendable {
         let easyData = destinations.alsoEasyDCPCompatible
             ? Data(bundle.dcpDigXML(flavour: .easyDCPCompatible).utf8) : nil
         var report = KeyFileReport()
-        var undo = KeyFileUndo(bundle: bundle)
+        var undo = KeyFileUndo()
 
         /// One directory's worth of copies. Sibling, not inside: a key file
         /// must never ship inside the DCP folder. Every copy is 0600 — it
@@ -998,7 +1017,7 @@ public struct DCPKeyBundle: Codable, Sendable {
             func place(_ data: Data, _ name: String) throws {
                 let placed = try bundle.writeKeepingOthers(data, named: name, in: directory)
                 report.written.append(placed.url)
-                if placed.created { undo.created.append(placed.url) }
+                if let created = placed.created { undo.created.append(created) }
                 if let aside = placed.movedAside { undo.movedAside.append(aside) }
             }
             try place(data, Self.digestFilename(for: packageName))

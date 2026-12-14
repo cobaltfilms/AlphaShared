@@ -116,7 +116,7 @@ final class KeyFileSecuringTests: XCTestCase {
         try assertHoldsTheKeys(storeFiles[0], of: b)
         XCTAssertTrue(report.failures.isEmpty)
         XCTAssertEqual(report.savedTo, [.besidePackage, .keystore])
-        XCTAssertEqual(undo.created, [besideFile], "the store entry is not the export's to undo")
+        XCTAssertEqual(undo.created.map(\.url), [besideFile], "the store entry is not the export's to undo")
     }
 
     func testBesideOnStoreUnreachable() throws {
@@ -306,6 +306,71 @@ final class KeyFileSecuringTests: XCTestCase {
         XCTAssertEqual(names(in: vault), [])
     }
 
+    /// The same keys under another CPL: what an encrypted VF that generates
+    /// no key of its own carries. Its file is another export's.
+    private func twin(of b: DCPKeyBundle) -> DCPKeyBundle {
+        var t = b
+        t.keys = b.keys.map { key in
+            var k = key
+            k.cplID = "urn:uuid:" + UUID().uuidString.lowercased()
+            return k
+        }
+        return t
+    }
+
+    /// Three exports holding the same inherited keys under different CPLs.
+    /// E's file was there; A moved it aside; B moved A's aside; A fails.
+    /// A removes only its own file: E's and B's survive byte for byte, and
+    /// the leftover is exactly E's file, which could not go back.
+    func testARollbackKnowsItsFileByItsBytesNotItsKeys() throws {
+        let vault = scratch.appendingPathComponent("vault")
+        let dest = destinations(beside: false, folder: vault)
+        let e = try bundle().validated()
+        let a = twin(of: e), b = twin(of: e)
+        let path = vault.appendingPathComponent(DCPKeyBundle.digestFilename(for: packageName))
+        _ = try e.secureUndoably(besides: packageURL, destinations: dest)
+        let eBytes = try Data(contentsOf: path)
+        let (_, undoA) = try a.secureUndoably(besides: packageURL, destinations: dest)
+        let eAside = try XCTUnwrap(undoA.movedAside.first).aside
+        _ = try b.secureUndoably(besides: packageURL, destinations: dest)
+        let bBytes = try Data(contentsOf: path)
+        XCTAssertEqual(names(in: vault).count, 3)
+
+        XCTAssertEqual(undoA.rollBack(), [.init(url: eAside, kind: .notRestored(original: path))])
+        XCTAssertEqual(try Data(contentsOf: path), bBytes, "B's file survives byte for byte")
+        XCTAssertEqual(try Data(contentsOf: eAside), eBytes, "E's file survives byte for byte")
+        XCTAssertEqual(names(in: vault).count, 2, "only A's own file is gone")
+    }
+
+    /// A twin replaces A's file at the conventional path — by moving it
+    /// aside, or by writing over it in place (same file number, other
+    /// bytes). A never removes the twin's live file.
+    func testARollbackNeverRemovesATwinsFile() throws {
+        let vault = scratch.appendingPathComponent("vault")
+        let dest = destinations(beside: false, folder: vault)
+        let a = try bundle().validated()
+        let path = vault.appendingPathComponent(DCPKeyBundle.digestFilename(for: packageName))
+
+        // Moved aside by the twin's export.
+        let (_, undoA) = try a.secureUndoably(besides: packageURL, destinations: dest)
+        _ = try twin(of: a).secureUndoably(besides: packageURL, destinations: dest)
+        let twinBytes = try Data(contentsOf: path)
+        XCTAssertEqual(undoA.rollBack(), [])
+        XCTAssertEqual(try Data(contentsOf: path), twinBytes)
+        XCTAssertEqual(names(in: vault), [path.lastPathComponent])
+
+        // Written over in place by something else.
+        try fm.removeItem(at: vault)
+        let (_, undoA2) = try a.secureUndoably(besides: packageURL, destinations: dest)
+        let inPlace = Data(twin(of: a).dcpDigXML().utf8)
+        let handle = try FileHandle(forWritingTo: path)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: inPlace)
+        try handle.close()
+        XCTAssertEqual(undoA2.rollBack(), [.init(url: path, kind: .replaced)])
+        XCTAssertEqual(try Data(contentsOf: path), inPlace, "the twin's file is left as it is")
+    }
+
     /// A file already holding these keys and more was overwritten in place,
     /// which no rollback could undo. It is moved aside now, and comes back.
     func testAFileIsNeverOverwrittenInPlace() throws {
@@ -332,7 +397,7 @@ final class KeyFileSecuringTests: XCTestCase {
         let (report, undo) = try b.secureUndoably(besides: packageURL,
                                                   destinations: destinations(beside: true, folder: nil))
         XCTAssertEqual(report.savedTo, [.besidePackage, .keystore])
-        XCTAssertEqual(undo.created, [])
+        XCTAssertTrue(undo.created.isEmpty)
         XCTAssertEqual(DCPKeyBundle.KeyFileUndo.fileNumber(besideFile), inode, "not rewritten")
         XCTAssertEqual(undo.rollBack(), [])
         XCTAssertEqual(try Data(contentsOf: besideFile), same)
@@ -599,6 +664,28 @@ final class KeyFileSecuringTests: XCTestCase {
             self.assertNoKeyMaterial(error)
         }
         XCTAssertTrue(exists(file))
+    }
+
+    /// A destination that failed the check but took the keys when they were
+    /// written: the callback heard about the check, the warnings say what
+    /// happened — saved, so no "could not be saved".
+    func testTheWarningsSayWhatHappenedWhenTheKeysWereWritten() throws {
+        let out = try writerOutDir()
+        let locked = scratch.appendingPathComponent("locked")
+        try fm.createDirectory(at: locked, withIntermediateDirectories: true)
+        let vault = locked.appendingPathComponent("vault")
+        try makeReadOnly(locked)
+        var r = request(beside: false, folder: vault)
+        let seen = Box<[DCPKeyBundle.KeyFileDestination]>([])
+        r.keyDestinationProblems = { failures in
+            seen.value = failures.map(\.destination)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+        }
+        let result = try DCPPackageWriter.write(r, into: out)
+        XCTAssertEqual(seen.value, [.folder(vault)])
+        XCTAssertEqual(result.keyFileReport?.savedTo, [.folder(vault), .keystore])
+        XCTAssertTrue(result.keyFileReport?.failures.isEmpty ?? false)
+        XCTAssertFalse(result.warnings.contains { $0.contains(vault.path) }, "\(result.warnings)")
     }
 
     /// A destination that fails the check while another passes is told to
