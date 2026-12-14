@@ -9,26 +9,52 @@ import AlphaSubCore
 /// (`SubtitleOverlapCheck`) can ask where a line *will be written* by calling
 /// the very code that writes it. Nothing a file contains changes with the
 /// move — `DCPExportGoldenTests` pins both formats.
-enum DCPWrittenPlacement {
+///
+/// It is public for the same reason: an app that needs to know where an
+/// export will put a cue — a dry run, a count of the cues a change would
+/// move — asks here and does not keep a copy of the arithmetic, which goes
+/// stale the day a placement rule is corrected.
+///
+///     let lines = DCPWrittenPlacement.lines(of: cue, in: track, dialect: .smpte)
+///     // lines[0].valign, .vposition, .halign, .hposition — as in the file
+///
+/// `lines(of:in:options:dialect:)` and `lines(of:in:settings:dialect:)` are
+/// the entry points, and the two exporters write every `<Text>` from the
+/// second: what they return is what the file says
+/// (`DCPWrittenPlacementTests` holds them against both writers' output).
+/// The numbers will change when a placement rule does — that is the point
+/// of asking; the names and their meaning are what stays.
+public enum DCPWrittenPlacement {
 
-    enum Dialect: Equatable { case smpte, interop }
+    /// The two subtitle documents a DCP can carry: ST 428-7 (`Valign`,
+    /// `Vposition`…) and InterOp, CineCanvas (`VAlign`, `VPosition`…). The
+    /// values are placed by the same rules but for a few cases, so always
+    /// ask for the dialect that will be written.
+    public enum Dialect: Equatable, CaseIterable, Sendable { case smpte, interop }
 
-    /// The track-wide numbers both exporters place by.
-    struct Settings: Equatable {
+    /// The track-wide numbers both exporters place by, as they take them
+    /// from the track and from the export's options.
+    public struct Settings: Equatable {
         /// The baseline line for safe-area stacking, as a percentage up from
         /// the bottom edge: the explicit export option, then the track's
         /// default vertical position (set via the DCP Subtitle Settings sheet
         /// — stored as `.percentage` with 0 = bottom, 100 = top, the same
         /// convention), then 8.0.
-        var baseVPosition: Double
-        var lineHeight: Double
+        public var baseVPosition: Double
+        /// What a stack of lines steps by, in percent of the picture
+        /// height: the export option, else 7.0.
+        public var lineHeight: Double
         /// "From these settings": the dialog's layout replaces every cue's.
-        var placeFromSettings: Bool
+        public var placeFromSettings: Bool
         /// What lines of this track stack by: the gap its own cues use, when
         /// they state one (a DCP import does), else this export's line height.
-        var stackSpacing: Double
+        public var stackSpacing: Double
 
-        init(track: Track, options opts: ExportOptions) {
+        /// The settings an export of `track` with `options` places by;
+        /// `nil` is an export with no option set, as from a file menu that
+        /// shows no dialog.
+        public init(track: Track, options: ExportOptions? = nil) {
+            let opts = options ?? ExportOptions()
             baseVPosition = {
                 if let v = opts.vPosition { return v }
                 if case .percentage(let pct) = track.defaultVerticalPosition {
@@ -43,25 +69,51 @@ enum DCPWrittenPlacement {
     }
 
     /// One `<Text>` as it is written: the line and its four position
-    /// attributes, formatted.
-    struct Line {
-        let block: TextBlock
-        let valign: String
-        let vposition: String
-        let halign: String
-        let hposition: String
+    /// attributes, formatted — the very strings of the file.
+    public struct Line: Equatable {
+        /// The line of the cue this is, with its text and styling. Its own
+        /// `verticalPosition` is not necessarily where it is written: see
+        /// `ownsPosition`.
+        public let block: TextBlock
+        /// `Valign` (`VAlign` in InterOp): "top", "center" or "bottom".
+        public let valign: String
+        /// `Vposition` (`VPosition`), in percent of the picture height from
+        /// the `valign` edge — for "center", down from the centre.
+        public let vposition: String
+        /// `Halign` (`HAlign`): "left", "center" or "right".
+        public let halign: String
+        /// `Hposition` (`HPosition`), in percent of the picture width from
+        /// the `halign` edge.
+        public let hposition: String
         /// Whether the line kept a position of its own. When it did not, the
         /// exporter placed it from `cueVertical`, the cue's position (or the
         /// track's). Neither is written: they are here for the overlap
         /// check, which has to tell lines the exporter left at one height
         /// from lines someone put there.
-        let ownsPosition: Bool
-        let cueVertical: VerticalPosition
+        public let ownsPosition: Bool
+        public let cueVertical: VerticalPosition
+
+        /// `vposition` as a number. Two lines are at one height when their
+        /// `valign` and this are equal: the text can differ where the
+        /// height does not ("-0.0" and "0.0").
+        public var vpositionValue: Double { Double(vposition) ?? 0 }
+        /// `hposition` as a number.
+        public var hpositionValue: Double { Double(hposition) ?? 0 }
+    }
+
+    /// The lines of `sub` as an export of `track` with `options` writes
+    /// them in `dialect`, in the order they are written. `options` is what
+    /// the export will be given (`nil`: none set); the track is the one the
+    /// cue is in, for its default position and the spacing of its stacks.
+    public static func lines(of sub: Subtitle, in track: Track, options: ExportOptions? = nil,
+                             dialect: Dialect) -> [Line] {
+        lines(of: sub, in: track, settings: Settings(track: track, options: options), dialect: dialect)
     }
 
     /// The lines of `sub` in the order they are written, each with the
-    /// attributes the exporter of `dialect` gives it.
-    static func lines(of sub: Subtitle, in track: Track, settings: Settings, dialect: Dialect) -> [Line] {
+    /// attributes the exporter of `dialect` gives it. The function both
+    /// exporters call for every cue; make `settings` once per track.
+    public static func lines(of sub: Subtitle, in track: Track, settings: Settings, dialect: Dialect) -> [Line] {
         let baseVPosition = settings.baseVPosition
         let lineHeight = settings.lineHeight
         let placeFromSettings = settings.placeFromSettings
