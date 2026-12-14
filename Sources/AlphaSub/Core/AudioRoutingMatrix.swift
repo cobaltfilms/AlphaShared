@@ -172,13 +172,17 @@ public struct AudioRoutingMatrix: Equatable, Sendable {
     /// connection — `heardSources` tells a caller which solos will be heard.
     ///
     /// `auditioningUnrouted` changes that last rule, for a listener's own
-    /// speakers: a soloed source this routing sends nowhere is then heard at
-    /// unity on outputs 1 and 2 (output 1 alone on a one-output matrix), and
-    /// those two are unmuted, as a desk's solo bus would let the operator hear
-    /// a channel the programme does not carry (an LFE or a hearing-impaired
-    /// track on a stereo monitor). Off by default: a routing that leaves for a
-    /// projection chain (SDI) must stay what was chosen. `auditionedSources`
-    /// names the sources this would add.
+    /// speakers: a soloed source this routing sends nowhere is then heard on
+    /// outputs 1 and 2 at −3 dB each — the law a fold gives a centre channel,
+    /// so an audition is never louder than the routed sound — or on output 1
+    /// alone, at unity, on a one-output matrix. A desk's solo bus does the
+    /// same for a channel the programme does not carry (an LFE or a
+    /// hearing-impaired track on a stereo monitor). The routing's mutes are
+    /// kept: an audition never unmutes an output, so with outputs 1–2 muted it
+    /// is silent (`auditionOutputs` is then empty), and no soloed crosspoint
+    /// is put back on an output the routing muted. Off by default: a routing
+    /// that leaves for a projection chain (SDI) must stay what was chosen.
+    /// `auditionedSources` names the sources this would add.
     public func soloing(_ soloed: Set<Int>, auditioningUnrouted: Bool = false) -> AudioRoutingMatrix {
         guard !soloed.isEmpty else { return self }
         let auditioned = auditioningUnrouted ? auditionedSources(soloing: soloed) : []
@@ -189,15 +193,23 @@ public struct AudioRoutingMatrix: Equatable, Sendable {
             }
         }
         if !auditioned.isEmpty {
-            let pair = Array(0..<min(2, outputs))
+            let gain: Float = outputs == 1 ? 1 : Self.auditionGain
             for source in auditioned {
-                for output in pair { result.gains[output * sources + source] = 1 }
+                for output in auditionOutputs { result.gains[output * sources + source] = gain }
             }
-            // Assigning `mutedOutputs` compiles; the gains above are in it.
-            result.mutedOutputs.subtract(pair)
         }
         result.compile()
         return result
+    }
+
+    /// −3 dB: an auditioned channel on each of outputs 1 and 2.
+    public static let auditionGain = Float(pow(10, -3.0 / 20))
+
+    /// Where `soloing(_:auditioningUnrouted: true)` puts an unrouted solo:
+    /// outputs 1 and 2 (1 alone on a one-output matrix), less any the
+    /// routing mutes. Empty: an audition would be silent.
+    public var auditionOutputs: [Int] {
+        (0..<min(2, outputs)).filter { !mutedOutputs.contains($0) }
     }
 
     /// The soloed sources, within this matrix, that it sends to no unmuted

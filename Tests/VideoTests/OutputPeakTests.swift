@@ -116,8 +116,8 @@ final class OutputPeakTests: XCTestCase {
         XCTAssertEqual(output.currentMatrix.heardSources, [3])
         _ = render(output, frames: 512, width: 2)
         XCTAssertTrue(output.takeOutputPeaks(into: &taken))
-        XCTAssertEqual(taken[0], 0.9 * trim, accuracy: 0.001, "the auditioned LFE, on both sides")
-        XCTAssertEqual(taken[1], 0.9 * trim, accuracy: 0.001)
+        XCTAssertEqual(taken[0], 0.9 * c * trim, accuracy: 0.001, "the auditioned LFE, −3 dB on both sides, trimmed")
+        XCTAssertEqual(taken[1], 0.9 * c * trim, accuracy: 0.001)
 
         // Muted: the unit is handed silence, and the meters say nothing was played.
         output.isMuted = true
