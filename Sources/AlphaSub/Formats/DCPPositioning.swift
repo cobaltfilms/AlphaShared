@@ -209,15 +209,26 @@ enum DCPTextTree {
         return recorded == inEffect ? nil : inEffect
     }
 
-    /// Note on every line anchor the alignment its cue has now that the
-    /// import is complete, so `Track.dcpFileAnchors(for:)` can tell a cue
-    /// re-aligned since. Called last by both importers.
-    static func sealAnchors(of track: inout Track) {
-        for s in track.subtitles.indices {
-            let alignment = track.effectivePosition(for: track.subtitles[s]).alignment
-            for b in track.subtitles[s].textBlocks.indices {
-                track.subtitles[s].textBlocks[b].dcpAnchor?.alignment = alignment
+    /// `AspectAdjust` in effect on a `<Text>`: that of the nearest `<Font>`
+    /// that encloses it and states one. `nil` when none does or it is not a
+    /// number. (The importers do not keep the document's `AspectAdjust` in
+    /// the track — an export writes its own — so the file check reads it
+    /// from here.) One *inside* the `<Text>`, around some words, is not read.
+    static func aspectAdjust(of text: XMLElement) -> Double? {
+        var node = text.parent
+        while let element = node as? XMLElement {
+            if localName(element.name) == "Font",
+               let raw = element.attribute(forName: "AspectAdjust")?.stringValue {
+                return Double(raw.trimmingCharacters(in: .whitespacesAndNewlines))
             }
+            node = element.parent
         }
+        return nil
+    }
+
+    /// Seal every line anchor to its line now that the import is complete
+    /// (`Track.sealDCPAnchors()`). Called last by both importers.
+    static func sealAnchors(of track: inout Track) {
+        track.sealDCPAnchors()
     }
 }

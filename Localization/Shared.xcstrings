@@ -36965,6 +36965,126 @@
         }
       }
     },
+    "Lines written at the same height": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lignes écrites à la même hauteur"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeilen auf derselben Höhe geschrieben"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Regels op dezelfde hoogte geschreven"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Líneas escritas a la misma altura"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linhas escritas na mesma altura"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Righe scritte alla stessa altezza"
+          }
+        }
+      }
+    },
+    "Subtitles of several lines that this export writes with all their lines at the same height, one over the other: %@. First: subtitle %@ (%@). The preview shows them stacked, the file will not be: the export does not stack the lines of a subtitle at the default bottom position when it has three lines or more, nor of one placed by row or line shift.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sous-titres de plusieurs lignes que cet export écrit avec toutes leurs lignes à la même hauteur, l'une sur l'autre : %1$@. Premier : sous-titre %2$@ (%3$@). L'aperçu les montre empilées, le fichier ne le sera pas : l'export n'empile pas les lignes d'un sous-titre à la position basse par défaut quand il a trois lignes ou plus, ni celles d'un sous-titre placé par rangée ou par décalage de ligne."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mehrzeilige Untertitel, die dieser Export mit allen Zeilen auf derselben Höhe schreibt, eine über der anderen: %1$@. Erster: Untertitel %2$@ (%3$@). Die Vorschau zeigt sie gestapelt, die Datei wird es nicht sein: Der Export stapelt die Zeilen eines Untertitels an der Standardposition unten nicht, wenn er drei oder mehr Zeilen hat, und auch nicht die eines nach Zeile oder Zeilenversatz platzierten Untertitels."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ondertitels van meerdere regels die deze export met alle regels op dezelfde hoogte schrijft, over elkaar heen: %1$@. Eerste: ondertitel %2$@ (%3$@). De voorvertoning toont ze gestapeld, het bestand zal dat niet zijn: de export stapelt de regels niet van een ondertitel op de standaardpositie onderaan wanneer die drie of meer regels heeft, en ook niet van een ondertitel die per rij of regelverschuiving is geplaatst."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtítulos de varias líneas que esta exportación escribe con todas sus líneas a la misma altura, una sobre otra: %1$@. Primero: subtítulo %2$@ (%3$@). La vista previa las muestra apiladas, el archivo no lo estará: la exportación no apila las líneas de un subtítulo en la posición inferior predeterminada cuando tiene tres líneas o más, ni las de uno colocado por fila o por desplazamiento de línea."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Legendas de várias linhas que esta exportação escreve com todas as linhas na mesma altura, uma sobre a outra: %1$@. Primeira: legenda %2$@ (%3$@). A pré-visualização as mostra empilhadas, o arquivo não ficará assim: a exportação não empilha as linhas de uma legenda na posição inferior padrão quando ela tem três linhas ou mais, nem as de uma legenda posicionada por linha de teletexto ou por deslocamento de linha."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sottotitoli di più righe che questa esportazione scrive con tutte le righe alla stessa altezza, una sopra l’altra: %1$@. Primo: sottotitolo %2$@ (%3$@). L’anteprima le mostra impilate, il file non lo sarà: l’esportazione non impila le righe di un sottotitolo nella posizione inferiore predefinita quando ha tre o più righe, né quelle di un sottotitolo posizionato per riga di teletext o per spostamento di riga."
+          }
+        }
+      }
+    },
+    "Give the track a vertical position in percent (DCP Subtitle Settings), or export with the layout taken from the export settings, which places every subtitle: both stack the lines.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Donnez à la piste une position verticale en pourcentage (réglages des sous-titres DCP), ou exportez avec la mise en page prise des réglages de l'export, qui place tous les sous-titres : les deux empilent les lignes."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geben Sie der Spur eine vertikale Position in Prozent (DCP-Untertiteleinstellungen) oder exportieren Sie mit dem Layout aus den Exporteinstellungen, das jeden Untertitel platziert: Beides stapelt die Zeilen."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geef het spoor een verticale positie in procenten (DCP-ondertitelinstellingen), of exporteer met de opmaak uit de exportinstellingen, die elke ondertitel plaatst: beide stapelen de regels."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dé a la pista una posición vertical en porcentaje (ajustes de subtítulos DCP), o exporte con la disposición tomada de los ajustes de exportación, que coloca todos los subtítulos: ambas apilan las líneas."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dê à faixa uma posição vertical em porcentagem (ajustes de legendas DCP), ou exporte com o layout tomado dos ajustes de exportação, que posiciona todas as legendas: ambos empilham as linhas."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dai alla traccia una posizione verticale in percentuale (impostazioni dei sottotitoli DCP), oppure esporta con il layout preso dalle impostazioni di esportazione, che posiziona tutti i sottotitoli: entrambi impilano le righe."
+          }
+        }
+      }
+    },
     "Move one of them, or retime them so they are not on screen together. Text over text can be deliberate, a forced translation over dialogue for instance: check it on the picture.": {
       "localizations": {
         "fr": {

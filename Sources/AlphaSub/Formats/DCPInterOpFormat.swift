@@ -119,6 +119,7 @@ public struct DCPInterOpImporter: FormatImporter {
                     hposition: textElem.attribute(forName: "HPosition")?.stringValue.flatMap(Double.init),
                     vertical: block.verticalPosition, horizontal: block.horizontalPosition,
                     fontSize: DCPTextTree.nestedFontSize(of: textElem, documentSize: metadata["dcp_font_size"]),
+                    aspect: DCPTextTree.aspectAdjust(of: textElem),
                     baseText: DCPTextRuns.textWithoutRubyAnnotations(in: textElem))
                 textBlocks.append(block)
             }

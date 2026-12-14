@@ -215,6 +215,10 @@ public enum ConformanceValidator {
                                                 pictureSize: pictureSize) {
             issues.append(overlap)
         }
+        if let unstacked = onScreenUnstackedIssue(track: track, formatID: formatID, options: options,
+                                                  pictureSize: pictureSize) {
+            issues.append(unstacked)
+        }
         // Track-vs-video mismatch is a whole-document warning that applies to
         // every format; surface it after the format allow-list error so the
         // blocker (if any) stays on top.
@@ -261,10 +265,25 @@ public enum ConformanceValidator {
         return SubtitleOverlapCheck.summaryIssue(report, in: track)
     }
 
+    /// The cues of several lines this export writes at one height, as one
+    /// finding (`SubtitleOverlapCheck.unstackedIssue`); the same remembered
+    /// run as the summary above.
+    private static func onScreenUnstackedIssue(track: Track, formatID: FormatID,
+                                               options: ExportOptions?,
+                                               pictureSize: CGSize?) -> ConformanceIssue? {
+        guard formatID == .dcp_smpte || formatID == .dcp_interop else { return nil }
+        let report = SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
+                                                      pictureSize: pictureSize)
+        return SubtitleOverlapCheck.unstackedIssue(report, in: track)
+    }
+
     /// Subtitles drawn over each other in a DCP subtitle file **as it is** —
     /// a package being checked, an imported track nothing has edited: each
     /// line where the file itself puts it (`SubtitleOverlapCheck.checkFile`),
-    /// one finding per cue. Not for a track about to be exported: the
+    /// one finding per cue. Only cues that are still what the file said are
+    /// judged; any other — and every cue of a track that is not a DCP
+    /// import — is left out, so an edited or foreign track gives nothing
+    /// rather than a guess. Not for a track about to be exported: the
     /// exporters write every position again, and `validate` /
     /// `validatePerCue` judge that. `pictureSize`: the CPL's picture, Flat
     /// when nil. `font`: the package's font, when the caller has it.

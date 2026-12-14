@@ -50,6 +50,13 @@ enum DCPWrittenPlacement {
         let vposition: String
         let halign: String
         let hposition: String
+        /// Whether the line kept a position of its own. When it did not, the
+        /// exporter placed it from `cueVertical`, the cue's position (or the
+        /// track's). Neither is written: they are here for the overlap
+        /// check, which has to tell lines the exporter left at one height
+        /// from lines someone put there.
+        let ownsPosition: Bool
+        let cueVertical: VerticalPosition
     }
 
     /// The lines of `sub` in the order they are written, each with the
@@ -110,7 +117,9 @@ enum DCPWrittenPlacement {
                         valign: valign(lineVertical),
                         vposition: vpos,
                         halign: placement.halign,
-                        hposition: String(format: "%.1f", placement.hposition))
+                        hposition: String(format: "%.1f", placement.hposition),
+                        ownsPosition: ownsLine,
+                        cueVertical: effective.vertical)
         }
     }
 

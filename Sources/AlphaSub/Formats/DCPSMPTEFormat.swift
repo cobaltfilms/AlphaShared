@@ -197,6 +197,7 @@ public struct DCPSMPTEImporter: FormatImporter {
                     halign: halignStr, hposition: hposVal,
                     vertical: blockVertical, horizontal: blockHorizontal,
                     fontSize: DCPTextTree.nestedFontSize(of: textElem, documentSize: metadata["dcp_font_size"]),
+                    aspect: DCPTextTree.aspectAdjust(of: textElem),
                     baseText: DCPTextRuns.textWithoutRubyAnnotations(in: textElem))
                 textBlocks.append(block)
             }

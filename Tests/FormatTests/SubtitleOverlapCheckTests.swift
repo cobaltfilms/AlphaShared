@@ -203,8 +203,10 @@ final class SubtitleOverlapCheckTests: XCTestCase {
         XCTAssertEqual(back.subtitles[0].textBlocks[0].dcpAnchor?.vposition, -3)
     }
 
-    /// The anchor is a record of the file: equality, and so undo and change
-    /// detection, do not see it.
+    /// The anchor is a record of the import that nothing changes, so
+    /// equality — and with it undo and change detection — leaves it out, and
+    /// loses nothing: two cues that are equal and carry the record are judged
+    /// alike by the file check.
     func testTheAnchorDoesNotChangeEquality() throws {
         let t = try smpte([(once.0, once.1, [text("center", -3)])])
         let block = t.subtitles[0].textBlocks[0]
@@ -212,6 +214,44 @@ final class SubtitleOverlapCheckTests: XCTestCase {
         var bare = block
         bare.dcpAnchor = nil
         XCTAssertEqual(block, bare)
+
+        // An edit and its opposite through the editor's own functions: equal
+        // to the original, the record still on it, judged as the original.
+        let onIt = try pair(text("top", 86, "Same row by top"), text("bottom", 8, "Same row by bottom"))
+        var edited = onIt
+        let on = InlineStyling.toggleStyle(.italic, in: 0..<4, of: onIt.subtitles[0].textBlocks)
+        edited.subtitles[0].textBlocks = on
+        XCTAssertNotEqual(edited.subtitles[0], onIt.subtitles[0])
+        XCTAssertEqual(inFile(edited), [], "an edited cue is not judged from its file")
+        edited.subtitles[0].textBlocks = InlineStyling.toggleStyle(.italic, in: 0..<4, of: on)
+        XCTAssertEqual(edited.subtitles[0], onIt.subtitles[0])
+        XCTAssertEqual(edited.subtitles[0].textBlocks.map(\.dcpAnchor), onIt.subtitles[0].textBlocks.map(\.dcpAnchor))
+        XCTAssertEqual(inFile(edited), inFile(onIt))
+        XCTAssertEqual(inFile(edited).count, 1)
+    }
+
+    /// The seal is spelled the same by every run and every version: a
+    /// project saved by one is still the file when another opens it. These
+    /// two were computed once and are kept as literals.
+    func testASealIsSpelledTheSameEveryTime() throws {
+        let anchor = DCPLineAnchor(valign: .bottom, vposition: 14, halign: .center, hposition: 0)
+        var first = TextBlock(segments: [TextSegment(text: "A line, ", style: []),
+                                         TextSegment(text: "partly italic", style: [.italic],
+                                                     color: TextColor(r: 255, g: 255, b: 0))],
+                              verticalPosition: .percentage(14), horizontalPosition: .centered)
+        first.dcpAnchor = anchor
+        var second = TextBlock(plainText: "Une ligne accentuée — ça")
+        second.dcpAnchor = anchor
+        let sub = Subtitle(id: try XCTUnwrap(UUID(uuidString: "5D2C7F8E-1A7B-4F0E-9C55-0A1B2C3D4E5F")),
+                           startTime: tc(24), endTime: tc(96), textBlocks: [first, second])
+        var t = Track(id: try XCTUnwrap(UUID(uuidString: "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D")),
+                      name: "Test", subtitles: [sub], formatOrigin: "dcp_smpte")
+        XCTAssertFalse(t.isAsImportedFromDCP, "an anchor without a seal describes nothing")
+        t.sealDCPAnchors()
+        XCTAssertTrue(t.isAsImportedFromDCP)
+        XCTAssertEqual(t.subtitles[0].textBlocks.map { $0.dcpAnchor?.seal }, ["2c5b150fef6fff0", "66dc992beb2d4145"])
+        let back = try JSONDecoder().decode(Track.self, from: JSONEncoder().encode(t))
+        XCTAssertTrue(back.isAsImportedFromDCP)
     }
 
     // MARK: - 2. Lines are placed by the exporter's own rule
@@ -264,29 +304,98 @@ final class SubtitleOverlapCheckTests: XCTestCase {
     }
 
     /// Stacks the exporters write well: silent. Stacks they write on one
-    /// Vposition (three lines hung from the safe-area bottom, line shifts,
-    /// teletext rows — faults of the exporters, pinned in
-    /// `DCPExportGoldenTests`): reported, because that is what the file will
-    /// hold.
-    func testAStackIsJudgedAsItIsWritten() {
+    /// Vposition because they do not stack them (three lines hung from the
+    /// safe-area bottom, line shifts, teletext rows — a fault of the
+    /// exporters, pinned in `DCPExportGoldenTests`): not collisions to move
+    /// or retime, but counted, and said once for the track.
+    func testLinesTheExporterLeavesAtOneHeightAreCountedNotReportedPerCue() throws {
+        func export(_ subs: [Subtitle], as format: FormatID = .dcp_smpte,
+                    options: ExportOptions? = nil, default vertical: VerticalPosition? = nil) -> Check.Report {
+            var t = track(subs)
+            if let vertical { t.defaultVerticalPosition = vertical }
+            var options = options ?? ExportOptions()
+            options.fontSize = 42
+            var layout = Check.Layout.export(track: t, options: options)
+            layout.font = helvetica
+            return Check.checkExport(of: t, formatID: format, options: options, layout: layout)
+        }
         for good in [cue("First line\nSecond line", 0, 48),
                      placed("One\nTwo\nThree", 0, 48, vertical: .percentage(8)),
                      placed("One\nTwo\nThree", 0, 48, vertical: .top),
                      placed("One\nTwo\nThree", 0, 48, vertical: .center)] {
-            XCTAssertEqual(written([good]), [], "\(good.verticalPosition), \(good.textBlocks.count) lines")
-            XCTAssertEqual(written(track([good]), as: .dcp_interop), [])
+            for format in [FormatID.dcp_smpte, .dcp_interop] {
+                let report = export([good], as: format)
+                XCTAssertEqual(report.collisions, [], "\(good.verticalPosition), \(good.textBlocks.count) lines")
+                XCTAssertEqual(report.unstackedCues, [])
+            }
         }
-        for onOneRow in [cue("One\nTwo\nThree", 0, 48),
-                         placed("First line\nSecond line", 0, 48, vertical: .lineShift(2)),
-                         placed("First line\nSecond line", 0, 48, vertical: .row(5))] {
-            let hits = written([onOneRow])
-            XCTAssertEqual(hits.count, 1, "\(onOneRow.verticalPosition)")
-            XCTAssertEqual(hits.first?.isWithinOneCue, true)
+        // (cue, written unstacked by ST 428-7, by InterOp)
+        let cases: [(Subtitle, Bool, Bool)] = [
+            (cue("One\nTwo\nThree", 0, 48), true, true),
+            (cue("One\nTwo\nThree\nFour", 0, 48), true, true),
+            (placed("First line\nSecond line", 0, 48, vertical: .lineShift(2)), true, false),
+            (placed("First line\nSecond line", 0, 48, vertical: .row(5)), true, false),
+            (placed("One\nTwo\nThree", 0, 48, vertical: .row(5)), true, true)]
+        for (sub, smpte, interop) in cases {
+            for (format, unstacked) in [(FormatID.dcp_smpte, smpte), (.dcp_interop, interop)] {
+                let report = export([sub], as: format)
+                XCTAssertEqual(report.collisions, [], "\(sub.verticalPosition) \(format)")
+                XCTAssertEqual(report.unstackedCues, unstacked ? [0] : [], "\(sub.verticalPosition) \(format)")
+            }
         }
-        // A cue shifted two lines and one at the default are both written at
-        // the base position.
+        // What avoids it today: a percentage as the track's position, or
+        // the layout taken from the export settings.
+        let three = [cue("One\nTwo\nThree", 0, 48)]
+        XCTAssertEqual(export(three, default: .percentage(8)).unstackedCues, [])
+        XCTAssertEqual(export(three, default: .percentage(8)).collisions, [])
+        var settings = ExportOptions()
+        settings.extra[DCPPositionSource.optionKey] = DCPPositionSource.settings.rawValue
+        XCTAssertEqual(export(three, options: settings).unstackedCues, [])
+        XCTAssertEqual(export(three, options: settings).collisions, [])
+        XCTAssertEqual(export([placed("One\nTwo", 0, 48, vertical: .row(5))], options: settings).unstackedCues, [])
+
+        // Lines someone put at one height are a collision as before; so are
+        // lines stacked from a percentage too close to each other.
+        XCTAssertEqual(export([perLine([("First line", 8), ("Second line", 8)], 0, 48)]).unstackedCues, [])
+        XCTAssertEqual(export([perLine([("First line", 8), ("Second line", 8)], 0, 48)]).collisions.count, 1)
+        var tight = ExportOptions()
+        tight.lineHeight = 3
+        let stacked = export([placed("First line\nSecond line", 0, 48, vertical: .percentage(8))], options: tight)
+        XCTAssertEqual(stacked.unstackedCues, [])
+        XCTAssertEqual(stacked.collisions.count, 1)
+
+        // Between two cues the wording and the list are unchanged: a cue
+        // shifted two lines and one at the default are both written at the
+        // base position; and an unstacked cue still collides with another.
         let shifted = [placed("Shifted", 0, 60, vertical: .lineShift(2)), cue("Default", 48, 96)]
-        XCTAssertEqual(written(shifted).count, 1)
+        XCTAssertEqual(export(shifted).collisions.count, 1)
+        let both = export([cue("One\nTwo\nThree", 0, 60), cue("Default", 48, 96)])
+        XCTAssertEqual(both.unstackedCues, [0])
+        XCTAssertEqual(both.collisions.map { [$0.firstIndex, $0.secondIndex] }, [[0, 1]])
+
+        // One finding for the track, not one per cue: 300 such cues back to
+        // back, past the 200 the per-cue list stops at.
+        let many = (0..<300).map { cue("One\nTwo\nThree", Int64($0) * 50, Int64($0) * 50 + 48) }
+        let report = export(many)
+        XCTAssertEqual(report.unstackedCues.count, 300)
+        XCTAssertFalse(report.isCut)
+        for format in [FormatID.dcp_smpte, .dcp_interop] {
+            for issues in [ConformanceValidator.validatePerCue([track(many)], formatID: format),
+                           ConformanceValidator.validate([track(many)], formatID: format)] {
+                let found = issues.filter { $0.kind == .overlapOnScreen }
+                XCTAssertEqual(found.count, 1)
+                let issue = try XCTUnwrap(found.first)
+                XCTAssertEqual(issue.title, "Lines written at the same height")
+                XCTAssertEqual(issue.cueNumbers, Array(1...300))
+                XCTAssertTrue(issue.detail.contains(": 300. First: subtitle 1 (00:00:00:00)"), issue.detail)
+                XCTAssertTrue(issue.fix.contains("vertical position in percent"), issue.fix)
+                XCTAssertFalse(issue.detail.contains("drawn over each other"), issue.detail)
+            }
+        }
+        // With a collision between two cues as well: each finding once.
+        let mixed = ConformanceValidator.validatePerCue([track(many + [cue("Over the last", 14_960, 15_000)])],
+                                                        formatID: .dcp_smpte).filter { $0.kind == .overlapOnScreen }
+        XCTAssertEqual(mixed.map(\.title).sorted(), ["Lines written at the same height", "Subtitles overlap on screen"])
     }
 
     /// "From these settings" writes every cue at the dialog's position: two
@@ -377,72 +486,148 @@ final class SubtitleOverlapCheckTests: XCTestCase {
         XCTAssertEqual(inFile(try pair(text("center", 42), text("bottom", 8))).count, 1)
     }
 
-    /// An untouched import is the file; one edit and the cue is not, as a
-    /// whole — never half from its file and half from the edit.
-    func testAnEditInvalidatesTheAnchorsOfTheWholeCue() throws {
+    /// An untouched import is the file; one change of any kind and the cue
+    /// is not, as a whole — never half from its file and half from the edit.
+    /// Nothing has to drop the anchors for that: they are sealed to the cue
+    /// as imported, and taking the change back makes them good again.
+    func testAnyChangeVoidsTheAnchorsOfTheWholeCue() throws {
         let t = try smpte([(once.0, once.1, [text("center", -3, "First line"), text("center", 3, "Second line")]),
                            ("00:00:05:00", "00:00:08:00", [text("bottom", 8, "Another cue")])])
         XCTAssertTrue(t.isAsImportedFromDCP)
+        XCTAssertTrue(t.isOfDCPOrigin)
         XCTAssertEqual(Check.checkFile(t).cuesWithoutFileAnchors, 0)
         let original = t.subtitles[0]
         let exportBefore = written(t)
 
-        // Italic on, then off again: the cue reads the same as the original,
-        // and every line of it has lost its anchor, not only the one touched.
-        var italic = t
-        let on = InlineStyling.toggleStyle(.italic, in: 0..<5, of: original.textBlocks)
-        italic.subtitles[0].textBlocks = InlineStyling.toggleStyle(.italic, in: 0..<5, of: on)
-        XCTAssertEqual(italic.subtitles[0], original)
-        XCTAssertEqual(italic.subtitles[0].textBlocks.map { $0.dcpAnchor == nil }, [true, true])
-        XCTAssertNil(italic.dcpFileAnchors(for: italic.subtitles[0]))
-        XCTAssertNotNil(italic.dcpFileAnchors(for: italic.subtitles[1]), "the other cue is untouched")
-        XCTAssertFalse(italic.isAsImportedFromDCP)
-        XCTAssertEqual(Check.checkFile(italic).cuesWithoutFileAnchors, 1)
-        // What the export writes never depended on them.
-        XCTAssertEqual(written(italic), exportBefore)
+        func changed(_ what: String, _ change: (inout Track) -> Void,
+                     file: StaticString = #filePath, line: UInt = #line) {
+            var edited = t
+            change(&edited)
+            XCTAssertNil(edited.dcpFileAnchors(for: edited.subtitles[0]), what, file: file, line: line)
+            XCTAssertNotNil(edited.dcpFileAnchors(for: edited.subtitles[1]), "the other cue is untouched",
+                            file: file, line: line)
+            XCTAssertFalse(edited.isAsImportedFromDCP, what, file: file, line: line)
+            XCTAssertEqual(Check.checkFile(edited).cuesWithoutFileAnchors, 1, what, file: file, line: line)
+        }
+        // Through the editor's functions.
+        changed("italic") { $0.subtitles[0].textBlocks = InlineStyling.toggleStyle(.italic, in: 0..<5, of: original.textBlocks) }
+        changed("typing") { $0.subtitles[0].textBlocks = InlineStyling.applyPlainText("First line\nSecond line!", to: original.textBlocks) }
+        changed("rewrapped") { $0.subtitles[0].textBlocks = InlineStyling.applyRewrittenText("First line\nSecond\nline", to: original.textBlocks, lineSpacing: 6) }
+        // In place, by any code at all: the anchor is still on the line and
+        // says nothing.
+        changed("text in place") { $0.subtitles[0].textBlocks[1].segments[0].text = "Second line?" }
+        changed("style in place") { $0.subtitles[0].textBlocks[0].segments[0].style = [.bold] }
+        changed("colour in place") { $0.subtitles[0].textBlocks[0].segments[0].color = TextColor(r: 255, g: 255, b: 0) }
+        changed("a line moved") { $0.subtitles[0].textBlocks[1].verticalPosition = .percentage(30) }
+        changed("a line moved sideways") { $0.subtitles[0].textBlocks[1].horizontalPosition = .percentage(30) }
+        changed("re-aligned") { $0.subtitles[0].alignment = .right; $0.subtitles[0].useCustomPosition = true }
+        changed("a line added") { $0.subtitles[0].textBlocks.append(TextBlock(plainText: "Third line")) }
+        changed("a line removed") { $0.subtitles[0].textBlocks.removeLast() }
+        changed("lines swapped") { $0.subtitles[0].textBlocks.swapAt(0, 1) }
+        changed("in moved") { $0.subtitles[0].startTime = self.tc(30) }
+        changed("out moved") { $0.subtitles[0].endTime = self.tc(90) }
+        changed("another cue's identity") { $0.subtitles[0].id = UUID() }
 
-        // Typing in one line.
-        var typed = t
-        typed.subtitles[0].textBlocks = InlineStyling.applyPlainText("First line\nSecond line!",
-                                                                     to: original.textBlocks)
-        XCTAssertEqual(typed.subtitles[0].textBlocks.map { $0.dcpAnchor == nil }, [true, true])
+        // What a player draws nothing from does not void them.
+        var tagged = t
+        tagged.subtitles[0].textBlocks[0].language = "fr"
+        tagged.subtitles[0].isForced = true
+        XCTAssertTrue(tagged.isAsImportedFromDCP)
 
-        // A line moved by hand, its anchor left behind: the first line still
-        // matches its anchor, and the cue is still not read from the file.
-        var moved = t
-        moved.subtitles[0].textBlocks[1].verticalPosition = .percentage(30)
-        XCTAssertNotNil(moved.subtitles[0].textBlocks[0].dcpAnchor)
-        XCTAssertNil(moved.dcpFileAnchors(for: moved.subtitles[0]))
-
-        // The cue re-aligned: the exporters write Halign from it.
-        var aligned = t
-        aligned.subtitles[0].alignment = .right
-        aligned.subtitles[0].useCustomPosition = true
-        XCTAssertNil(aligned.dcpFileAnchors(for: aligned.subtitles[0]))
-
-        // A line added by hand.
-        var added = t
-        added.subtitles[0].textBlocks.append(TextBlock(plainText: "Third line"))
-        XCTAssertNil(added.dcpFileAnchors(for: added.subtitles[0]))
-
-        // A partly placed cue made whole again by the editor: no line keeps
-        // an anchor.
-        let restacked = InlineStyling.applyRewrittenText("First line\nSecond\nline", to: original.textBlocks,
-                                                         lineSpacing: 6)
-        XCTAssertEqual(restacked.map { $0.dcpAnchor == nil }, [true, true, true])
+        // Taken back, the cue is the file again; the export never depended
+        // on any of it.
+        var back = t
+        back.subtitles[0].textBlocks[1].segments[0].text = "Second line?"
+        XCTAssertEqual(written(back), exportBefore)
+        back.subtitles[0].textBlocks[1].segments[0].text = "Second line"
+        XCTAssertTrue(back.isAsImportedFromDCP)
     }
 
-    /// A cue edited since import is placed, whole, where the exporter would
-    /// write it — also when the file is the question.
-    func testAnEditedCueIsJudgedAsWrittenEvenWhenTheFileIsAsked() throws {
-        // Top 92 / bottom 8: clear in the file, written 8 / 8.
+    /// Anchors do not travel: a cue copied into another track is not that
+    /// track's file, and a track that did not come from a DCP is never "as
+    /// imported", whatever its cues carry.
+    func testAnchorsDoNotTravelToAnotherTrack() throws {
+        let source = try smpte([(once.0, once.1, [text("bottom", 8, "First"), text("bottom", 8, "Second")])])
+        XCTAssertEqual(inFile(source).count, 1)
+
+        // Pasted whole into a track typed by hand, and into one from an SRT.
+        for origin in [nil, "srt"] as [String?] {
+            let pasted = Track(id: source.id, name: "Other", subtitles: source.subtitles, formatOrigin: origin)
+            XCTAssertNotNil(pasted.subtitles[0].textBlocks[0].dcpAnchor)
+            XCTAssertFalse(pasted.isAsImportedFromDCP)
+            XCTAssertNil(pasted.dcpFileAnchors(for: pasted.subtitles[0]))
+            XCTAssertEqual(inFile(pasted), [])
+        }
+        // Into another DCP import: still not that file's cue.
+        var other = try smpte([("00:00:10:00", "00:00:12:00", [text("bottom", 8, "Its own cue")])])
+        other.subtitles.append(source.subtitles[0])
+        XCTAssertNotNil(other.dcpFileAnchors(for: other.subtitles[0]))
+        XCTAssertNil(other.dcpFileAnchors(for: other.subtitles[1]))
+        XCTAssertFalse(other.isAsImportedFromDCP)
+        XCTAssertEqual(inFile(other), [])
+        XCTAssertEqual(Check.checkFile(other).cuesWithoutFileAnchors, 1)
+        // Duplicated inside its own track under a new identity.
+        var twice = source
+        var copy = source.subtitles[0]
+        copy.id = UUID()
+        twice.subtitles.append(copy)
+        XCTAssertNil(twice.dcpFileAnchors(for: twice.subtitles[1]))
+    }
+
+    /// A ruby line edited in place: the base text remembered from the file
+    /// is not measured for the new words — the cue is no longer judged from
+    /// the file at all.
+    func testAStaleBaseTextIsNeverMeasured() throws {
+        let ruby = "<Text Valign=\"bottom\" Vposition=\"8\" Halign=\"left\" Hposition=\"10\">"
+            + "<Ruby><Rb>Base text</Rb><Rt>annotation over it</Rt></Ruby></Text>"
+        var t = try smpte([(once.0, once.1, [ruby, text("bottom", 8, "Right", halign: "right", h: 10)])])
+        XCTAssertEqual(t.subtitles[0].textBlocks[0].dcpAnchor?.baseText, "Base text")
+        XCTAssertEqual(inFile(t), [])
+        // Typed over with a line that reaches the other speaker.
+        t.subtitles[0].textBlocks[0].segments = [TextSegment(text: String(repeating: "A much longer line ", count: 4))]
+        XCTAssertEqual(t.subtitles[0].textBlocks[0].dcpAnchor?.baseText, "Base text", "the record is not rewritten")
+        let report = Check.checkFile(t, layout: .file(track: t, font: helvetica))
+        XCTAssertEqual(report.collisions, [])
+        XCTAssertEqual(report.cuesWithoutFileAnchors, 1)
+    }
+
+    /// The file judgement is about the file: a cue that is not what a file
+    /// said is left out — silence, never a guess at where an export would
+    /// put it. A track that was never a DCP gives nothing at all.
+    func testTheFileJudgementSaysNothingWithoutAnchors() throws {
+        // Three cues on one spot at one time, typed or from an SRT: the
+        // export judgement reports them, the file judgement has no file.
+        let subs = [cue("First line", 0, 96), cue("Second line", 24, 96), cue("One\nTwo\nThree", 48, 96)]
+        for origin in [nil, "srt", "stl"] as [String?] {
+            let typed = Track(name: "Typed", subtitles: subs, formatOrigin: origin)
+            XCTAssertFalse(written(typed).isEmpty)
+            let report = Check.checkFile(typed, layout: .file(track: typed, font: helvetica))
+            XCTAssertEqual(report.collisions, [])
+            XCTAssertEqual(report.unstackedCues, [])
+            XCTAssertEqual(report.cuesWithoutFileAnchors, 3)
+            XCTAssertEqual(ConformanceValidator.onScreenOverlaps(inFile: typed), [])
+        }
+
+        // Top 92 / bottom 8: clear in the file, written 8 / 8 by an export.
+        // Italic toggled on: the cue is not the file's any more and nothing
+        // is said — it is not re-judged as an export with default options.
         var t = try pair(text("top", 92, "Same row by top"), text("bottom", 8, "Same row by bottom"))
         XCTAssertEqual(inFile(t), [])
-        let on = InlineStyling.toggleStyle(.italic, in: 0..<4, of: t.subtitles[0].textBlocks)
-        t.subtitles[0].textBlocks = InlineStyling.toggleStyle(.italic, in: 0..<4, of: on)
+        XCTAssertEqual(written(t).count, 1)
+        t.subtitles[0].textBlocks = InlineStyling.toggleStyle(.italic, in: 0..<4, of: t.subtitles[0].textBlocks)
         let report = Check.checkFile(t, layout: .file(track: t, font: helvetica))
-        XCTAssertEqual(report.collisions.count, 1)
+        XCTAssertEqual(report.collisions, [])
         XCTAssertEqual(report.cuesWithoutFileAnchors, 1)
+        XCTAssertEqual(ConformanceValidator.onScreenOverlaps(inFile: t), [])
+
+        // An edited cue is not compared with the file's cues either, and
+        // does not hide what the file's own cues do to each other.
+        var mixed = try smpte([("00:00:01:00", "00:00:04:00", [text("bottom", 8, "First")]),
+                               ("00:00:02:00", "00:00:05:00", [text("bottom", 8, "Second")]),
+                               ("00:00:03:00", "00:00:06:00", [text("bottom", 8, "Third")])])
+        XCTAssertEqual(inFile(mixed).count, 3)
+        mixed.subtitles[1].textBlocks[0].segments[0].text = "Second, edited"
+        XCTAssertEqual(inFile(mixed).map { [$0.firstIndex, $0.secondIndex] }, [[0, 2]])
     }
 
     // MARK: - 4. The rule, in numbers
@@ -451,8 +636,9 @@ final class SubtitleOverlapCheckTests: XCTestCase {
     /// the check does not tell apart). Helvetica's capitals are 0.72 em.
     func testTheVerticalThresholdIsTheCapHeight() {
         let t = track([])
-        let question = Check.Question(judgement: .export, dialect: .smpte,
-                                      settings: .init(track: t, options: ExportOptions()),
+        let question = Check.Question(judgement: .export,
+                                      written: .init(dialect: .smpte,
+                                                     settings: .init(track: t, options: ExportOptions())),
                                       layout: Check.Layout(fontPoints: 42, font: helvetica))
         let face = Measurer(question: question).face(points: 42)
         XCTAssertEqual(face.capHeight / face.em, 0.72, accuracy: 0.01)
@@ -501,8 +687,9 @@ final class SubtitleOverlapCheckTests: XCTestCase {
         let first = placed("First line", 0, 48, vertical: .percentage(8),
                            horizontal: .percentage(10), alignment: .left)
         let t = track([first])
-        let question = Check.Question(judgement: .export, dialect: .smpte,
-                                      settings: .init(track: t, options: ExportOptions()),
+        let question = Check.Question(judgement: .export,
+                                      written: .init(dialect: .smpte,
+                                                     settings: .init(track: t, options: ExportOptions())),
                                       layout: Check.Layout(fontPoints: 42, font: helvetica))
         let m = Measurer(question: question)
         let row = try XCTUnwrap(m.rows(for: first, in: t).first)
@@ -602,8 +789,9 @@ final class SubtitleOverlapCheckTests: XCTestCase {
     func testTheRememberedRunKnowsAFontByItsContent() throws {
         let t = track([cue("First line", 0, 48)])
         func key(_ data: Data) -> Check.Key {
-            Check.Key(Check.Question(judgement: .export, dialect: .smpte,
-                                     settings: .init(track: t, options: ExportOptions()),
+            Check.Key(Check.Question(judgement: .export,
+                                     written: .init(dialect: .smpte,
+                                                    settings: .init(track: t, options: ExportOptions())),
                                      layout: Check.Layout(font: .data(data))), t)
         }
         // Equal length, equal first kilobyte, one byte apart at the end.
@@ -630,6 +818,83 @@ final class SubtitleOverlapCheckTests: XCTestCase {
         XCTAssertEqual(written(pair, font: .data(wide)).count, 1)
         XCTAssertEqual(written(pair, font: .data(narrow)), [])
         XCTAssertEqual(written(pair, font: .data(wide)).count, 1)
+    }
+
+    /// The remembered run knows a line by its runs: the same words with the
+    /// bold run somewhere else are another line, measured again.
+    func testTheRememberedRunKnowsWhereAStyleIs() throws {
+        func line(boldFirst: Bool) -> TextBlock {
+            TextBlock(segments: [TextSegment(text: "WWWWWWWWWWWW", style: boldFirst ? [.bold] : []),
+                                 TextSegment(text: "iiiiiiiiiiii", style: boldFirst ? [] : [.bold])],
+                      verticalPosition: .percentage(8), horizontalPosition: .centered)
+        }
+        let id = UUID(), trackID = UUID()
+        func one(boldFirst: Bool) -> Track {
+            let sub = Subtitle(id: id, startTime: tc(0), endTime: tc(48),
+                               textBlocks: [line(boldFirst: boldFirst), line(boldFirst: boldFirst)],
+                               verticalPosition: .percentage(8), horizontalPosition: .centered,
+                               alignment: .center, useCustomPosition: true)
+            return Track(id: trackID, name: "Test", subtitles: [sub])
+        }
+        let a = one(boldFirst: true), b = one(boldFirst: false)
+        XCTAssertEqual(a.subtitles[0].textBlocks[0].plainText, b.subtitles[0].textBlocks[0].plainText)
+        XCTAssertNotEqual(Check.Key.fingerprint(a), Check.Key.fingerprint(b))
+        XCTAssertEqual(Check.Key.fingerprint(a), Check.Key.fingerprint(one(boldFirst: true)))
+        // And on the picture: the two are not the same width, and the second
+        // answer is not the first one remembered.
+        let first = try XCTUnwrap(written(a).first), second = try XCTUnwrap(written(b).first)
+        XCTAssertNotEqual(first.firstBox.width, second.firstBox.width)
+        XCTAssertEqual(try XCTUnwrap(written(a).first).firstBox.width, first.firstBox.width)
+    }
+
+    /// `AspectAdjust` stretches a line across: two speakers that clear each
+    /// other at 1 meet at 1.3, and two that meet at 1 clear at 0.7 — in what
+    /// an export writes (`dcp_font_aspect`) and in a file (its own `<Font>`).
+    func testAspectAdjustStretchesTheWidth() throws {
+        let line = "Speaker says something here"   // clear at 1 on Flat
+        func speakers(_ text: String, aspect: String?) -> Track {
+            var t = track([placed(text, 0, 48, vertical: .percentage(8), horizontal: .percentage(10), alignment: .left),
+                           placed(text, 0, 48, vertical: .percentage(8), horizontal: .percentage(90), alignment: .right)])
+            if let aspect { t.metadata["dcp_font_aspect"] = aspect }
+            return t
+        }
+        XCTAssertEqual(written(speakers(line, aspect: nil)), [])
+        XCTAssertEqual(written(speakers(line, aspect: "1.00")), [])
+        XCTAssertEqual(written(speakers(line, aspect: "1.30")).count, 1)
+        XCTAssertEqual(Check.Layout.export(track: speakers(line, aspect: nil), options: nil).aspectAdjust, 1)
+        XCTAssertEqual(Check.Layout.export(track: speakers(line, aspect: "1.30"), options: nil).aspectAdjust, 1.3)
+        let longer = "Speaker says something here, yes it does"
+        XCTAssertEqual(written(speakers(longer, aspect: nil)).count, 1)
+        XCTAssertEqual(written(speakers(longer, aspect: "0.70")), [])
+        // The box reported is the stretched one: wider by the factor, no
+        // taller.
+        let plain = try XCTUnwrap(written(speakers(longer, aspect: nil)).first)
+        let wide = try XCTUnwrap(written(speakers(longer, aspect: "1.30")).first)
+        XCTAssertEqual(wide.firstBox.width / plain.firstBox.width, 1.3, accuracy: 0.001)
+        XCTAssertEqual(wide.firstBox.height, plain.firstBox.height)
+        // Not a number, or not a stretch a player applies: as 1.
+        for odd in ["wide", "nan", "0", "-2", "40"] {
+            XCTAssertEqual(written(speakers(line, aspect: odd)), [], odd)
+        }
+
+        // In a file: the <Font> around the lines says it, and the line
+        // remembers it.
+        func file(_ aspect: String?, _ body: String) throws -> Track {
+            let texts = [text("bottom", 8, body, halign: "left", h: 10), text("bottom", 8, body, halign: "right", h: 10)]
+            let inner = aspect.map { ["<Font AspectAdjust=\"\($0)\">"] + texts + ["</Font>"] } ?? texts
+            return try smpte([(once.0, once.1, inner)])
+        }
+        XCTAssertEqual(inFile(try file(nil, line)), [])
+        let stretched = try file("1.3", line)
+        XCTAssertEqual(stretched.subtitles[0].textBlocks.map { $0.dcpAnchor?.aspect }, [1.3, 1.3])
+        XCTAssertEqual(inFile(stretched).count, 1)
+        XCTAssertEqual(inFile(try file("0.7", longer)), [])
+        XCTAssertEqual(inFile(try file(nil, longer)).count, 1)
+        XCTAssertEqual(try file("1.0", line).subtitles[0].textBlocks.map { $0.dcpAnchor?.aspect }, [nil, nil])
+        XCTAssertEqual(try file("inf", line).subtitles[0].textBlocks.map { $0.dcpAnchor?.aspect }, [nil, nil])
+        // What an export of that import writes is untouched: the importer
+        // still keeps no aspect in the track.
+        XCTAssertNil(stretched.metadata["dcp_font_aspect"])
     }
 
     /// More cues on screen at once than each is compared with: the older
@@ -911,6 +1176,33 @@ final class SubtitleOverlapCheckTests: XCTestCase {
         let elapsed = Date().timeIntervalSince(began)
         XCTAssertEqual(Set(all.map(\.secondIndex)).count, 25)
         XCTAssertLessThan(elapsed, 20, "2,500 cues took \(elapsed) s")
+    }
+
+    /// 10,000 cues all on screen at once, none on another (small type on a
+    /// grid), and as many with nothing to draw: the sweep is one step per
+    /// cue, not one pass over everything on screen per cue.
+    func testTenThousandCuesOnScreenAtOnceAreSweptOnce() {
+        var subs: [Subtitle] = []
+        for i in 0..<10_000 {
+            let block = TextBlock(plainText: "o", verticalPosition: .percentage(Double(1 + i / 100)),
+                                  horizontalPosition: .percentage(Double(i % 100)))
+            subs.append(Subtitle(startTime: tc(Int64(i)), endTime: tc(86_400), textBlocks: [block],
+                                 verticalPosition: .percentage(8), horizontalPosition: .percentage(0),
+                                 alignment: .left, useCustomPosition: true))
+            subs.append(Subtitle(startTime: tc(Int64(i)), endTime: tc(86_400),
+                                 textBlocks: [TextBlock(plainText: "  ")]))
+        }
+        var options = ExportOptions()
+        options.fontSize = 8
+        let t = track(subs)
+        var layout = Check.Layout.export(track: t, options: options)
+        layout.font = helvetica
+        let began = Date()
+        let report = Check.checkExport(of: t, formatID: .dcp_smpte, options: options, layout: layout)
+        let elapsed = Date().timeIntervalSince(began)
+        XCTAssertEqual(report.collisions, [])
+        XCTAssertNotNil(report.crowdedAt)
+        XCTAssertLessThan(elapsed, 10, "20,000 cues took \(elapsed) s")
     }
 
     /// The worst case: 2,000 cues all on screen at once, in one place. The
