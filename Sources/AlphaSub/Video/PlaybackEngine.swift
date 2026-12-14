@@ -76,6 +76,14 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     private var isLinearPCMAudioOnly = false
     /// Notices the player stopping by itself while running backwards.
     private var rateObservation: NSKeyValueObservation?
+    /// The current item's end-of-play notification, replaced with the item.
+    private var endObserver: NSObjectProtocol?
+    /// Counts loads: an end reported for an item that is no longer the one
+    /// loaded is ignored.
+    private(set) var loadToken = 0
+    /// Where the current item stopped when it played to its end; nil once
+    /// anything else has happened (see `play`).
+    private(set) var endedAt: Double?
 
     public var onTimeChanged: ((Double) -> Void)?
     public var onPlaybackStarted: (() -> Void)?
@@ -307,6 +315,7 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
 
     deinit {
         rateObservation?.invalidate()
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let observer = timeObserver {
             player.removeTimeObserver(observer)
         }
@@ -373,6 +382,17 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
                 guard size.width > 0, size.height > 0 else { return }
                 DispatchQueue.main.async { self?.displaySize = size }
             }
+
+            // The end of THIS item, and of no other: a re-read swaps the item
+            // while the old one may still be reporting.
+            self.loadToken &+= 1
+            self.endedAt = nil
+            if let observer = self.endObserver { NotificationCenter.default.removeObserver(observer) }
+            let token = self.loadToken
+            self.endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime, object: playerItem, queue: .main) { [weak self] _ in
+                    self?.itemDidPlayToEnd(token: token)
+                }
 
             self.audioTapInstalled = false
             self.player.replaceCurrentItem(with: playerItem)
@@ -570,6 +590,18 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     public func play() {
         stopReverseShuttle()
         guard player.currentItem?.status != .failed else { return }
+        // Play at the end starts again from the start, as a deck or an NLE
+        // does: the item has nothing left to play from there, and a rate set
+        // on it would stop again at once. Only while the playhead is still
+        // where the item ended: a seek, a step or a shuttle since then plays
+        // from where the operator put it.
+        if let ended = endedAt {
+            endedAt = nil
+            let now = player.currentTime().seconds
+            if Self.isStillAtEnd(now: now, endedAt: ended, frameRate: frameRate.value) {
+                seek(to: 0)
+            }
+        }
         // Running, the transport clock is the right one for both picture and
         // overlay; a value left over from the last parked position would pin
         // the overlay to a frame the playhead has left.
@@ -776,6 +808,39 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
         pause()
     }
 
+    /// The current item played to its end (`AVPlayerItemDidPlayToEndTime`,
+    /// for the item loaded under `token`). AVPlayer has stopped by itself —
+    /// `actionAtItemEnd` is `.pause` — and says so only through its rate, so
+    /// without this the engine went on reporting forward play: the pause
+    /// symbol on a stopped transport, a first Play spent pausing, and a seek
+    /// that left the picture still under that pause symbol.
+    ///
+    /// The notification, not the rate: a rate of 0 is also a stall, an item
+    /// being swapped, a seek, the wait for sound — all of which must go on
+    /// playing. This is posted only when the item really reached its end.
+    func itemDidPlayToEnd(token: Int) {
+        guard token == loadToken else { return }
+        // Not mid-scrub: the drag owns the transport and restores it.
+        guard rateBeforeScrub == nil else { return }
+        // Running backwards, the player posts the same notification at the
+        // START of the item. That stop is `reverseDidStopIfNeeded`'s, as it
+        // always was; this one is for the end reached going forward.
+        guard direction != .reverse, direction != .reverseFast, player.rate >= 0 else { return }
+        let stoppedAt = player.currentTime().seconds
+        endedAt = stoppedAt.isFinite ? stoppedAt : duration
+        if direction != .paused { pause() }
+        // The last frame, not the end of the last frame: `updateTime` shows
+        // the end as the frame it closes.
+        updateTime(time: endedAt ?? duration)
+    }
+
+    /// Whether `now` is still the place the item ended, within half a frame.
+    static func isStillAtEnd(now: Double, endedAt: Double, frameRate: Double) -> Bool {
+        guard now.isFinite, endedAt.isFinite else { return false }
+        let half = 0.5 / max(1, frameRate)
+        return abs(now - endedAt) <= half
+    }
+
     private func reverseStep(by step: Double) {
         guard !isReverseStepInFlight else { return }
         let newTime = max(currentTime - step, 0)
@@ -886,8 +951,19 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     }
 
     private func updateTime(time: Double) {
-        currentTime = time
+        currentTime = Self.displayedTime(time, duration: duration, frameRate: frameRate.value)
         updateTimecodeDisplay()
+    }
+
+    /// The end of the media is shown as its last frame. A player that played
+    /// to the end (or a seek, scrub or step to it) stands at `duration`, the
+    /// END of the last frame: shown as is it reads one frame past the last,
+    /// the duration itself, while the picture and the reel counter show the
+    /// last frame. Any earlier time is left exactly as it is — within the
+    /// last frame's own span it already names that frame.
+    static func displayedTime(_ time: Double, duration: Double, frameRate: Double) -> Double {
+        guard duration > 0, frameRate > 0, time.isFinite, time >= duration else { return time }
+        return max(0, duration - 1 / frameRate)
     }
 
     private func updateTimecodeDisplay() {
