@@ -419,9 +419,14 @@ public struct ISDCFNameBuilder {
     public static let dimensions: [(code: String, name: String)] = [
         ("", "None"), ("2D", "2D"), ("3D", "3D"),
     ]
+    /// Territory codes for the NAME's territory field — the ISDCF registry's
+    /// "DCNC Code" column, which is not always the CPL's ReleaseTerritory:
+    /// the United Kingdom is `UK` here and `GB` in the CPL, International is
+    /// `INT` here and `001` there. The CPL side of each pair is
+    /// `DCPPackageWriter.CompositionMetadata.cplReleaseTerritory(isdcfName:)`.
     public static let commonTerritories: [(code: String, name: String)] = [
         ("INT", "International"), ("BE", "Belgium"), ("FR", "France"),
-        ("NL", "Netherlands"), ("DE", "Germany"), ("GB", "United Kingdom"),
+        ("NL", "Netherlands"), ("DE", "Germany"), ("UK", "United Kingdom"),
         ("US", "United States"), ("ES", "Spain"), ("IT", "Italy"),
         ("CH", "Switzerland"), ("LU", "Luxembourg"), ("CA", "Canada"),
     ]

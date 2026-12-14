@@ -178,10 +178,58 @@ public enum DCPPackageWriter {
         ///
         /// Everything else passes through: an ISO 3166 country code is already
         /// a valid territory.
+        ///
+        /// Kept exactly as it was, `UK` included (it passes through as `UK`):
+        /// writers call it, and a package that exported correctly must write
+        /// the same bytes again. The full registry mapping, which also turns
+        /// `UK` into `GB`, is `cplReleaseTerritory(isdcfName:)`; a caller moves
+        /// to it deliberately.
         public static func releaseTerritory(isdcf territory: String?) -> String? {
             let trimmed = territory?.trimmingCharacters(in: .whitespaces) ?? ""
             guard !trimmed.isEmpty else { return nil }
             return trimmed.uppercased() == "INT" ? "001" : trimmed
+        }
+
+        /// The ISDCF territory registry's pairs whose two spellings differ:
+        /// the code written in a DCNC name ("DCNC Code (For CTT)") and the
+        /// tag written in the CPL's ReleaseTerritory ("ReleaseTerritory Tag
+        /// (For DCP Metadata)"). Source: https://www.isdcf.com/registry/territories/
+        ///
+        /// Only the pairs whose CPL tag needs no `scope` attribute. Dubai
+        /// (`DU`/`AE-DU`), UK and Ireland (`UKI`/`901`), the CIS (`CIS`/`900`)
+        /// and Kosovo (`ZK`/`XK`) are registered with an ISDCF scope URI, which
+        /// the writer does not emit, so mapping their value alone would write a
+        /// tag that claims the RFC 5646 meaning instead; they pass through.
+        public static let isdcfTerritoryPairs: [(name: String, cpl: String)] = [
+            ("INT", "001"),   // International
+            ("UK", "GB"),     // United Kingdom
+            ("NAM", "003"),   // North America
+            ("LAS", "419"),   // Latin America
+            ("ANT", "AN"),    // Netherlands Antilles
+            ("CS", "RS"),     // Serbia
+            ("CUW", "CW"),    // Curacao
+        ]
+
+        /// CPL `ReleaseTerritory` for the territory code of a DCNC name:
+        /// `INT` → `001`, `UK` → `GB` (and the other registry pairs in
+        /// `isdcfTerritoryPairs`); any other code is returned as written.
+        /// Case-insensitive on input; nil for nil, empty or blank.
+        public static func cplReleaseTerritory(isdcfName territory: String?) -> String? {
+            let trimmed = territory?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard !trimmed.isEmpty else { return nil }
+            let key = trimmed.uppercased()
+            return isdcfTerritoryPairs.first { $0.name == key }?.cpl ?? trimmed
+        }
+
+        /// The DCNC name's territory code for a CPL `ReleaseTerritory`: `001`
+        /// → `INT`, `GB` → `UK` (and the other registry pairs); any other tag
+        /// is returned as written. Case-insensitive on input; nil for nil,
+        /// empty or blank. The inverse of `cplReleaseTerritory(isdcfName:)`.
+        public static func isdcfNameTerritory(cplReleaseTerritory territory: String?) -> String? {
+            let trimmed = territory?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard !trimmed.isEmpty else { return nil }
+            let key = trimmed.uppercased()
+            return isdcfTerritoryPairs.first { $0.cpl == key }?.name ?? trimmed
         }
 
         /// SMPTE MCA-style config string for a channel count.
