@@ -12,7 +12,7 @@ import AppKit
 // The look follows what the instruments people trust have in common (Resolve,
 // Final Cut, OmniScope, ScopeBox, and the hardware they copy): a trace whose
 // brightness is the operator's to set, a graticule dimmed separately from it,
-// a panel that is nearly black rather than black, and numbers in a gutter
+// a black panel (see `ScopePalette.background`), and numbers in a gutter
 // beside the trace instead of on top of it.
 
 public struct VideoScopesView<Trailing: View>: View {
@@ -54,13 +54,21 @@ public struct VideoScopesView<Trailing: View>: View {
                 ScopeOverflowScroller { instruments }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 8) {
+            // Both buttons in one box of one size, the host's included: the
+            // settings glyph was drawn at 11 pt beside a tear-off button at
+            // the system's 13, in a capsule that only padded its leading edge.
+            HStack(spacing: ScopeControls.spacing) {
                 settingsButton
                 trailing
+                    .font(ScopeControls.iconFont)
+                    .frame(minWidth: ScopeControls.buttonSide, minHeight: ScopeControls.buttonSide)
             }
-            .padding(.leading, 6)
-            // Scrolled, a title can pass underneath.
-            .background(.background.opacity(0.85), in: Capsule())
+            .padding(.horizontal, ScopeControls.platePadding)
+            .padding(.vertical, ScopeControls.platePadding)
+            // Scrolled, a title can pass underneath: the plate is opaque
+            // enough to hide it, and outlined as the instruments are.
+            .background(ScopePalette.controlPlate, in: Capsule())
+            .overlay(Capsule().strokeBorder(ScopePalette.panelBorder, lineWidth: 1))
             .background(GeometryReader { proxy in
                 Color.clear
                     .onAppear { controlsWidth = proxy.size.width }
@@ -91,7 +99,7 @@ public struct VideoScopesView<Trailing: View>: View {
         return c.showsWaveform ? .waveform : nil
     }
     private func titleInset(_ instrument: Instrument) -> CGFloat {
-        lastInstrument == instrument ? controlsWidth + 4 : 0
+        lastInstrument == instrument ? controlsWidth + ScopeControls.gapToTitle : 0
     }
 
     private var instruments: some View {
@@ -135,8 +143,9 @@ public struct VideoScopesView<Trailing: View>: View {
     }
 
     /// Width over height of the vectorscope panel in a strip this tall: the
-    /// square plus the title row above it.
-    private var vectorscopePanelRatio: CGFloat { 0.9 }
+    /// square plus the title row above it (the controls plate's height and
+    /// the gap under it, out of the 164 pt the default strip gives).
+    private var vectorscopePanelRatio: CGFloat { 0.82 }
 
     private var waveformTitle: String {
         switch monitor.configuration.waveformMode {
@@ -156,14 +165,28 @@ public struct VideoScopesView<Trailing: View>: View {
     private var settingsButton: some View {
         Button { showingSettings.toggle() } label: {
             Image(systemName: "slider.horizontal.3")
-                .font(.system(size: 11, weight: .medium))
+                .font(ScopeControls.iconFont)
+                .frame(width: ScopeControls.buttonSide, height: ScopeControls.buttonSide)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .help(String(localized: "Scope settings: brightness, graticule, which scopes are shown"))
-        .popover(isPresented: $showingSettings, arrowEdge: .trailing) { settings }
+        // Its own view, observing the monitor: a popover is hosted apart from
+        // the strip, and content built inside the strip's body only learns
+        // of a change when the strip is redrawn.
+        .popover(isPresented: $showingSettings, arrowEdge: .trailing) {
+            ScopeSettingsPanel(monitor: monitor)
+        }
     }
+}
 
-    private var settings: some View {
+/// The scope settings. Observes the monitor that publishes them, so every
+/// control reads the value as it is now, and every move reaches the
+/// instruments through the same object.
+struct ScopeSettingsPanel: View {
+    @ObservedObject var monitor: ScopeMonitor
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             LabeledSlider(title: String(localized: "Trace brightness"),
                           value: $monitor.configuration.traceBrightness,
@@ -204,6 +227,22 @@ public struct VideoScopesView<Trailing: View>: View {
         .padding(14)
         .frame(width: 270)
     }
+}
+
+/// The strip's controls: one box size for every button in it, the plate
+/// around them, and the room left between them and the instruments.
+enum ScopeControls {
+    static let buttonSide: CGFloat = 20
+    static let iconFont = Font.system(size: 12, weight: .medium)
+    static let spacing: CGFloat = 4
+    static let platePadding: CGFloat = 2
+    /// Height of the plate, and so of every instrument's title row: the
+    /// controls sit in that row, and the instruments start below it.
+    static var plateHeight: CGFloat { buttonSide + platePadding * 2 }
+    /// Between the plate and the title it shares a row with.
+    static let gapToTitle: CGFloat = 10
+    /// Between a title row and the instrument under it.
+    static let gapToInstrument: CGFloat = 6
 }
 
 /// A titled slider that goes back to its default on a double-click of its name.
@@ -418,9 +457,16 @@ enum ScopeOverflow {
 // MARK: - Palette
 
 enum ScopePalette {
-    /// Nearly black: the panel's edge and its graticule need something to sit
-    /// on, and pure black makes the trace look pasted onto a hole.
-    static let background = Color(red: 0.043, green: 0.047, blue: 0.055)
+    /// Black. A lit cell is opaque and as dark as its count is low, so on the
+    /// near-black this used to be (#0B0C0E) the faintest points — the ones
+    /// near 0 — were darker than the panel around them and read as holes.
+    /// On black, every lit point is at least as bright as what surrounds it.
+    static let background = Color.black
+    /// The instruments' 1 pt outline, and the controls plate's.
+    static let panelBorder = Color.white.opacity(0.10)
+    /// Behind the strip's buttons: dark enough to hide a title scrolled
+    /// under it, on the same black as the instruments.
+    static let controlPlate = Color.black.opacity(0.85)
     static let red = Color(red: 1.0, green: 0.23, blue: 0.19)
     static let green = Color(red: 0.19, green: 0.88, blue: 0.38)
     static let blue = Color(red: 0.24, green: 0.48, blue: 1.0)
@@ -457,7 +503,7 @@ private struct ScopePanel<Accessory: View, Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: ScopeControls.gapToInstrument) {
             ViewThatFits(in: .horizontal) {
                 titleRow(showingTitle: true)
                 // Too narrow for both: the readout stays — it names its own
@@ -466,12 +512,16 @@ private struct ScopePanel<Accessory: View, Content: View>: View {
                 if titleYieldsToAccessory { titleRow(showingTitle: false) }
             }
             .padding(.trailing, titleInset)
+            // As tall as the controls plate on every panel, so the plate sits
+            // inside the row instead of over the instrument, and the
+            // instruments all start at the same height.
+            .frame(minHeight: ScopeControls.plateHeight)
             content
                 .background(ScopePalette.background)
                 .clipShape(RoundedRectangle(cornerRadius: 5))
                 .overlay(
                     RoundedRectangle(cornerRadius: 5)
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                        .strokeBorder(ScopePalette.panelBorder, lineWidth: 1))
         }
     }
 }
