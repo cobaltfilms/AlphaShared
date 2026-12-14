@@ -351,7 +351,20 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     /// `load(url:)` under a number taken with `reserveLoad()`.
     @discardableResult
     public func load(url: URL, reserved request: Int) async -> Bool {
-        let asset = AVAsset(url: url)
+        await mount(AVAsset(url: url), probing: url, reserved: request)
+    }
+
+    /// Loads an asset that is not a file — `SilentTransport`'s, for a
+    /// composition with no sound of its own — under a number taken with
+    /// `reserveLoad()`, exactly as `load(url:reserved:)` loads a file: the
+    /// same reset, the same numbering, the same end-of-item notification.
+    /// An asset has no file to probe: `audioChannelCount` is 0.
+    @discardableResult
+    public func load(asset: AVAsset, reserved request: Int) async -> Bool {
+        await mount(asset, probing: nil, reserved: request)
+    }
+
+    private func mount(_ asset: AVAsset, probing url: URL?, reserved request: Int) async -> Bool {
 
         let duration: CMTime
         do {
@@ -435,6 +448,12 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
             // Re-attach the DeckLink video tap to the new item if one is active.
             if self.videoFrameSink != nil { self.attachVideoOutput() }
 
+            // Not a file: nothing to probe, and no channels.
+            guard let url else {
+                self.audioChannelCount = 0
+                self.audioLayoutDescription = nil
+                return true
+            }
             Task { [weak self] in
                 if let info = try? await VideoProbe.shared.probe(url: url).audioTrackInfo {
                     await MainActor.run {
