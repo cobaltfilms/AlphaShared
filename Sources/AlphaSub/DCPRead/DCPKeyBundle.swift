@@ -335,52 +335,66 @@ public struct DCPKeyBundle: Codable, Sendable {
         Self.allStored().reduce(into: Set<UUID>()) { $0.formUnion(conflictingKeyIDs(with: $1)) }
     }
 
+    /// Whether this bundle and `other` hold exactly the same keys, with the
+    /// same values — the identity a rollback checks before it removes a file.
+    func hasSameKeys(as other: DCPKeyBundle) -> Bool {
+        keyTable == other.keyTable
+    }
+
     /// One key file put on disk by `writeKeepingOthers`.
     struct PlacedFile {
         var url: URL
-        /// No file was at `url` before (or the one there was moved aside).
+        /// This call wrote the file at `url`; false when a byte-identical
+        /// file was already there and was left as it was.
         var created: Bool
-        /// Where the file previously at `url` was moved, if it was.
-        var movedAside: URL?
+        /// The file previously at `url`, moved aside for this one.
+        var movedAside: KeyFileUndo.MovedFile?
     }
 
-    /// Writes `data` as `directory/name`, first moving aside a file already
-    /// there that holds keys this bundle does not — so the conventional
-    /// `<package>.dcpdig` beside a package is this package's, and the one it
-    /// would have replaced survives under a name of its own.
+    /// Writes `data` as `directory/name`. A file already there is never
+    /// overwritten: one byte-identical to `data` is left as it is (and read
+    /// back), anything else — another title's keys, an older copy of these,
+    /// an unreadable file — is moved aside under a name of its own first. So
+    /// the conventional `<package>.dcpdig` beside a package is this package's,
+    /// and every write can be undone without losing what was there.
     ///
     /// The write is durable and read back (`writeVerified`). If it fails, a
-    /// file moved aside is moved back, so nothing that was there is lost.
+    /// file moved aside is moved back — onto a free path only; when that is
+    /// not possible the error says where the file now is.
     func writeKeepingOthers(_ data: Data, named name: String, in directory: URL) throws -> PlacedFile {
         let url = directory.appendingPathComponent(name)
         let fm = FileManager.default
-        var movedAside: URL?
-        var existed = false
+        var movedAside: KeyFileUndo.MovedFile?
         if fm.fileExists(atPath: url.path) {
-            existed = true
-            let existing = try? Self.loadAny(from: url)
-            if existing.map({ !covers($0) }) ?? true {
-                let stem = (name as NSString).deletingPathExtension
-                let ext = (name as NSString).pathExtension
-                let tag = existing?.identityTag ?? "previous"
-                var aside = directory.appendingPathComponent("\(stem)_\(tag).\(ext)")
-                var n = 1
-                while fm.fileExists(atPath: aside.path) {
-                    n += 1
-                    aside = directory.appendingPathComponent("\(stem)_\(tag)-\(n).\(ext)")
+            if (try? Data(contentsOf: url)) == data {
+                guard let back = try? Self.loadAny(from: url), back.covers(self) else {
+                    throw KeyFileError.notVerified(url)
                 }
-                try fm.moveItem(at: url, to: aside)
-                movedAside = aside
-                existed = false
+                return PlacedFile(url: url, created: false, movedAside: nil)
             }
+            let existing = try? Self.loadAny(from: url)
+            let stem = (name as NSString).deletingPathExtension
+            let ext = (name as NSString).pathExtension
+            let tag = existing?.identityTag ?? "previous"
+            var aside = directory.appendingPathComponent("\(stem)_\(tag).\(ext)")
+            var n = 1
+            while fm.fileExists(atPath: aside.path) {
+                n += 1
+                aside = directory.appendingPathComponent("\(stem)_\(tag)-\(n).\(ext)")
+            }
+            try fm.moveItem(at: url, to: aside)
+            movedAside = .init(original: url, aside: aside, fileNumber: KeyFileUndo.fileNumber(aside))
         }
         do {
-            try writeVerified(data, to: url, created: !existed)
+            try writeVerified(data, to: url, created: true)
         } catch {
-            if let movedAside { try? fm.moveItem(at: movedAside, to: url) }
+            if let movedAside, !movedAside.restore() {
+                throw KeyFileError.notWritten(url, reason: error.localizedDescription,
+                                              previousNowAt: movedAside.aside)
+            }
             throw error
         }
-        return PlacedFile(url: url, created: !existed, movedAside: movedAside)
+        return PlacedFile(url: url, created: true, movedAside: movedAside)
     }
 
     /// Writes `data` to `url` durably (flushed, `close` checked) and reads it
@@ -722,46 +736,136 @@ public struct DCPKeyBundle: Codable, Sendable {
         }
     }
 
-    /// What `secure(besides:destinations:)` managed to do.
+    /// What `secure(besides:destinations:)` did: a description, read-only.
+    /// It cannot undo anything — the export that secured the keys keeps that
+    /// (`KeyFileUndo`) and spends it when it fails or finishes.
     public struct KeyFileReport: Sendable {
         public struct Failure: Sendable {
-            public var destination: KeyFileDestination
+            public let destination: KeyFileDestination
             /// The file system's own reason (`localizedDescription`), which
             /// names files and folders, never key material.
-            public var reason: String
-        }
-        /// A file that was at a destination and moved aside for this one.
-        public struct MovedFile: Sendable {
-            public var original: URL
-            public var aside: URL
+            public let reason: String
         }
         /// Every file written and read back, in destination order.
-        public var written: [URL] = []
+        public internal(set) var written: [URL] = []
         /// The destinations that could not be written, each with its reason.
-        public var failures: [Failure] = []
-        /// The key files beside the package or in the key folder that did not
-        /// exist before this call — what `rollBack()` removes.
-        public var created: [URL] = []
-        /// Files moved aside to make room, put back by `rollBack()`.
-        public var movedAside: [MovedFile] = []
+        public internal(set) var failures: [Failure] = []
         /// Which destinations hold the keys.
-        public var savedTo: [KeyFileDestination] = []
+        public internal(set) var savedTo: [KeyFileDestination] = []
 
-        /// Undoes this call's key files beside the package and in the key
-        /// folder, for an export that failed or was cancelled after its keys
-        /// were secured: the files it created are removed and any file moved
-        /// aside goes back. A file that was already there is never removed.
-        ///
-        /// The keystore entry stays. The store never ships, is private to this
-        /// Mac, and is append-only by design (nothing in it is ever deleted
-        /// automatically); a leftover entry for a package that was not
-        /// finished costs nothing, a deleted one that was needed costs the
-        /// package.
-        public func rollBack() {
+        init() {}
+    }
+
+    /// The undo of one `secure` call, for the export that made it: removes
+    /// the key files it wrote beside the package and in the key folder and
+    /// puts back what it moved aside. Not public: a finished export's report
+    /// carries no way to take its keys away.
+    ///
+    /// The keystore entry is never undone. The store never ships, is private
+    /// to this Mac, and is append-only by design (nothing in it is ever
+    /// deleted automatically); a leftover entry for a package that was not
+    /// finished costs nothing, a deleted one that was needed costs the
+    /// package.
+    package struct KeyFileUndo: Sendable {
+        /// A file that was at a destination and moved aside for this one.
+        struct MovedFile: Sendable {
+            var original: URL
+            var aside: URL
+            /// The file's identity on its volume, kept across the rename: the
+            /// one moved back must be the one moved away.
+            var fileNumber: UInt64?
+
+            /// Moves the file back, onto a free path only. True when done.
+            func restore() -> Bool {
+                let fm = FileManager.default
+                guard !fm.fileExists(atPath: original.path),
+                      fileNumber != nil, KeyFileUndo.fileNumber(aside) == fileNumber
+                else { return false }
+                return (try? fm.moveItem(at: aside, to: original)) != nil
+            }
+        }
+
+        let bundle: DCPKeyBundle
+        var created: [URL] = []
+        var movedAside: [MovedFile] = []
+
+        static func fileNumber(_ url: URL) -> UInt64? {
+            ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.systemFileNumber]
+                as? NSNumber)?.uint64Value
+        }
+
+        /// Undoes the key files, removing only what reads back with exactly
+        /// this bundle's keys — never a file another export put at the same
+        /// path, even one that moved this export's file aside (that copy is
+        /// found under its new name and removed there). Returns what could
+        /// not be undone, as paths; none of it is key material.
+        package func rollBack() -> [KeyFileLeftover] {
             let fm = FileManager.default
-            for url in created { try? fm.removeItem(at: url) }
-            for moved in movedAside where !fm.fileExists(atPath: moved.original.path) {
-                try? fm.moveItem(at: moved.aside, to: moved.original)
+            var leftovers: [KeyFileLeftover] = []
+            func isOurs(_ url: URL) -> Bool {
+                guard let other = try? DCPKeyBundle.loadAny(from: url) else { return false }
+                return bundle.hasSameKeys(as: other)
+            }
+            func remove(_ url: URL) {
+                do { try fm.removeItem(at: url) } catch {
+                    leftovers.append(.init(url: url, kind: .notRemoved))
+                }
+            }
+            for url in created {
+                if fm.fileExists(atPath: url.path), isOurs(url) {
+                    remove(url)
+                    continue
+                }
+                // Not ours any more: another export moved this file aside
+                // (`<stem>_<tag>.<ext>`) and wrote its own. Ours is removed
+                // where it went; theirs is left alone.
+                let directory = url.deletingLastPathComponent()
+                let name = url.lastPathComponent
+                let stem = (name as NSString).deletingPathExtension
+                let ext = (name as NSString).pathExtension
+                let siblings = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
+                    .filter { $0.hasPrefix(stem + "_") && ($0 as NSString).pathExtension == ext }
+                    .map { directory.appendingPathComponent($0) }
+                    .filter(isOurs)
+                siblings.forEach(remove)
+                if siblings.isEmpty, fm.fileExists(atPath: url.path) {
+                    leftovers.append(.init(url: url, kind: .replaced))
+                }
+            }
+            for moved in movedAside where fm.fileExists(atPath: moved.aside.path) {
+                if !moved.restore() {
+                    leftovers.append(.init(url: moved.aside, kind: .notRestored(original: moved.original)))
+                }
+            }
+            return leftovers
+        }
+    }
+
+    /// Something a key-file rollback could not undo. Paths only.
+    public struct KeyFileLeftover: Sendable, Equatable {
+        public enum Kind: Sendable, Equatable {
+            /// This export's key file is still at `url`: removing it failed.
+            case notRemoved
+            /// `url` no longer holds this export's key file and was left
+            /// alone; the file it held was not found.
+            case replaced
+            /// A file this export moved aside is still at `url`: `original`
+            /// is taken, or the file there is not the one moved.
+            case notRestored(original: URL)
+        }
+        public let url: URL
+        public let kind: Kind
+
+        var sentence: String {
+            let path = url.path
+            switch kind {
+            case .notRemoved:
+                return String(localized: "“\(path)” still holds this export's content keys")
+            case .replaced:
+                return String(localized: "“\(path)” now holds another key file and was left alone")
+            case .notRestored(let original):
+                let originalPath = original.path
+                return String(localized: "“\(path)” was moved aside and could not go back to “\(originalPath)”")
             }
         }
     }
@@ -786,6 +890,12 @@ public struct DCPKeyBundle: Codable, Sendable {
         case partlySaved(written: [URL], reasons: [String])
         /// The file was written but reading it back did not give every key.
         case notVerified(URL)
+        /// The file could not be written, and the one that was at its path,
+        /// moved aside first, could not go back.
+        case notWritten(URL, reason: String, previousNowAt: URL)
+        /// An export failed after securing its keys (`underlying`), and
+        /// undoing its key files left these behind.
+        case undoIncomplete(underlying: any Error, leftovers: [KeyFileLeftover])
 
         public var errorDescription: String? {
             switch self {
@@ -807,6 +917,16 @@ public struct DCPKeyBundle: Codable, Sendable {
             case .notVerified(let url):
                 let name = url.lastPathComponent
                 return String(localized: "“\(name)” was written, but reading it back did not give every content key.")
+            case .notWritten(let url, let reason, let aside):
+                let name = url.lastPathComponent
+                let asidePath = aside.path
+                return String(localized: "“\(name)” could not be written (\(reason)). The key file that was there is now “\(asidePath)”.")
+            case .undoIncomplete(let underlying, let leftovers):
+                let cause = underlying is CancellationError
+                    ? String(localized: "The export was cancelled")
+                    : underlying.localizedDescription
+                let left = leftovers.map(\.sentence).joined(separator: "; ")
+                return String(localized: "\(cause). Undoing its content-key files was incomplete: \(left).")
             }
         }
     }
@@ -853,11 +973,21 @@ public struct DCPKeyBundle: Codable, Sendable {
     @discardableResult
     public func secure(besides packageURL: URL,
                        destinations: DigestDestinations = .default) throws -> KeyFileReport {
+        try secureUndoably(besides: packageURL, destinations: destinations).report
+    }
+
+    /// `secure`, with the undo of what it wrote, for an export that may still
+    /// fail after its keys are secured. The undo stays with the caller and is
+    /// never handed on.
+    package func secureUndoably(besides packageURL: URL,
+                                destinations: DigestDestinations = .default) throws
+        -> (report: KeyFileReport, undo: KeyFileUndo) {
         let bundle = try validated()
         let data = Data(bundle.dcpDigXML().utf8)
         let easyData = destinations.alsoEasyDCPCompatible
             ? Data(bundle.dcpDigXML(flavour: .easyDCPCompatible).utf8) : nil
         var report = KeyFileReport()
+        var undo = KeyFileUndo(bundle: bundle)
 
         /// One directory's worth of copies. Sibling, not inside: a key file
         /// must never ship inside the DCP folder. Every copy is 0600 — it
@@ -868,10 +998,8 @@ public struct DCPKeyBundle: Codable, Sendable {
             func place(_ data: Data, _ name: String) throws {
                 let placed = try bundle.writeKeepingOthers(data, named: name, in: directory)
                 report.written.append(placed.url)
-                if placed.created { report.created.append(placed.url) }
-                if let aside = placed.movedAside {
-                    report.movedAside.append(.init(original: placed.url, aside: aside))
-                }
+                if placed.created { undo.created.append(placed.url) }
+                if let aside = placed.movedAside { undo.movedAside.append(aside) }
             }
             try place(data, Self.digestFilename(for: packageName))
             if let easyData {
@@ -915,7 +1043,7 @@ public struct DCPKeyBundle: Codable, Sendable {
                 reasons: report.failures.map { "\($0.destination.displayName): \($0.reason)" },
                 left: .noKeyFile)
         }
-        return report
+        return (report, undo)
     }
 
     /// Checks, before an encrypted export writes anything, that at least one

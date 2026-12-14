@@ -18245,6 +18245,246 @@
         }
       }
     },
+    "%@. Undoing its content-key files was incomplete: %@.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@. L’annulation de ses fichiers de clés de contenu est restée incomplète : %2$@."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@. Das Rückgängigmachen seiner Inhaltsschlüsseldateien blieb unvollständig: %2$@."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@. Het ongedaan maken van de bestanden met contentsleutels bleef onvolledig: %2$@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@. No se han podido deshacer del todo sus archivos de claves de contenido: %2$@."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@. A anulação dos seus ficheiros de chaves de conteúdo ficou incompleta: %2$@."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@. L’annullamento dei suoi file delle chiavi di contenuto è rimasto incompleto: %2$@."
+          }
+        }
+      }
+    },
+    "The export was cancelled": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’export a été annulé"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Export wurde abgebrochen"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De export is geannuleerd"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se ha cancelado la exportación"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A exportação foi cancelada"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’esportazione è stata annullata"
+          }
+        }
+      }
+    },
+    "“%@” could not be written (%@). The key file that was there is now “%@”.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "« %1$@ » n’a pas pu être écrit (%2$@). Le fichier de clés qui s’y trouvait est maintenant « %3$@ »."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%1$@“ konnte nicht geschrieben werden (%2$@). Die Schlüsseldatei, die dort lag, ist jetzt „%3$@“."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” kon niet worden geschreven (%2$@). Het sleutelbestand dat daar stond, is nu “%3$@”."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se ha podido escribir «%1$@» (%2$@). El archivo de claves que había allí es ahora «%3$@»."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível escrever «%1$@» (%2$@). O ficheiro de chaves que lá estava é agora «%3$@»."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile scrivere “%1$@” (%2$@). Il file delle chiavi che c’era è ora “%3$@”."
+          }
+        }
+      }
+    },
+    "“%@” now holds another key file and was left alone": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "« %1$@ » contient désormais un autre fichier de clés et n’a pas été touché"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%1$@“ enthält jetzt eine andere Schlüsseldatei und wurde nicht angetastet"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” bevat nu een ander sleutelbestand en is ongemoeid gelaten"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%1$@» contiene ahora otro archivo de claves y no se ha tocado"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%1$@» contém agora outro ficheiro de chaves e não foi tocado"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” contiene ora un altro file delle chiavi ed è stato lasciato com’era"
+          }
+        }
+      }
+    },
+    "“%@” still holds this export's content keys": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "« %1$@ » contient encore les clés de contenu de cet export"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%1$@“ enthält noch die Inhaltsschlüssel dieses Exports"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” bevat nog de contentsleutels van deze export"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%1$@» aún contiene las claves de contenido de esta exportación"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%1$@» ainda contém as chaves de conteúdo desta exportação"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” contiene ancora le chiavi di contenuto di questa esportazione"
+          }
+        }
+      }
+    },
+    "“%@” was moved aside and could not go back to “%@”": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "« %1$@ » avait été mis de côté et n’a pas pu reprendre sa place « %2$@ »"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%1$@“ war beiseitegelegt worden und konnte nicht zurück nach „%2$@“"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” was opzijgezet en kon niet terug naar “%2$@”"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%1$@» se había apartado y no ha podido volver a «%2$@»"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%1$@» tinha sido posto de lado e não pôde voltar a «%2$@»"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%1$@” era stato messo da parte e non è potuto tornare a “%2$@”"
+          }
+        }
+      }
+    },
     "beside the package": {
       "localizations": {
         "fr": {

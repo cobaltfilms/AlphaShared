@@ -389,6 +389,15 @@ public enum DCPPackageWriter {
         /// by default, which is what every version so far did.
         public var keyDestinations = DCPKeyBundle.DigestDestinations.default
 
+        /// Told, before any essence is written, which chosen key destinations
+        /// failed the check while another passed — the export goes on, since
+        /// the keys still have somewhere to go, but an operator who wanted a
+        /// copy there can stop it now (`isCancelled` is asked right after)
+        /// rather than learn it hours later. The same failures are in the
+        /// result's warnings. Not called when every destination passed, nor
+        /// when none did (that throws).
+        public var keyDestinationProblems: (@Sendable ([DCPKeyBundle.KeyFileReport.Failure]) -> Void)?
+
         /// CPL `ContentVersion/LabelText`, when the composition names one.
         ///
         /// Nil writes the CPL's own name, which is what every package this
@@ -512,8 +521,9 @@ public enum DCPPackageWriter {
         public var contentKeys: [(keyID: UUID, keyHex: String)]
         /// Where an encrypted export's key file went: `savedTo` lists the
         /// destinations holding the keys, `failures` the chosen ones that did
-        /// not take them. nil when nothing was encrypted.
-        public var keyFileReport: DCPKeyBundle.KeyFileReport?
+        /// not take them. nil when nothing was encrypted. A description only:
+        /// nothing reached from a finished export can take its keys away.
+        public let keyFileReport: DCPKeyBundle.KeyFileReport?
 
         public init(packageURL: URL, warnings: [String],
                     contentKeys: [(keyID: UUID, keyHex: String)] = [],
@@ -718,11 +728,16 @@ public enum DCPPackageWriter {
         // somewhere to go, and the keys it inherits must be keys. Either
         // failing after hours of encoding would leave an encrypted package
         // no one can unlock.
+        var keyDestinationFailures: [DCPKeyBundle.KeyFileReport.Failure] = []
         if encrypting {
             do {
                 try Self.checkSourceKeys(request)
-                try DCPKeyBundle.checkDestinations(besides: packageURL,
-                                                   destinations: request.keyDestinations)
+                keyDestinationFailures = try DCPKeyBundle.checkDestinations(
+                    besides: packageURL, destinations: request.keyDestinations)
+                if !keyDestinationFailures.isEmpty, let tell = request.keyDestinationProblems {
+                    tell(keyDestinationFailures)
+                    try throwIfCancelled()
+                }
             } catch {
                 if !packageFolderExisted,
                    (try? FileManager.default.contentsOfDirectory(atPath: packageURL.path))?.isEmpty == true {
@@ -1403,8 +1418,10 @@ public enum DCPPackageWriter {
         // ingest. A throw now leaves essence no one can unlock but never a
         // finished package without keys; a failure after this point (or a
         // cancel) undoes this export's key files beside the package and in
-        // the key folder — see `KeyFileReport.rollBack()`.
+        // the key folder — see `KeyFileUndo.rollBack()`. The undo never
+        // leaves this function: the result carries only the report.
         var keyFileReport: DCPKeyBundle.KeyFileReport?
+        var keyFileUndo: DCPKeyBundle.KeyFileUndo?
         if encrypting && !bundleKeys.isEmpty {
             let bundle = DCPKeyBundle(
                 packageName: request.packageName,
@@ -1413,8 +1430,8 @@ public enum DCPPackageWriter {
                 keys: bundleKeys,
                 isInterop: request.standard == .interop)
             do {
-                keyFileReport = try bundle.secure(besides: packageURL,
-                                                  destinations: request.keyDestinations)
+                (keyFileReport, keyFileUndo) = try bundle.secureUndoably(
+                    besides: packageURL, destinations: request.keyDestinations)
             } catch {
                 var reasons = [error.localizedDescription]
                 if case DCPKeyBundle.KeyFileError.notSaved(let r, _) = error { reasons = r }
@@ -1454,7 +1471,11 @@ public enum DCPPackageWriter {
                                          ? "text/xml;asdcpKind=PKL" : "text/xml",
                                        annotation: request.packageName)
 
-            // 4. ASSETMAP + VOLINDEX.
+            // 4. ASSETMAP + VOLINDEX. The ASSETMAP is what makes the folder
+            //    a package a server will ingest, so it is written LAST,
+            //    atomically, and nothing that can throw follows it: when
+            //    anything before it fails (VOLINDEX included), there is no
+            //    ASSETMAP and the keys are rolled back.
             let assetMap = buildAssetMap(request: request, files: files, pkl: pklFile)
             let volIndex = """
             <?xml version="1.0" encoding="UTF-8" standalone="no"?>
@@ -1498,12 +1519,17 @@ public enum DCPPackageWriter {
             func withTrailingNewline(_ s: String) -> Data {
                 Data((s.hasSuffix("\n") ? s : s + "\n").utf8)
             }
-            try withTrailingNewline(assetMap).write(to: packageURL.appendingPathComponent(profile.assetMapName))
             try withTrailingNewline(volIndex).write(to: packageURL.appendingPathComponent(profile.volIndexName))
+            try throwIfCancelled()
+            try withTrailingNewline(assetMap).write(to: packageURL.appendingPathComponent(profile.assetMapName),
+                                                    options: .atomic)
         } catch {
-            keyFileReport?.rollBack()
+            if let leftovers = keyFileUndo?.rollBack(), !leftovers.isEmpty {
+                throw DCPKeyBundle.KeyFileError.undoIncomplete(underlying: error, leftovers: leftovers)
+            }
             throw error
         }
+        keyFileUndo = nil   // spent: the package is finished, its keys stay
 
         if request.sourceComposition == nil {
             warnings.append(String(localized: "Subtitle-only OV: the CPL has no picture/sound. Import the source DCP to build a self-contained OV (Copy MXF) or a Version File."))
@@ -1529,11 +1555,20 @@ public enum DCPPackageWriter {
         // which chosen destination did not take them.
         if let keyFileReport {
             warnings.append(String(localized: "Encrypted: content keys saved to \(keyFileReport.written.map { $0.lastPathComponent }.joined(separator: ", ")). Keep the .dcpdig file safe — it is required to issue KDMs and cannot be recovered."))
-            for failure in keyFileReport.failures {
+            for failure in keyFileReport.failures where !keyDestinationFailures.contains(where: {
+                $0.destination == failure.destination
+            }) {
                 let destination = failure.destination.displayName
                 let reason = failure.reason
                 warnings.append(String(localized: "The content-key file could not be saved \(destination) (\(reason)). The copies listed above hold the keys."))
             }
+        }
+        // The destinations the check before encoding found unusable (and told
+        // `keyDestinationProblems` about) stay in the result's warnings too.
+        for failure in keyDestinationFailures {
+            let destination = failure.destination.displayName
+            let reason = failure.reason
+            warnings.append(String(localized: "The content-key file could not be saved \(destination) (\(reason)). The copies listed above hold the keys."))
         }
         return Result(packageURL: packageURL, warnings: warnings, contentKeys: contentKeys,
                       keyFileReport: keyFileReport)
