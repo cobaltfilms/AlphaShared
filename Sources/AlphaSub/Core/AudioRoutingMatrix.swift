@@ -170,16 +170,41 @@ public struct AudioRoutingMatrix: Equatable, Sendable {
     /// destination keeps, a preset, a package and its hashes know nothing of
     /// it. A soloed source that reaches no output is silence, not a new
     /// connection — `heardSources` tells a caller which solos will be heard.
-    public func soloing(_ soloed: Set<Int>) -> AudioRoutingMatrix {
+    ///
+    /// `auditioningUnrouted` changes that last rule, for a listener's own
+    /// speakers: a soloed source this routing sends nowhere is then heard at
+    /// unity on outputs 1 and 2 (output 1 alone on a one-output matrix), and
+    /// those two are unmuted, as a desk's solo bus would let the operator hear
+    /// a channel the programme does not carry (an LFE or a hearing-impaired
+    /// track on a stereo monitor). Off by default: a routing that leaves for a
+    /// projection chain (SDI) must stay what was chosen. `auditionedSources`
+    /// names the sources this would add.
+    public func soloing(_ soloed: Set<Int>, auditioningUnrouted: Bool = false) -> AudioRoutingMatrix {
         guard !soloed.isEmpty else { return self }
+        let auditioned = auditioningUnrouted ? auditionedSources(soloing: soloed) : []
         var result = self
         for output in 0..<outputs {
             for source in 0..<sources where !soloed.contains(source) {
                 result.gains[output * sources + source] = 0
             }
         }
+        if !auditioned.isEmpty {
+            let pair = Array(0..<min(2, outputs))
+            for source in auditioned {
+                for output in pair { result.gains[output * sources + source] = 1 }
+            }
+            // Assigning `mutedOutputs` compiles; the gains above are in it.
+            result.mutedOutputs.subtract(pair)
+        }
         result.compile()
         return result
+    }
+
+    /// The soloed sources, within this matrix, that it sends to no unmuted
+    /// output — the ones `soloing(_:auditioningUnrouted: true)` would put on
+    /// outputs 1–2, and that a plain solo would leave silent.
+    public func auditionedSources(soloing soloed: Set<Int>) -> Set<Int> {
+        soloed.filter { $0 >= 0 && $0 < sources }.subtracting(heardSources)
     }
 
     private mutating func compile() {

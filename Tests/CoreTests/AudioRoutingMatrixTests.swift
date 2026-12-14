@@ -109,6 +109,53 @@ final class AudioRoutingMatrixSoloTests: XCTestCase {
         return m
     }
 
+    // MARK: Audition of a solo the routing sends nowhere
+
+    func testAPlainSoloOfAnUnroutedSourceStaysSilent() {
+        // LFE (source 3) is not in the fold.
+        XCTAssertEqual(mix(downmix().soloing([3]), [0, 0, 0, 0.5, 0, 0]), [0, 0],
+                       "the default is unchanged: a routing that leaves for SDI is not bent")
+        XCTAssertEqual(downmix().auditionedSources(soloing: [3]), [3])
+        XCTAssertEqual(downmix().auditionedSources(soloing: [2, 3]), [3], "the centre is routed")
+        XCTAssertEqual(downmix().auditionedSources(soloing: [9]), [], "outside the matrix")
+    }
+
+    func testAnAuditionedSoloIsHeardEquallyOnOutputsOneAndTwo() {
+        let auditioned = downmix().soloing([3], auditioningUnrouted: true)
+        XCTAssertEqual(mix(auditioned, [0.1, 0.2, 0.3, 0.5, 0.6, 0.7]), [0.5, 0.5],
+                       "unity on both sides, and nothing else soloed is heard")
+        XCTAssertEqual(auditioned.heardSources, [3])
+    }
+
+    func testAuditionLeavesARoutedSoloAsItIs() {
+        let plain = downmix().soloing([2])
+        XCTAssertEqual(downmix().soloing([2], auditioningUnrouted: true), plain,
+                       "a routed solo is solo in place, with or without audition")
+        XCTAssertEqual(downmix().soloing([], auditioningUnrouted: true), downmix())
+    }
+
+    func testAuditionOfARoutedAndAnUnroutedSoloTogether() {
+        let both = downmix().soloing([2, 3], auditioningUnrouted: true)
+        let c = Float(pow(10, -3.0 / 20))
+        let out = mix(both, [0, 0, 1, 0.5, 0, 0])
+        XCTAssertEqual(out[0], c + 0.5, accuracy: 0.0001)
+        XCTAssertEqual(out[1], c + 0.5, accuracy: 0.0001)
+    }
+
+    func testAuditionOpensOutputsOneAndTwoEvenIfMuted() {
+        var m = AudioRoutingMatrix.direct(outputs: 4, sources: 8)
+        m.mutedOutputs = [0]
+        XCTAssertEqual(m.auditionedSources(soloing: [0, 6]), [0, 6],
+                       "a source routed only to a muted output reaches no output")
+        let out = mix(m.soloing([6], auditioningUnrouted: true), [0, 0, 0, 0, 0, 0, 0.25, 0])
+        XCTAssertEqual(out, [0.25, 0.25, 0, 0])
+    }
+
+    func testAuditionOnAOneOutputMatrixUsesThatOutput() {
+        let m = AudioRoutingMatrix.direct(outputs: 1, sources: 2)
+        XCTAssertEqual(mix(m.soloing([1], auditioningUnrouted: true), [0.3, 0.4]), [0.4])
+    }
+
     func testSoloedSourcesPassAndTheOthersAreSilent() {
         let m = AudioRoutingMatrix.direct(outputs: 6, sources: 6)
         XCTAssertEqual(mix(m.soloing([2]), [1, 1, 1, 1, 1, 1]), [0, 0, 1, 0, 0, 0])

@@ -87,17 +87,38 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
 
     /// Opens `deviceUID` (nil: the system's default output) for `outputs`
     /// channels — fewer if the interface has fewer.
-    public init(deviceUID: String?, outputs: Int, matrix: AudioRoutingMatrix,
-                sampleRate: Double = 48_000) throws {
-        self.sampleRate = sampleRate > 0 ? sampleRate : 48_000
+    public convenience init(deviceUID: String?, outputs: Int, matrix: AudioRoutingMatrix,
+                            sampleRate: Double = 48_000) throws {
         guard let device = deviceUID.flatMap(AudioOutputDevices.deviceID(forUID:))
                 ?? AudioOutputDevices.defaultOutputDevice() else {
             throw Failure.noSuchDevice
         }
+        let available = max(1, AudioOutputDevices.outputChannelCount(of: device))
+        self.init(device: device, deviceUID: deviceUID, outputChannels: min(outputs, available),
+                  matrix: matrix, sampleRate: sampleRate,
+                  latency: AudioOutputDevices.presentationLatency(of: device))
+        // Every stored property is set by now, so a throw here still runs
+        // `deinit`, which disposes of a half-opened unit and the peaks.
+        try open()
+    }
+
+    /// An output with no interface behind it: nothing is opened and nothing
+    /// plays, but the settings, `accept` and the meters behave as on a real
+    /// one. For tests — of this package, and of an app that wants to see the
+    /// routing it hands over (`currentMatrix`).
+    public static func offline(outputs: Int, matrix: AudioRoutingMatrix,
+                               sampleRate: Double = 48_000) -> MultichannelMonitorOutput {
+        MultichannelMonitorOutput(device: AudioObjectID(kAudioObjectUnknown), deviceUID: nil,
+                                  outputChannels: outputs, matrix: matrix,
+                                  sampleRate: sampleRate, latency: 0)
+    }
+
+    private init(device: AudioDeviceID, deviceUID: String?, outputChannels channels: Int,
+                 matrix: AudioRoutingMatrix, sampleRate: Double, latency: Double) {
+        self.sampleRate = sampleRate > 0 ? sampleRate : 48_000
         deviceID = device
         self.deviceUID = deviceUID
-        let available = max(1, AudioOutputDevices.outputChannelCount(of: device))
-        outputChannels = max(1, min(outputs, available))
+        outputChannels = max(1, channels)
         var fitted = matrix
         fitted.resize(outputs: outputChannels, sources: matrix.sources)
         self.matrix = fitted
@@ -105,10 +126,7 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
         readScratch = [Float](repeating: 0, count: Self.maximumFrames * AudioRoutingMatrix.maximumChannels)
         outputPeaks = UnsafeMutablePointer<Float>.allocate(capacity: outputChannels)
         outputPeaks.initialize(repeating: 0, count: outputChannels)
-        presentationLatency = AudioOutputDevices.presentationLatency(of: device)
-        // Every stored property is set by now, so a throw here still runs
-        // `deinit`, which disposes of a half-opened unit and the peaks.
-        try open()
+        presentationLatency = latency
     }
 
     deinit {
@@ -128,6 +146,12 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
         var fitted = new
         fitted.resize(outputs: outputChannels, sources: new.sources)
         lock.lock(); matrix = fitted; lock.unlock()
+    }
+
+    /// The routing being played, as fitted to this output's width: what
+    /// `setMatrix` was last handed, solo included.
+    public var currentMatrix: AudioRoutingMatrix {
+        lock.withLock { matrix }
     }
 
     public func setMasterGainDB(_ dB: Double) {
@@ -293,7 +317,9 @@ public final class MultichannelMonitorOutput: @unchecked Sendable {
     /// The rate the unit was opened at, which the source must match.
     public var openedSampleRate: Double { sampleRate }
 
-    private func render(timeStamp: AudioTimeStamp, frames: Int,
+    /// The output unit's callback. Internal rather than private so a test can
+    /// drive it on an `offline` output.
+    func render(timeStamp: AudioTimeStamp, frames: Int,
                         into ioData: UnsafeMutablePointer<AudioBufferList>?) {
         guard let ioData else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(ioData)
