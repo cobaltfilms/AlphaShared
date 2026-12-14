@@ -473,30 +473,30 @@ final class SubtitleFrameCompositorTests: XCTestCase {
     }
 
     /// A teletext row. The compositor asks the shared geometry where a row
-    /// is with one line (`DCPOverlayGeometry.verticalPlacement`), so a line
-    /// at a row past the foot of the grid is hung where one line still ends
-    /// on the picture — 93 % down, a line height of 7 above the edge — and
-    /// no longer from 95.8 % (row 24) or the bottom edge itself (25 and
-    /// past it), from where only this compositor's own clamp brought it
-    /// back onto the picture. Rows of the grid are where they were.
-    func testALineAtARowPastTheGridIsHungWhereItStillFits() throws {
+    /// is with one line and its own bottom position
+    /// (`DCPOverlayGeometry.verticalPlacement`), so a line at a row that
+    /// begins under the margin's room for a line — row 22 and every row
+    /// after it — is hung where it ends on that margin: 85 % down at the
+    /// default 8 %, a line height of 7 above it. Rows that fit are on the
+    /// grid.
+    func testALineAtARowUnderTheMarginIsHungWhereItStillFits() throws {
         func ink(_ row: Int) throws -> (first: Int, last: Int) {
             try XCTUnwrap(inkedRows(try XCTUnwrap(renderedVertical("Norvège", .row(row)))))
         }
-        XCTAssertEqual(DCPOverlayGeometry.verticalPlacement(.row(24), safeAreaBottomFraction: 0.08).insetFraction, 0.93,
+        XCTAssertEqual(DCPOverlayGeometry.verticalPlacement(.row(24), safeAreaBottomFraction: 0.08).insetFraction, 0.85,
                        accuracy: 1e-9)
-        XCTAssertEqual(DCPOverlayGeometry.verticalPlacement(.row(26), safeAreaBottomFraction: 0.08).insetFraction, 0.93,
+        XCTAssertEqual(DCPOverlayGeometry.verticalPlacement(.row(22), safeAreaBottomFraction: 0.08).insetFraction, 0.85,
                        accuracy: 1e-9)
-        let row24 = try ink(24), row25 = try ink(25), row26 = try ink(26)
-        XCTAssertEqual(row24.first, row25.first)
-        XCTAssertEqual(row25.first, row26.first)
-        XCTAssertLessThan(row24.last, 1080, "on the picture")
-        XCTAssertEqual(Double(row24.first), 1080 * 0.93, accuracy: 3, "93 % down: ink from row 1004")
-        // On the grid: row 13 begins at the middle, row 20 at 19/24, and
-        // the last row of a teletext page, 23, at 22/24.
+        let row22 = try ink(22), row23 = try ink(23), row24 = try ink(24), row26 = try ink(26)
+        XCTAssertEqual(row22.first, row23.first)
+        XCTAssertEqual(row23.first, row24.first)
+        XCTAssertEqual(row24.first, row26.first)
+        XCTAssertEqual(Double(row24.first), 1080 * 0.85, accuracy: 3, "85 % down: ink from row 918")
+        // On the grid: row 13 begins at the middle, row 20 at 19/24, row 21
+        // at 20/24.
         XCTAssertEqual(Double(try ink(13).first), 540, accuracy: 3)
         XCTAssertEqual(Double(try ink(20).first), 1080 * 19.0 / 24.0, accuracy: 3)
-        XCTAssertEqual(Double(try ink(23).first), 1080 * 22.0 / 24.0, accuracy: 3)
+        XCTAssertEqual(Double(try ink(21).first), 1080 * 20.0 / 24.0, accuracy: 3)
     }
 
     /// The default bottom safe area is unchanged — the common non-DCP case

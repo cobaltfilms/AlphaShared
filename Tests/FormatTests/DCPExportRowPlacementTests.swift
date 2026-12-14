@@ -18,7 +18,9 @@ import AlphaSubCore
 /// `Valign="top"` at that height in percent, and each further line one line
 /// height lower, as from the top position. A block with no room under its
 /// row is moved up whole, in the preview and in the file alike, until its
-/// last line ends on the picture.
+/// last line ends on the track's bottom margin — where a line at the default
+/// bottom position is written, 8 % unless the track or the export says
+/// otherwise.
 final class DCPExportRowPlacementTests: XCTestCase {
 
     private enum Dialect: CaseIterable { case smpte, interop }
@@ -82,12 +84,16 @@ final class DCPExportRowPlacementTests: XCTestCase {
             XCTAssertEqual(try written(cue(lines: 1, at: .row(2)), dialect), ["top 4.2"])
             XCTAssertEqual(try written(cue(lines: 1, at: .row(13)), dialect), ["top 50.0"], "the middle of the picture")
             XCTAssertEqual(try written(cue(lines: 1, at: .row(20)), dialect), ["top 79.2"])
-            XCTAssertEqual(try written(cue(lines: 1, at: .row(23)), dialect), ["top 91.7"])
+            XCTAssertEqual(try written(cue(lines: 1, at: .row(21)), dialect), ["top 83.3"])
+            // Rows 22 and 23 begin under the margin's room for a line.
+            XCTAssertEqual(try written(cue(lines: 1, at: .row(22)), dialect), ["top 85.0"])
+            XCTAssertEqual(try written(cue(lines: 1, at: .row(23)), dialect), ["top 85.0"])
         }
         // The grid is the preview's own: the two cannot drift apart.
         XCTAssertEqual(DCPOverlayGeometry.rowInsetFraction(1), 0)
         XCTAssertEqual(DCPOverlayGeometry.rowInsetFraction(13), 0.5)
         XCTAssertEqual(DCPOverlayGeometry.verticalPlacement(.row(20)).insetFraction, 19.0 / 24.0)
+        XCTAssertEqual(DCPOverlayGeometry.verticalPlacement(.row(23)).insetFraction, 0.85, accuracy: 1e-9)
     }
 
     /// The lines of a cue go down from its row by the export's line height,
@@ -98,73 +104,106 @@ final class DCPExportRowPlacementTests: XCTestCase {
         var tuned = ExportOptions()
         tuned.lineHeight = 5.5
         for dialect in Dialect.allCases {
-            XCTAssertEqual(try written(cue(lines: 2, at: .row(20)), dialect), ["top 79.2", "top 86.2"])
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(18)), dialect), ["top 70.8", "top 77.8"])
             XCTAssertEqual(try written(cue(lines: 3, at: .row(18)), dialect), ["top 70.8", "top 77.8", "top 84.8"])
             XCTAssertEqual(try written(cue(lines: 3, at: .row(2)), dialect), ["top 4.2", "top 11.2", "top 18.2"])
-            XCTAssertEqual(try written(cue(lines: 3, at: .row(20)), dialect, options: tuned),
-                           ["top 79.2", "top 84.7", "top 90.2"])
+            XCTAssertEqual(try written(cue(lines: 3, at: .row(18)), dialect, options: tuned),
+                           ["top 70.8", "top 76.3", "top 81.8"])
         }
     }
 
-    /// A block with no room under its row: the last rows of the grid, and
-    /// rows past it. Written as it stood, the second of two lines from row
-    /// 23 began at 98.7, below the picture, and three lines from row 25 all
-    /// at 100.0, below it and on each other.
+    /// A block with no room under its row. Written as it stood, the second
+    /// of two lines from row 23 began at 98.7, below the picture, and three
+    /// lines from row 25 all at 100.0, below it and on each other.
     ///
-    /// The whole block is moved up until its last line ends on the bottom
-    /// edge — a block being as many line heights tall as it has lines (7.0
-    /// each here) — and its lines keep their order and their spacing. A
-    /// block that fits stays on the grid: one line at row 22 or 23.
-    func testABlockThatDoesNotFitUnderItsRowIsMovedUpWhole() throws {
-        let expected: [Int: [[String]]] = [
-            22: [["top 87.5"],
-                 ["top 86.0", "top 93.0"],
-                 ["top 79.0", "top 86.0", "top 93.0"],
+    /// The whole block is moved up until its last line ends on the track's
+    /// bottom margin — a block being as many line heights tall as it has
+    /// lines (7.0 each here), the margin being where a line at the default
+    /// bottom position is written (8.0 here) — and its lines keep their
+    /// order and their spacing. So the last line of every such block begins
+    /// at 100 − 8 − 7 = 85.0.
+    ///
+    /// "Fits" is "ends above the margin": one line fits down to row 21, two
+    /// down to row 19, three down to row 18, four down to row 16. Below
+    /// that the block is off the grid — the usual foot of a teletext page
+    /// among them: one line at row 22, two at row 20.
+    func testABlockThatDoesNotFitUnderItsRowEndsOnTheBottomMargin() throws {
+        let moved = [["top 85.0"],
+                     ["top 78.0", "top 85.0"],
+                     ["top 71.0", "top 78.0", "top 85.0"],
+                     ["top 64.0", "top 71.0", "top 78.0", "top 85.0"]]
+        // A bottom position of 12.5 set for the export.
+        var higher = ExportOptions()
+        higher.vPosition = 12.5
+        let movedHigher = [["top 80.5"],
+                           ["top 73.5", "top 80.5"],
+                           ["top 66.5", "top 73.5", "top 80.5"],
+                           ["top 59.5", "top 66.5", "top 73.5", "top 80.5"]]
+        // A bottom position of 0: the edge of the picture, and one line at
+        // rows 22 and 23 back on the grid.
+        var edge = ExportOptions()
+        edge.vPosition = 0
+        let atTheEdge: [Int: [[String]]] = [
+            22: [["top 87.5"], ["top 86.0", "top 93.0"], ["top 79.0", "top 86.0", "top 93.0"],
                  ["top 72.0", "top 79.0", "top 86.0", "top 93.0"]],
-            23: [["top 91.7"],
-                 ["top 86.0", "top 93.0"],
-                 ["top 79.0", "top 86.0", "top 93.0"],
+            23: [["top 91.7"], ["top 86.0", "top 93.0"], ["top 79.0", "top 86.0", "top 93.0"],
                  ["top 72.0", "top 79.0", "top 86.0", "top 93.0"]],
-            24: [["top 93.0"],
-                 ["top 86.0", "top 93.0"],
-                 ["top 79.0", "top 86.0", "top 93.0"],
+            24: [["top 93.0"], ["top 86.0", "top 93.0"], ["top 79.0", "top 86.0", "top 93.0"],
                  ["top 72.0", "top 79.0", "top 86.0", "top 93.0"]],
-            25: [["top 93.0"],
-                 ["top 86.0", "top 93.0"],
-                 ["top 79.0", "top 86.0", "top 93.0"],
+            25: [["top 93.0"], ["top 86.0", "top 93.0"], ["top 79.0", "top 86.0", "top 93.0"],
                  ["top 72.0", "top 79.0", "top 86.0", "top 93.0"]],
         ]
         for dialect in Dialect.allCases {
-            for (row, byCount) in expected {
-                for (index, lines) in byCount.enumerated() {
-                    XCTAssertEqual(try written(cue(lines: index + 1, at: .row(row)), dialect), lines,
-                                   "row \(row), \(index + 1) lines")
+            for row in 22...25 {
+                for count in 1...4 {
+                    let sub = cue(lines: count, at: .row(row))
+                    XCTAssertEqual(try written(sub, dialect), moved[count - 1], "row \(row), \(count) lines")
+                    XCTAssertEqual(try written(sub, dialect, options: higher), movedHigher[count - 1],
+                                   "row \(row), \(count) lines, bottom position 12.5")
+                    XCTAssertEqual(try written(sub, dialect, options: edge), atTheEdge[row]?[count - 1],
+                                   "row \(row), \(count) lines, bottom position 0")
                 }
             }
-            // The rows a page really ends on keep their place.
-            XCTAssertEqual(try written(cue(lines: 2, at: .row(20)), dialect), ["top 79.2", "top 86.2"])
+            // The track's own percentage is that margin, for the cues at
+            // rows as for its cues at the default position: 4 % here.
+            XCTAssertEqual(try written(cue(lines: 1, at: .row(22)), dialect, default: .percentage(4)), ["top 87.5"])
+            XCTAssertEqual(try written(cue(lines: 1, at: .row(23)), dialect, default: .percentage(4)), ["top 89.0"])
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(23)), dialect, default: .percentage(4)),
+                           ["top 82.0", "top 89.0"])
+
+            // On the grid: the last row each number of lines fits under.
+            XCTAssertEqual(try written(cue(lines: 1, at: .row(21)), dialect), ["top 83.3"])
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(19)), dialect), ["top 75.0", "top 82.0"])
             XCTAssertEqual(try written(cue(lines: 3, at: .row(18)), dialect), ["top 70.8", "top 77.8", "top 84.8"])
-            XCTAssertEqual(try written(cue(lines: 2, at: .row(21)), dialect), ["top 83.3", "top 90.3"])
-            // Three lines from row 20 are a fifth of a percent too tall.
-            XCTAssertEqual(try written(cue(lines: 3, at: .row(20)), dialect), ["top 79.0", "top 86.0", "top 93.0"])
+            XCTAssertEqual(try written(cue(lines: 4, at: .row(16)), dialect),
+                           ["top 62.5", "top 69.5", "top 76.5", "top 83.5"])
+            // Off it, by the margin alone: these ended on the picture.
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(20)), dialect), ["top 78.0", "top 85.0"])
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(21)), dialect), ["top 78.0", "top 85.0"])
+            XCTAssertEqual(try written(cue(lines: 3, at: .row(19)), dialect), ["top 71.0", "top 78.0", "top 85.0"])
+            XCTAssertEqual(try written(cue(lines: 3, at: .row(20)), dialect), ["top 71.0", "top 78.0", "top 85.0"])
+            XCTAssertEqual(try written(cue(lines: 4, at: .row(17)), dialect),
+                           ["top 64.0", "top 71.0", "top 78.0", "top 85.0"])
             // Any row past the grid; and the export's own line height.
-            XCTAssertEqual(try written(cue(lines: 2, at: .row(40)), dialect), ["top 86.0", "top 93.0"])
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(40)), dialect), ["top 78.0", "top 85.0"])
             var tuned = ExportOptions()
             tuned.lineHeight = 5.5
             XCTAssertEqual(try written(cue(lines: 3, at: .row(23)), dialect, options: tuned),
-                           ["top 83.5", "top 89.0", "top 94.5"])
-            // Lines with rows of their own are each a block of one.
+                           ["top 75.5", "top 81.0", "top 86.5"])
+            // Lines with rows of their own are each a block of one: two
+            // such lines under the margin's room are both brought to it.
             var own = cue(lines: 2, at: .row(24))
-            own.textBlocks[0].verticalPosition = .row(22)
+            own.textBlocks[0].verticalPosition = .row(21)
             own.textBlocks[1].verticalPosition = .row(24)
-            XCTAssertEqual(try written(own, dialect), ["top 87.5", "top 93.0"])
+            XCTAssertEqual(try written(own, dialect), ["top 83.3", "top 85.0"])
         }
     }
 
     /// The preview draws from the same function: for every row and number
     /// of lines the top it hangs the block from is the first line's
     /// `Vposition`, and `DCPLineLayout.lineFrame` — what places the text on
-    /// the picture — counts the lines of the block it is given.
+    /// the picture — counts the lines of the block it is given and takes
+    /// the margin it is given.
     func testThePreviewMovesTheBlockAsTheFileDoes() throws {
         for row in 1...26 {
             for count in 1...4 {
@@ -175,24 +214,36 @@ final class DCPExportRowPlacementTests: XCTestCase {
                                    "top " + String(format: "%.1f", 100 * preview.insetFraction),
                                    "row \(row), \(count) lines")
                 }
-                // On the grid whenever the block fits under its row.
-                if DCPOverlayGeometry.rowInsetFraction(row) + 0.07 * Double(count) <= 1 {
+                // On the grid whenever the block ends above the margin.
+                if DCPOverlayGeometry.rowInsetFraction(row) + 0.07 * Double(count) <= 0.92 {
                     XCTAssertEqual(preview.insetFraction, Double(row - 1) / 24.0, "row \(row), \(count) lines")
                 }
+                // And with the track's bottom position at 12.5 %.
+                var higher = ExportOptions()
+                higher.vPosition = 12.5
+                let previewHigher = DCPOverlayGeometry.verticalPlacement(.row(row), safeAreaBottomFraction: 0.125,
+                                                                         lines: count)
+                XCTAssertEqual(try written(cue(lines: count, at: .row(row)), .smpte, options: higher).first,
+                               "top " + String(format: "%.1f", 100 * previewHigher.insetFraction),
+                               "row \(row), \(count) lines, bottom position 12.5")
             }
         }
         let picture = CGRect(x: 0, y: 100, width: 1998, height: 1000)
-        func top(_ text: String, row: Int) -> CGFloat {
+        func top(_ text: String, row: Int, margin: Double = 0.08) -> CGFloat {
             DCPLineLayout.lineFrame(for: DCPLinePosition(text: text, vertical: .row(row), horizontal: .centered,
                                                          alignment: .center),
-                                    textSize: CGSize(width: 400, height: 120), pictureRect: picture).minY
+                                    textSize: CGSize(width: 400, height: 120), pictureRect: picture,
+                                    safeAreaBottomFraction: margin).minY
         }
         XCTAssertEqual(DCPLinePosition(text: "One\nTwo\nThree", vertical: .row(23), horizontal: .centered,
                                        alignment: .center).lineCount, 3)
-        XCTAssertEqual(top("One", row: 23), 100 + 1000 * 22.0 / 24.0, accuracy: 0.001)
-        XCTAssertEqual(top("One\nTwo", row: 23), 100 + 860, accuracy: 0.001)
-        XCTAssertEqual(top("One\nTwo\nThree", row: 25), 100 + 790, accuracy: 0.001)
-        XCTAssertEqual(top("One\nTwo", row: 20), 100 + 1000 * 19.0 / 24.0, accuracy: 0.001)
+        XCTAssertEqual(top("One", row: 21), 100 + 1000 * 20.0 / 24.0, accuracy: 0.001)
+        XCTAssertEqual(top("One", row: 23), 100 + 850, accuracy: 0.001)
+        XCTAssertEqual(top("One\nTwo", row: 23), 100 + 780, accuracy: 0.001)
+        XCTAssertEqual(top("One\nTwo\nThree", row: 25), 100 + 710, accuracy: 0.001)
+        XCTAssertEqual(top("One\nTwo", row: 19), 100 + 750, accuracy: 0.001)
+        XCTAssertEqual(top("One", row: 23, margin: 0.04), 100 + 890, accuracy: 0.001)
+        XCTAssertEqual(top("One", row: 23, margin: 0), 100 + 1000 * 22.0 / 24.0, accuracy: 0.001)
     }
 
     /// Rows a teletext page does not have. Below 1: the top edge, as the
@@ -226,9 +277,10 @@ final class DCPExportRowPlacementTests: XCTestCase {
 
     /// A position the operator set keeps its place: a percentage on the cue
     /// in a track whose own position is a row, and percentages on the lines
-    /// of a cue at a row. A row on the cue wins over the track's percentage;
-    /// a row on the track places the cues that follow it. "From these
-    /// settings" replaces rows as it replaces everything.
+    /// of a cue at a row. A row on the cue wins over the track's percentage,
+    /// which is then only the margin no block ends below; a row on the
+    /// track places the cues that follow it. "From these settings" replaces
+    /// rows as it replaces everything.
     func testWhatWinsOverARowAndWhatARowWinsOver() throws {
         var byLine = cue(lines: 2, at: .row(20))
         byLine.textBlocks[0].verticalPosition = .percentage(40)
@@ -239,9 +291,11 @@ final class DCPExportRowPlacementTests: XCTestCase {
             XCTAssertEqual(try written(cue(lines: 2, at: .percentage(30)), dialect, default: .row(20)),
                            ["bottom 37.0", "bottom 30.0"])
             XCTAssertEqual(try written(byLine, dialect), ["bottom 40.0", "bottom 33.0"])
+            XCTAssertEqual(try written(cue(lines: 2, at: .row(12)), dialect, default: .percentage(30)),
+                           ["top 45.8", "top 52.8"])
             XCTAssertEqual(try written(cue(lines: 2, at: .row(20)), dialect, default: .percentage(30)),
-                           ["top 79.2", "top 86.2"])
-            XCTAssertEqual(try written(cue(lines: 2), dialect, default: .row(20)), ["top 79.2", "top 86.2"])
+                           ["top 56.0", "top 63.0"], "ends on the track's 30 %")
+            XCTAssertEqual(try written(cue(lines: 2), dialect, default: .row(18)), ["top 70.8", "top 77.8"])
             XCTAssertEqual(try written(cue(lines: 3, at: .row(20)), dialect, options: fromSettings),
                            ["bottom 22.0", "bottom 15.0", "bottom 8.0"])
             XCTAssertEqual(try written(cue(lines: 3), dialect, options: fromSettings, default: .row(20)),
@@ -253,15 +307,15 @@ final class DCPExportRowPlacementTests: XCTestCase {
     /// write them without this correction (the same numbers as in
     /// `DCPExportLineStackingTests` and the golden export).
     func testCuesWithoutRowsAreWrittenAsTheyWere() throws {
-        let subs = [cue(0, lines: 1), cue(1, lines: 3), cue(2, lines: 2, at: .row(20)),
+        let subs = [cue(0, lines: 1), cue(1, lines: 3), cue(2, lines: 2, at: .row(18)),
                     cue(3, lines: 2, at: .safeArea(.top)), cue(4, lines: 2, at: .safeArea(.center)),
                     cue(5, lines: 2, at: .percentage(30)), cue(6, lines: 2, at: .lineShift(2))]
         XCTAssertEqual(try written(track(subs), .smpte), [
-            ["bottom 8.0"], ["bottom 22.0", "bottom 15.0", "bottom 8.0"], ["top 79.2", "top 86.2"],
+            ["bottom 8.0"], ["bottom 22.0", "bottom 15.0", "bottom 8.0"], ["top 70.8", "top 77.8"],
             ["top 8.0", "top 15.0"], ["center -3.5", "center 3.5"], ["bottom 37.0", "bottom 30.0"],
             ["bottom 8.0", "bottom 8.0"]])
         XCTAssertEqual(try written(track(subs), .interop), [
-            ["bottom 8.0"], ["bottom 22.0", "bottom 15.0", "bottom 8.0"], ["top 79.2", "top 86.2"],
+            ["bottom 8.0"], ["bottom 22.0", "bottom 15.0", "bottom 8.0"], ["top 70.8", "top 77.8"],
             ["top 8.0", "top 15.0"], ["center -3.5", "center 3.5"], ["bottom 37.0", "bottom 30.0"],
             ["bottom 15.0", "bottom 8.0"]])
     }
@@ -269,7 +323,8 @@ final class DCPExportRowPlacementTests: XCTestCase {
     // MARK: - From an STL file, and back from the package
 
     /// The whole way: subtitles saved as an EBU STL file, read back — every
-    /// cue then carries a row — and exported.
+    /// cue then carries a row — and exported. The foot of the page — one
+    /// line at row 22, two at row 20 — ends on the track's bottom margin.
     func testAnSTLFileIsExportedAtItsRows() throws {
         let tc25 = { (frames: Int64) in Timecode(totalFrames: frames, frameRate: .fps25) }
         func stlCue(_ number: Int64, _ lines: [String], row: Int) -> Subtitle {
@@ -289,7 +344,7 @@ final class DCPExportRowPlacementTests: XCTestCase {
                        [.row(22), .row(20), .row(2)])
         XCTAssertEqual(fromSTL.subtitles.map(\.textBlocks.count), [1, 2, 1])
         for dialect in Dialect.allCases {
-            XCTAssertEqual(try written(fromSTL, dialect), [["top 87.5"], ["top 79.2", "top 86.2"], ["top 4.2"]])
+            XCTAssertEqual(try written(fromSTL, dialect), [["top 85.0"], ["top 78.0", "top 85.0"], ["top 4.2"]])
         }
     }
 
@@ -352,7 +407,7 @@ final class DCPExportRowPlacementTests: XCTestCase {
                 let read = try XCTUnwrap(dialect == .smpte ? DCPSMPTEImporter.import(data).first
                                                            : DCPInterOpImporter.import(data).first)
                 let line = try XCTUnwrap(read.subtitles.first?.textBlocks.first)
-                let top = (100 * DCPOverlayGeometry.rowInsetFraction(row) * 10).rounded() / 10   // as written
+                let top = (100 * DCPOverlayGeometry.rowBlockTopFraction(row) * 10).rounded() / 10   // as written
                 guard case .percentage(let percent)? = line.verticalPosition else {
                     return XCTFail("row \(row): read as \(String(describing: line.verticalPosition))")
                 }

@@ -998,8 +998,8 @@ public enum DCPOverlayGeometry {
     /// goes, as a fraction of the picture height down from its top edge:
     /// where the row begins (`rowInsetFraction`) when the block fits under
     /// it, and otherwise as much higher as it takes for the block to end on
-    /// the bottom edge of the picture — the whole block moves, its lines
-    /// keeping their order and their spacing.
+    /// the track's bottom margin — the whole block moves, its lines keeping
+    /// their order and their spacing.
     ///
     /// The block is as tall as the DCP writers make it: `lines` steps of
     /// their line height (`lineHeightFraction`, 7 % unless an export says
@@ -1008,16 +1008,25 @@ public enum DCPOverlayGeometry {
     /// off the picture, and a row past the grid begins below the picture
     /// altogether.
     ///
-    /// No margin is kept under the block. The grid has its own foot — the
-    /// last row of a teletext page, 23, ends at 95.8 % — and any margin
-    /// would move the rows a page really uses for its last line (22 and 23,
-    /// one line) off the grid; `SubtitleFrameCompositor` keeps a block on
-    /// the picture the same way, to the edge. A block taller than the
-    /// picture begins at its top edge.
+    /// The margin (`bottomMarginFraction`) is the track's own bottom
+    /// position — what a line at the default bottom position is written
+    /// at: the export's V position, else the track's percentage, else 8 % —
+    /// so the last line of a block ends where the track's other last lines
+    /// do, and not against the edge of the picture. A teletext page sits
+    /// inside a television's margins, and its last rows, stretched over the
+    /// whole height of a cinema picture, fall lower than any subtitle is
+    /// placed there: rows 22 and 23 begin under that margin's room for one
+    /// line, and row 20 under its room for two. Those blocks are off the
+    /// grid; a block that ends above the margin is on it.
+    ///
+    /// A block taller than the room above the margin begins at the top
+    /// edge of the picture.
     public static func rowBlockTopFraction(_ row: Int, lines: Int = 1,
-                                           lineHeightFraction: Double = DCPWrittenPlacement.defaultLineHeight / 100) -> Double {
+                                           lineHeightFraction: Double = DCPWrittenPlacement.defaultLineHeight / 100,
+                                           bottomMarginFraction: Double = 0.08) -> Double {
         let height = Double(max(1, lines)) * max(0, lineHeightFraction)
-        return max(0, min(rowInsetFraction(row), 1 - height))
+        let foot = 1 - min(max(bottomMarginFraction, 0), 1)
+        return max(0, min(rowInsetFraction(row), foot - height))
     }
 
     /// Map a resolved vertical position to an anchor + inset fraction.
@@ -1032,7 +1041,8 @@ public enum DCPOverlayGeometry {
     ///
     /// `lines`: how many lines hang from the position as one block. Only a
     /// teletext row reads it, to keep a block that does not fit under its
-    /// row on the picture (`rowBlockTopFraction`).
+    /// row above the bottom margin, `safeAreaBottomFraction`
+    /// (`rowBlockTopFraction`).
     public static func verticalPlacement(_ pos: VerticalPosition,
                                          safeAreaBottomFraction: Double = 0.08,
                                          lines: Int = 1) -> VerticalPlacement {
@@ -1050,7 +1060,9 @@ public enum DCPOverlayGeometry {
             }
             return VerticalPlacement(anchor: .bottom, insetFraction: p / 100)
         case .row(let row):
-            return VerticalPlacement(anchor: .top, insetFraction: rowBlockTopFraction(row, lines: lines))
+            return VerticalPlacement(anchor: .top,
+                                     insetFraction: rowBlockTopFraction(row, lines: lines,
+                                                                        bottomMarginFraction: safeAreaBottomFraction))
         case .lineShift(let n):
             let extra = n > 0 ? Double(n) * 26.0 / 1080.0 : 0
             return VerticalPlacement(anchor: .bottom, insetFraction: safeAreaBottomFraction + extra)

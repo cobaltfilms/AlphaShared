@@ -114,7 +114,8 @@ public enum DCPVertical {
             // the bottom edge — same convention, no conversion.
             return ("bottom", max(1.0, min(100.0, pct)))
         // A teletext row hangs by its top, where the preview draws it.
-        case .row(let r):        return ("top", 100 * DCPOverlayGeometry.rowInsetFraction(r))
+        case .row(let r):
+            return ("top", 100 * DCPOverlayGeometry.rowBlockTopFraction(r, bottomMarginFraction: baseVPosition / 100))
         case .lineShift:         return ("bottom", baseVPosition)
         }
     }
