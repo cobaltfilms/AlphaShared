@@ -377,8 +377,12 @@ public final class DCPMediaExtractor {
     /// needs the samples, not a copy of them kept on disk.
     ///
     /// `onFormat` is called once, before any audio, with the channel count and
-    /// sample rate the chunks will arrive at. `chunk` is called on the calling
-    /// thread with whole frames only; the buffer is valid for the call.
+    /// sample rate the chunks will arrive at. `chunk` gets whole frames only,
+    /// in timeline order and one call at a time, but not on the calling
+    /// thread: decoded sound comes from the thread draining ffmpeg's stdout
+    /// (silence for a reel without sound from the calling thread, between
+    /// two decodes). All calls have returned when this returns. The buffer is
+    /// valid for the call.
     public func streamDiscreteAudio(
         composition: DCPComposition,
         onFormat: @escaping (_ channels: Int, _ sampleRate: Double, _ duration: Double) -> Void,
