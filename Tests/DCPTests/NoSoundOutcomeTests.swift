@@ -32,11 +32,11 @@ final class NoSoundOutcomeTests: XCTestCase {
         XCTAssertEqual(e.localizedDescription, "DCP media extraction failed. This composition has no sound track.")
     }
 
-    func testAVersionFileWithoutItsSoundIsSoundInTheOV() throws {
+    func testASoundReferencedButNotInThePackageIsNotInThisPackage() throws {
         let sound = DCPAssetRef(kind: .sound, editRateNum: 24, intrinsicDuration: 48, duration: 48)
         let e = try XCTUnwrap(outcome(DCPComposition(standard: .smpte, title: "vf",
                                                     reels: [DCPReel(picture: picture(), sound: sound)])))
-        guard case .soundInOriginalVersion = e else { return XCTFail("\(e)") }
+        guard case .soundNotInThisPackage = e else { return XCTFail("\(e)") }
         XCTAssertTrue(e.isNoSoundOfItsOwn)
         XCTAssertTrue(e.localizedDescription.hasPrefix("DCP media extraction failed. The sound track is not in this package"))
     }

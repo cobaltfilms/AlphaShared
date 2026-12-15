@@ -30,14 +30,17 @@ public enum SilentTransport {
     /// An asset exactly `frames` edit units long at `editRateNum/editRateDen`
     /// frames per second, silent throughout. Its duration's timescale is the
     /// edit rate's numerator (24000 for 24000/1001), so it is exact.
-    public static func asset(frames: Int, editRateNum: Int, editRateDen: Int = 1) async throws -> AVAsset {
+    /// `directory`: where the silence file is kept — the temporary directory
+    /// unless a test gives one of its own.
+    public static func asset(frames: Int, editRateNum: Int, editRateDen: Int = 1,
+                             directory: URL? = nil) async throws -> AVAsset {
         guard frames > 0, editRateNum > 0, editRateDen > 0,
               // One frame must fit in the silence: rates down to 0.5 fps.
               editRateDen * silenceSampleRate <= editRateNum * silenceSamples * 2
         else { throw Failure.noSilence }
         let total = duration(frames: frames, editRateNum: editRateNum, editRateDen: editRateDen)
         let frame = duration(frames: 1, editRateNum: editRateNum, editRateDen: editRateDen)
-        let silence = AVURLAsset(url: try silenceFile())
+        let silence = AVURLAsset(url: try silenceFile(in: directory))
         guard let source = try await silence.loadTracks(withMediaType: .audio).first,
               CMTimeCompare(try await silence.load(.duration), frame) >= 0
         else { throw Failure.noSilence }
@@ -63,8 +66,8 @@ public enum SilentTransport {
     private static let fileLock = NSLock()
 
     /// The one silence file, written if missing or not what it should be.
-    static func silenceFile() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
+    static func silenceFile(in directory: URL? = nil) throws -> URL {
+        let url = (directory ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("AlphaShared-silence-48k-v1.wav")
         fileLock.lock(); defer { fileLock.unlock() }
         if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int,
