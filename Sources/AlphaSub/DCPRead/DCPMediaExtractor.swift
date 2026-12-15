@@ -20,6 +20,23 @@ public final class DCPMediaExtractor {
         case noAsset(String)
         case cancelled
         case failed(String)
+        /// The composition has no sound track: not a failure to read one.
+        case noSoundTrack
+        /// A sound track referenced but not in this package — as a Version
+        /// File's is, in its Original Version; a damaged asset map reads the
+        /// same, so no more than that is claimed. Not a failure to read one.
+        case soundNotInThisPackage
+
+        /// True for the two outcomes that mean "this composition has no sound
+        /// of its own here" rather than "its sound could not be read": a host
+        /// plays such a composition in silence (`SilentTransport`) instead of
+        /// reporting a fault.
+        public var isNoSoundOfItsOwn: Bool {
+            switch self {
+            case .noSoundTrack, .soundNotInThisPackage: return true
+            default: return false
+            }
+        }
 
         public var errorDescription: String? {
             switch self {
@@ -30,6 +47,13 @@ public final class DCPMediaExtractor {
             case .cancelled:
                 return String(localized: "Extraction cancelled.")
             case .failed(let m):
+                return String(localized: "DCP media extraction failed. \(m)")
+            // Worded exactly as before they had cases of their own.
+            case .noSoundTrack:
+                let m = String(localized: "This composition has no sound track.")
+                return String(localized: "DCP media extraction failed. \(m)")
+            case .soundNotInThisPackage:
+                let m = String(localized: "The sound track is not in this package — it is a Version File (VF), so its picture and sound come from the Original Version. Open the OV, or place it beside this package.")
                 return String(localized: "DCP media extraction failed. \(m)")
             }
         }
@@ -445,9 +469,9 @@ public final class DCPMediaExtractor {
             // telling its owner the package "has no sound asset on disk" sends
             // them looking for a fault that is not there.
             if soundSlots.isEmpty {
-                throw ExtractError.failed(String(localized: "This composition has no sound track."))
+                throw ExtractError.noSoundTrack
             }
-            throw ExtractError.failed(String(localized: "The sound track is not in this package — it is a Version File (VF), so its picture and sound come from the Original Version. Open the OV, or place it beside this package."))
+            throw ExtractError.soundNotInThisPackage
         }
 
         let dir = Self.cacheDirectory(for: composition)

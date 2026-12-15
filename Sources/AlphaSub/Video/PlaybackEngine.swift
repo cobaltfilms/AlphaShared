@@ -351,7 +351,29 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
     /// `load(url:)` under a number taken with `reserveLoad()`.
     @discardableResult
     public func load(url: URL, reserved request: Int) async -> Bool {
-        let asset = AVAsset(url: url)
+        await mount(AVAsset(url: url), probing: url, reserved: request)
+    }
+
+    /// Loads an asset that is not a file — `SilentTransport`'s, for a
+    /// composition with no sound of its own — under a number taken with
+    /// `reserveLoad()`, exactly as `load(url:reserved:)` loads a file: the
+    /// same reset, the same numbering, the same end-of-item notification.
+    /// An asset has no file to probe: `audioChannelCount` is 0.
+    @discardableResult
+    public func load(asset: AVAsset, reserved request: Int) async -> Bool {
+        await mount(asset, probing: nil, reserved: request)
+    }
+
+    /// How a file's sound is probed after it is mounted. A test hook: the
+    /// probe is the one write of a mount that lands later, after an await.
+    var audioTrackProbe: @Sendable (URL) async -> (channels: Int, layout: String?)? = { url in
+        guard let info = try? await VideoProbe.shared.probe(url: url).audioTrackInfo else { return nil }
+        return (info.channelCount, info.layoutDescription)
+    }
+    /// The last probe started, so a test can wait for it to land.
+    private(set) var audioProbeTask: Task<Void, Never>?
+
+    private func mount(_ asset: AVAsset, probing url: URL?, reserved request: Int) async -> Bool {
 
         let duration: CMTime
         do {
@@ -387,13 +409,18 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
             self.isVideoLoaded = false
             self.displaySize = .zero
 
+            // Every write that lands after this turn is for this load only,
+            // checked on its token (set below, before the item goes in, and
+            // moved on by the next load or an unload): a later mount, or an
+            // unload, must not be overwritten by it.
             self.itemStatusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] item, _ in
-                guard let self else { return }
+                guard let self, self.loadToken == request else { return }
                 if item.status == .readyToPlay {
                     self.isVideoLoaded = true
                     self.durationObservation = item.observe(\.duration, options: [.new]) { [weak self] _, change in
+                        guard let self, self.loadToken == request else { return }
                         if let newValue = change.newValue, newValue.seconds > 0 {
-                            self?.duration = newValue.seconds
+                            self.duration = newValue.seconds
                         }
                     }
                     if item.duration.seconds > 0 {
@@ -412,7 +439,10 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
             self.presentationSizeObservation = playerItem.observe(\.presentationSize, options: [.new, .initial]) { [weak self] item, _ in
                 let size = item.presentationSize
                 guard size.width > 0, size.height > 0 else { return }
-                DispatchQueue.main.async { self?.displaySize = size }
+                DispatchQueue.main.async {
+                    guard let self, self.loadToken == request else { return }
+                    self.displaySize = size
+                }
             }
 
             // The end of THIS item, and of no other: a re-read swaps the item
@@ -435,12 +465,23 @@ public final class PlaybackEngine: ObservableObject, @unchecked Sendable {
             // Re-attach the DeckLink video tap to the new item if one is active.
             if self.videoFrameSink != nil { self.attachVideoOutput() }
 
-            Task { [weak self] in
-                if let info = try? await VideoProbe.shared.probe(url: url).audioTrackInfo {
+            // Not a file: nothing to probe, and no channels.
+            guard let url else {
+                self.audioChannelCount = 0
+                self.audioLayoutDescription = nil
+                return true
+            }
+            let probe = self.audioTrackProbe
+            self.audioProbeTask = Task { [weak self] in
+                if let info = await probe(url) {
                     await MainActor.run {
-                        self?.audioChannelCount = info.channelCount
-                        self?.audioLayoutDescription = info.layoutDescription
-                        self?.scheduleApplyAudioMix()
+                        // The probe of an item since replaced or unloaded: a
+                        // silent mount straight after a sound kept the
+                        // sound's six channels.
+                        guard let self, self.loadToken == request else { return }
+                        self.audioChannelCount = info.channels
+                        self.audioLayoutDescription = info.layout
+                        self.scheduleApplyAudioMix()
                     }
                 }
             }
