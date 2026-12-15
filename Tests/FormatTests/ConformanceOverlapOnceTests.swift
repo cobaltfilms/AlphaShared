@@ -292,10 +292,19 @@ final class ConformanceOverlapOnceTests: XCTestCase {
         "side by side on Scope / dcp_smpte / per cue": "e3b0c44298fc",
         "side by side on Scope / dcp_interop / summary": "e3b0c44298fc",
         "side by side on Scope / dcp_interop / per cue": "e3b0c44298fc",
-        "teletext rows / dcp_smpte / summary": "3ff81e1be266",
-        "teletext rows / dcp_smpte / per cue": "3ff81e1be266",
-        "teletext rows / dcp_interop / summary": "bcd4e9e66ba7",
-        "teletext rows / dcp_interop / per cue": "1d9f87b5fd3e",
+        // Re-recorded with the teletext row fix (fix/stl-row-placement):
+        // rows are now written on the preview's grid in both dialects, so
+        // the old findings were the old placement's — SMPTE wrote each row
+        // number up from the bottom on every line (cues 2 and 3 "at one
+        // height"), InterOp wrote the base position (cue 3 at one height,
+        // row 23 at bottom 8.0 on the dialogue). Now cues 2 and 3 are
+        // stacked and row 23 hangs from top 85.0, above the dialogue's
+        // baseline at bottom 8.0: at 42 points their capitals do not meet
+        // (from 48 they do, and the check says so). An empty list.
+        "teletext rows / dcp_smpte / summary": "e3b0c44298fc",
+        "teletext rows / dcp_smpte / per cue": "e3b0c44298fc",
+        "teletext rows / dcp_interop / summary": "e3b0c44298fc",
+        "teletext rows / dcp_interop / per cue": "e3b0c44298fc",
         "line shifts / dcp_smpte / summary": "808fa308f614",
         "line shifts / dcp_smpte / per cue": "19ce75e917c8",
         "line shifts / dcp_interop / summary": "c1e74a36ef6e",
@@ -359,8 +368,10 @@ final class ConformanceOverlapOnceTests: XCTestCase {
                            "\(list.name) is now:\n\(list.text)")
         }
         // The corpus says something: these are findings, not empty lists.
-        XCTAssertEqual(total, 488)
-        XCTAssertEqual(onScreen, 478)
+        // 488 and 478 before the teletext row fix: its six findings are
+        // gone (see the "teletext rows" digests).
+        XCTAssertEqual(total, 482)
+        XCTAssertEqual(onScreen, 472)
     }
 
     // MARK: 2. Both lists from one ask
