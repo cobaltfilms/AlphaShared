@@ -353,10 +353,12 @@ public enum SubtitleOverlapCheck {
     private static func check(_ question: Question, _ track: Track) -> Report {
         let key = Key(question, track)
         cacheLock.lock()
+        counted.asked += 1
         if let cached = cache, cached.key == key {
             cacheLock.unlock()
             return cached.report
         }
+        counted.measured += 1
         cacheLock.unlock()
         let report = run(track, question)
         cacheLock.lock()
@@ -367,6 +369,22 @@ public enum SubtitleOverlapCheck {
 
     nonisolated(unsafe) private static var cache: (key: Key, report: Report)?
     private static let cacheLock = NSLock()
+
+    /// For tests: how many times the check was asked, and how many of those
+    /// measured the track. Asking is not free even when the answer is
+    /// remembered — the question's key reads every cue and digests the font
+    /// file — so a caller that needs two lists asks once and builds both
+    /// (`ConformanceValidator.exportFindings`).
+    struct Counts: Equatable {
+        var asked = 0
+        var measured = 0
+    }
+    nonisolated(unsafe) private static var counted = Counts()
+    static var counts: Counts {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return counted
+    }
 
     /// What a remembered run answers for. The font is identified by what it
     /// is — its name, or the SHA-256 of its bytes: two font files of one
