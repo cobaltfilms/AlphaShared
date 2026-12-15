@@ -113,7 +113,9 @@ public enum DCPVertical {
             // Model 0 = bottom; DCP bottom-anchored Vposition counts up from
             // the bottom edge — same convention, no conversion.
             return ("bottom", max(1.0, min(100.0, pct)))
-        case .row(let r):        return ("top", Double(r))
+        // A teletext row hangs by its top, where the preview draws it.
+        case .row(let r):
+            return ("top", 100 * DCPOverlayGeometry.rowBlockTopFraction(r, bottomMarginFraction: baseVPosition / 100))
         case .lineShift:         return ("bottom", baseVPosition)
         }
     }

@@ -9,7 +9,8 @@ import AlphaSubCore
 /// typed, or from an SRT — with three lines or more was written with every
 /// line at the base height, one over the other, while the preview stacked
 /// them. One and two lines were right and are written exactly as before;
-/// every other placement here is pinned as 1.7.7 wrote it.
+/// every other placement here is pinned as 1.7.7 wrote it. Teletext rows,
+/// corrected since, have their own file: `DCPExportRowPlacementTests`.
 final class DCPExportLineStackingTests: XCTestCase {
 
     private enum Dialect { case smpte, interop }
@@ -149,25 +150,11 @@ final class DCPExportLineStackingTests: XCTestCase {
         }
     }
 
-    /// Rows and line shifts are NOT corrected here, and are pinned as 1.7.7
-    /// writes them so that nothing about them changes unnoticed. What a
-    /// teletext row is on a cinema picture is not settled in this package
-    /// (the preview, the WebVTT writer and the STL writer each read it
-    /// differently), so no number is put in its place.
-    ///
-    /// ST 428-7 writes the row number itself as a percentage up from the
-    /// bottom, on every line; InterOp ignores the row and writes the base,
-    /// stacking two lines and no other number. A line shift is ignored by
-    /// both.
-    func testRowsAndLineShiftsAreWrittenAsTheyWere() throws {
-        XCTAssertEqual(try texts(cue(lines: 1, at: .row(20)), .smpte), expected(.smpte, "bottom", ["20"]))
-        XCTAssertEqual(try texts(cue(lines: 2, at: .row(20)), .smpte), expected(.smpte, "bottom", ["20", "20"]))
-        XCTAssertEqual(try texts(cue(lines: 3, at: .row(20)), .smpte), expected(.smpte, "bottom", ["20", "20", "20"]))
-        XCTAssertEqual(try texts(cue(lines: 1, at: .row(20)), .interop), expected(.interop, "bottom", ["8.0"]))
-        XCTAssertEqual(try texts(cue(lines: 2, at: .row(20)), .interop), expected(.interop, "bottom", ["15.0", "8.0"]))
-        XCTAssertEqual(try texts(cue(lines: 3, at: .row(20)), .interop),
-                       expected(.interop, "bottom", ["8.0", "8.0", "8.0"]))
-
+    /// Line shifts are NOT corrected here, and are pinned as 1.7.7 writes
+    /// them so that nothing about them changes unnoticed: both dialects
+    /// ignore the shift and write the base, ST 428-7 on every line, InterOp
+    /// stacking two lines and no other number.
+    func testLineShiftsAreWrittenAsTheyWere() throws {
         XCTAssertEqual(try texts(cue(lines: 1, at: .lineShift(2)), .smpte), expected(.smpte, "bottom", ["8.0"]))
         XCTAssertEqual(try texts(cue(lines: 2, at: .lineShift(2)), .smpte), expected(.smpte, "bottom", ["8.0", "8.0"]))
         XCTAssertEqual(try texts(cue(lines: 3, at: .lineShift(2)), .smpte),

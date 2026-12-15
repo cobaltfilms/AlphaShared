@@ -32,6 +32,10 @@ public enum DCPWrittenPlacement {
     /// ask for the dialect that will be written.
     public enum Dialect: Equatable, CaseIterable, Sendable { case smpte, interop }
 
+    /// What a stack of lines steps by when the export has no line height
+    /// of its own, in percent of the picture height.
+    public static let defaultLineHeight = 7.0
+
     /// The track-wide numbers both exporters place by, as they take them
     /// from the track and from the export's options.
     public struct Settings: Equatable {
@@ -62,7 +66,7 @@ public enum DCPWrittenPlacement {
                 }
                 return 8.0
             }()
-            lineHeight = opts.lineHeight ?? 7.0
+            lineHeight = opts.lineHeight ?? DCPWrittenPlacement.defaultLineHeight
             placeFromSettings = DCPPositionSource(opts) == .settings
             stackSpacing = LayoutConsensus.lineSpacing(of: track.subtitles) ?? lineHeight
         }
@@ -180,6 +184,8 @@ public enum DCPWrittenPlacement {
         switch pos {
         case .safeArea(.top): return "top"
         case .safeArea(.center): return "center"
+        // A teletext row is hung by its top, as the preview hangs it.
+        case .row: return "top"
         default: return "bottom"
         }
     }
@@ -196,6 +202,43 @@ public enum DCPWrittenPlacement {
         }
     }
 
+    /// A cue at a teletext row, in either dialect (both count `Vposition` in
+    /// percent of the picture height from the `Valign` edge): with
+    /// `Valign="top"`, the top of the first line where the row begins on the
+    /// preview's grid (`DCPOverlayGeometry.rowInsetFraction` — 24 rows, row 1
+    /// at the top edge), and each further line one line height lower, as
+    /// from the top position.
+    ///
+    /// The row number itself used to be written — as a percentage up from
+    /// the BOTTOM, on every line, by the ST 428-7 writer (row 1, the top of
+    /// a teletext page, landed at the bottom of the screen), and not at all
+    /// by the InterOp writer, which wrote the base position.
+    ///
+    /// A block that does not fit under its row is moved up whole until its
+    /// last line ends on the track's bottom margin, `baseVPosition` — where
+    /// a line at the default bottom position is written
+    /// (`DCPOverlayGeometry.rowBlockTopFraction`, which the preview draws
+    /// from too): at the defaults two lines from row 23 are written 78.0
+    /// and 85.0, not 91.7 and 98.7 with the second below the picture. Only
+    /// a block taller than the room above the margin still runs down the
+    /// picture, and stops at 100.
+    ///
+    /// Who places a row cue: the cue. Every cue of an STL import carries
+    /// its own row, so a vertical position given to the TRACK (DCP Subtitle
+    /// Settings) does not put them there — a track's position is for the
+    /// cues that have none of their own (`Track.effectivePosition`). What
+    /// it does for a row cue is set that margin: no block ends below the
+    /// track's percentage. The one thing that replaces rows is "From these
+    /// settings", which places every cue from the export's own layout.
+    private static func rowVPosition(_ row: Int, blockIndex: Int, totalBlocks: Int,
+                                     baseVPosition: Double, lineHeight: Double) -> String {
+        let blockTop = 100 * DCPOverlayGeometry.rowBlockTopFraction(row, lines: totalBlocks,
+                                                                    lineHeightFraction: lineHeight / 100,
+                                                                    bottomMarginFraction: baseVPosition / 100)
+        let top = blockTop + Double(blockIndex) * lineHeight
+        return String(format: "%.1f", max(0.0, min(100.0, top)))
+    }
+
     private static func smpteVPosition(_ pos: VerticalPosition, blockIndex: Int, totalBlocks: Int, baseVPosition: Double = 8.0, lineHeight: Double = 7.0) -> String {
         switch pos {
         case .percentage(let pct):
@@ -209,7 +252,7 @@ public enum DCPWrittenPlacement {
             let vpos = base + Double(totalBlocks - 1 - blockIndex) * lineHeight
             return String(format: "%.1f", max(1.0, min(100.0, vpos)))
         case .row(let r):
-            return String(r)
+            return rowVPosition(r, blockIndex: blockIndex, totalBlocks: totalBlocks, baseVPosition: baseVPosition, lineHeight: lineHeight)
         case .safeArea(.bottom):
             // The last line sits on the base and each line before it one
             // line height higher, for any number of lines. Only two lines
@@ -270,7 +313,9 @@ public enum DCPWrittenPlacement {
             let linesBelow = totalBlocks - 1 - blockIndex
             return String(format: "%.1f", linesBelow > 0 ? baseVPosition + Double(linesBelow) * lineHeight
                                                          : baseVPosition)
-        default: // rows and line shifts: written as before (two lines stacked, no other number)
+        case .row(let r):
+            return rowVPosition(r, blockIndex: blockIndex, totalBlocks: totalBlocks, baseVPosition: baseVPosition, lineHeight: lineHeight)
+        default: // line shifts: written as before (two lines stacked, no other number)
             if totalBlocks == 2 {
                 return String(format: "%.1f", blockIndex == 0 ? (baseVPosition + lineHeight) : baseVPosition)
             }

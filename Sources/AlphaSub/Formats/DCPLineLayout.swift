@@ -38,7 +38,7 @@ public enum DCPLineLayout {
         let hPad = horizontalMargin * sf
 
         let vertical = DCPOverlayGeometry.verticalPlacement(
-            line.vertical, safeAreaBottomFraction: safeAreaBottomFraction)
+            line.vertical, safeAreaBottomFraction: safeAreaBottomFraction, lines: line.lineCount)
         let y: CGFloat
         switch vertical.anchor {
         case .top:
