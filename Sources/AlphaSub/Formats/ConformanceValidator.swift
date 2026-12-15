@@ -209,11 +209,52 @@ public enum ConformanceValidator {
     /// or the project's), for the on-screen overlap check; Flat when nil.
     /// That check judges what this export will write, not what an imported
     /// file said (`onScreenOverlaps(inFile:pictureSize:font:)` does that).
+    /// For this list and `validatePerCue`'s together, `exportFindings`.
     public static func validate(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil, expectedFrameRate: FrameRate? = nil,
                                 pictureSize: CGSize? = nil) -> [ConformanceIssue] {
         guard let spec = spec(for: formatID) else { return [] }
         // Exporters are single-track; validate the track that will be written.
         guard let track = tracks.first, !track.subtitles.isEmpty else { return [] }
+        return summary(of: track, spec: spec, formatID: formatID, options: options,
+                       expectedFrameRate: expectedFrameRate,
+                       onScreen: onScreenReport(track: track, formatID: formatID, options: options,
+                                                pictureSize: pictureSize))
+    }
+
+    /// Both lists of an export's check — the summary `validate` gives (one
+    /// finding per rule, for the sheet shown before an export) and the rows
+    /// `validatePerCue` gives (one per cue, for a list that selects them) —
+    /// with the on-screen overlap check asked once for the two. For a caller
+    /// that shows a count and then lists what it counted: the two lists are
+    /// of the same run, and the track is read once.
+    public struct ExportFindings {
+        /// What `validate` returns.
+        public let summary: [ConformanceIssue]
+        /// What `validatePerCue` returns.
+        public let perCue: [ConformanceIssue]
+    }
+
+    /// `validate` and `validatePerCue` together; the parameters are theirs.
+    public static func exportFindings(_ tracks: [Track], formatID: FormatID, options: ExportOptions? = nil,
+                                      expectedFrameRate: FrameRate? = nil,
+                                      pictureSize: CGSize? = nil) -> ExportFindings {
+        guard let spec = spec(for: formatID), let track = tracks.first, !track.subtitles.isEmpty else {
+            return ExportFindings(summary: [], perCue: [])
+        }
+        let onScreen = onScreenReport(track: track, formatID: formatID, options: options, pictureSize: pictureSize)
+        return ExportFindings(
+            summary: summary(of: track, spec: spec, formatID: formatID, options: options,
+                             expectedFrameRate: expectedFrameRate, onScreen: onScreen),
+            perCue: perCue(of: track, spec: spec, formatID: formatID,
+                           expectedFrameRate: expectedFrameRate, onScreen: onScreen))
+    }
+
+    /// `validate`'s list. `onScreen`: the on-screen judgement of this export
+    /// (`onScreenReport`), asked by the caller — once, whatever is built
+    /// from it.
+    private static func summary(of track: Track, spec: FormatSpec, formatID: FormatID, options: ExportOptions?,
+                                expectedFrameRate: FrameRate?,
+                                onScreen: SubtitleOverlapCheck.Report?) -> [ConformanceIssue] {
         var issues = validate(subtitles: track.subtitles, spec: spec)
         // Frame-rate checks depend on the chosen export frame rate, so they
         // live here rather than in the spec. Insert any error first so it
@@ -221,12 +262,15 @@ public enum ConformanceValidator {
         if let frIssue = frameRateIssue(formatID: formatID, track: track, options: options) {
             issues.insert(frIssue, at: 0)
         }
-        if let overlap = onScreenOverlapSummary(track: track, formatID: formatID, options: options,
-                                                pictureSize: pictureSize) {
-            issues.append(overlap)
+        // The count of cues drawn over another, then the cues whose lines
+        // this export writes at one height, one finding per cause: two
+        // readings of one judgement.
+        if let onScreen {
+            if let overlap = SubtitleOverlapCheck.summaryIssue(onScreen, in: track) {
+                issues.append(overlap)
+            }
+            issues += SubtitleOverlapCheck.unstackedIssues(onScreen, in: track)
         }
-        issues += onScreenUnstackedIssues(track: track, formatID: formatID, options: options,
-                                          pictureSize: pictureSize)
         // Track-vs-video mismatch is a whole-document warning that applies to
         // every format; surface it after the format allow-list error so the
         // blocker (if any) stays on top.
@@ -255,34 +299,16 @@ public enum ConformanceValidator {
     /// question: each line where the exporter of `formatID` will write it
     /// with `options` (`SubtitleOverlapCheck.checkExport`). For a file as it
     /// is, see `onScreenOverlaps(inFile:pictureSize:font:)`.
-    private static func onScreenOverlapIssues(track: Track, formatID: FormatID,
-                                              options: ExportOptions?,
-                                              pictureSize: CGSize?) -> [ConformanceIssue] {
-        guard formatID == .dcp_smpte || formatID == .dcp_interop else { return [] }
-        let report = SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
-                                                      pictureSize: pictureSize)
-        return SubtitleOverlapCheck.perCueIssues(report, in: track)
-    }
-
-    private static func onScreenOverlapSummary(track: Track, formatID: FormatID,
-                                               options: ExportOptions?,
-                                               pictureSize: CGSize?) -> ConformanceIssue? {
+    ///
+    /// The one place the validator asks: every finding of a call is read
+    /// from this report. Asking again would be answered from memory, but
+    /// not for nothing — the question's key reads every cue of the track.
+    /// Nil for a format that places no line.
+    private static func onScreenReport(track: Track, formatID: FormatID, options: ExportOptions?,
+                                       pictureSize: CGSize?) -> SubtitleOverlapCheck.Report? {
         guard formatID == .dcp_smpte || formatID == .dcp_interop else { return nil }
-        let report = SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
-                                                      pictureSize: pictureSize)
-        return SubtitleOverlapCheck.summaryIssue(report, in: track)
-    }
-
-    /// The cues whose lines this export writes at one height, one finding
-    /// per cause (`SubtitleOverlapCheck.unstackedIssues`); the same
-    /// remembered run as the summary above.
-    private static func onScreenUnstackedIssues(track: Track, formatID: FormatID,
-                                                options: ExportOptions?,
-                                                pictureSize: CGSize?) -> [ConformanceIssue] {
-        guard formatID == .dcp_smpte || formatID == .dcp_interop else { return [] }
-        let report = SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
-                                                      pictureSize: pictureSize)
-        return SubtitleOverlapCheck.unstackedIssues(report, in: track)
+        return SubtitleOverlapCheck.checkExport(of: track, formatID: formatID, options: options,
+                                                pictureSize: pictureSize)
     }
 
     /// Subtitles drawn over each other in a DCP subtitle file **as it is** —
@@ -433,6 +459,15 @@ public enum ConformanceValidator {
                                       pictureSize: CGSize? = nil) -> [ConformanceIssue] {
         guard let spec = spec(for: formatID) else { return [] }
         guard let track = tracks.first, !track.subtitles.isEmpty else { return [] }
+        return perCue(of: track, spec: spec, formatID: formatID, expectedFrameRate: expectedFrameRate,
+                      onScreen: onScreenReport(track: track, formatID: formatID, options: options,
+                                               pictureSize: pictureSize))
+    }
+
+    /// `validatePerCue`'s list; `onScreen` as for `summary(of:…)`.
+    private static func perCue(of track: Track, spec: FormatSpec, formatID: FormatID,
+                               expectedFrameRate: FrameRate?,
+                               onScreen: SubtitleOverlapCheck.Report?) -> [ConformanceIssue] {
         var issues = validatePerCue(subtitles: track.subtitles, spec: spec)
         if formatID == .ttml_davinci {
             let simplified = cuesResolveSimplifies(track.subtitles)
@@ -447,8 +482,7 @@ public enum ConformanceValidator {
                 issues.sort(by: perCueOrder)
             }
         }
-        let overlaps = onScreenOverlapIssues(track: track, formatID: formatID, options: options,
-                                             pictureSize: pictureSize)
+        let overlaps = onScreen.map { SubtitleOverlapCheck.perCueIssues($0, in: track) } ?? []
         if !overlaps.isEmpty {
             issues += overlaps
             issues.sort(by: perCueOrder)
