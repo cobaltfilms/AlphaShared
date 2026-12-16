@@ -5,10 +5,11 @@ The in-app **Send** button of AlphaDCP and AlphaSUB (`FeedbackClient` in
 
     POST https://feedback.cobaltfilms.be/api/feedback
     {"kind": "bug"|"feature", "summary": "…", "details": "…",
-     "app_version": "1.6.13", "product": "alphadcp"|"alphasub"}
+     "app_version": "1.6.13", "product": "alphadcp"|"alphasub"|"alphareplica"}
 
 The Worker files the report as a **public issue** in the app's own repository
-(`cobaltfilms/AlphaDCP` or `cobaltfilms/AlphaSub`), labelled `from-app` and
+(`cobaltfilms/AlphaDCP`, `cobaltfilms/AlphaSub` or `cobaltfilms/AlphaReplica`;
+an unknown product goes to AlphaSub), labelled `from-app` and
 `bug` or `enhancement`, and answers `{"ok": true, "url": …, "number": …}`; the
 app opens that URL so the reporter can follow the issue.
 
@@ -41,7 +42,8 @@ spot: no network, no real App.
      comes with it). Nothing else.
    - Where can it be installed: *Only on this account*.
 2. **Install it** on the `cobaltfilms` account, *Only select repositories*:
-   `AlphaDCP` and `AlphaSub`.
+   `AlphaDCP`, `AlphaSub` and `AlphaReplica`. A new app needs its repository
+   added to the installation AND to `REPOSITORIES` in `lib.js`.
 3. **Generate a private key** (App page ▸ Private keys) and convert it to
    PKCS#8, the form the Worker's WebCrypto reads:
 

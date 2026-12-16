@@ -56,6 +56,16 @@ test("an AlphaDCP report becomes an issue in AlphaDCP's repository", async () =>
   assert.match(minted.auth, /^Bearer /);
 });
 
+test("an AlphaReplica report goes to AlphaReplica's repository", async () => {
+  const calls = fakeGitHub();
+  const response = await worker.fetch(post({ summary: "x", product: "alphareplica", app_version: "1.0" }), env);
+  assert.equal((await response.json()).url, "https://github.com/cobaltfilms/AlphaReplica/issues/9");
+  const created = calls.find((c) => c.path === "/repos/cobaltfilms/AlphaReplica/issues");
+  assert.match(created.body.body, /Sent from AlphaReplica 1\.0/);
+  const minted = calls.find((c) => c.path.endsWith("/access_tokens"));
+  assert.deepEqual(minted.body.repositories, ["AlphaReplica"]);
+});
+
 test("an unknown product reports to AlphaSUB", async () => {
   const calls = fakeGitHub();
   await worker.fetch(post({ summary: "x", product: "other" }), env);

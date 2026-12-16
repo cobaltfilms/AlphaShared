@@ -3,9 +3,10 @@
 export const REPOSITORIES = {
   alphadcp: "cobaltfilms/AlphaDCP",
   alphasub: "cobaltfilms/AlphaSub",
+  alphareplica: "cobaltfilms/AlphaReplica",
 };
 
-const PRODUCT_NAMES = { alphadcp: "AlphaDCP", alphasub: "AlphaSUB" };
+const PRODUCT_NAMES = { alphadcp: "AlphaDCP", alphasub: "AlphaSUB", alphareplica: "AlphaReplica" };
 
 export const LIMITS = { summary: 200, details: 8000, body: 32 * 1024 };
 
