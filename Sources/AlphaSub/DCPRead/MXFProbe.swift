@@ -126,10 +126,27 @@ public enum MXFProbe {
         // -i: identity (AssetUUID, encryption). -H: header metadata
         // (EditRate). -d: essence descriptor (language, duration).
         proc.arguments = ["-i", "-H", "-d", url.path]
+        // stdout and stderr apart. asdcp-info warns on stderr about any UL
+        // its dictionary lacks — DaVinci Resolve 21.2.1 writes one
+        // (060e2b34.0101010e.04040503) in every track file — and stderr is
+        // unbuffered while stdout to a pipe is not, so the warning arrived
+        // first through a shared pipe and the parser, reading the first line,
+        // refused the file as "not an AS-DCP MXF". A warning can also land in
+        // the middle of a stdout line, so the two are never mixed.
         let pipe = Pipe()
+        let errorPipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = pipe
+        proc.standardError = errorPipe
         try proc.run()
+        // stderr is drained beside stdout, so a chatty stderr can never fill
+        // its pipe and stop the process.
+        var errorData = Data()
+        let errorDrained = DispatchGroup()
+        errorDrained.enter()
+        DispatchQueue.global().async {
+            errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+            errorDrained.leave()
+        }
         // asdcp-info is fast but bound it so a hung process can't wedge the UI.
         //
         // A killed run must NOT be parsed. asdcp-info prints the essence-type
@@ -149,7 +166,14 @@ public enum MXFProbe {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         timeout.cancel()
-        let output = String(data: data, encoding: .utf8) ?? ""
+        errorDrained.wait()
+        let standardOutput = String(data: data, encoding: .utf8) ?? ""
+        // A file asdcp-info cannot open at all says why on stderr alone
+        // ("Unexpected UL preamble"); that is what is parsed — and refused —
+        // when stdout is empty.
+        let output = standardOutput.isEmpty
+            ? (String(data: errorData, encoding: .utf8) ?? "")
+            : standardOutput
         // The watchdog's terminate() lands as SIGTERM, so an uncaught signal
         // means either it fired or asdcp-info crashed. Neither leaves output
         // worth parsing.
@@ -166,11 +190,17 @@ public enum MXFProbe {
     static func parse(_ output: String, fileURL: URL) throws -> Result {
         // First line: "SMPTE 429 file essence type is Timed Text, (29773 edit units)."
         // or for non-MXF: "File is not AS-DCP: ..."
+        //
+        // The sentence is looked for, not taken from the first line: a
+        // warning printed ahead of it ("UL Dictionary: unknown UL: …") is
+        // not a verdict on the file.
         let lines = output.split(separator: "\n", omittingEmptySubsequences: false)
-        guard let first = lines.first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
-            throw ProbeError.notMXF
-        }
-        let firstLine = String(first)
+        let verdict = lines.first(where: {
+            $0.contains("file essence type is") || $0.contains("File is not AS-DCP")
+                || $0.contains("not proper OP-Atom")
+        }) ?? lines.first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+        guard let verdict else { throw ProbeError.notMXF }
+        let firstLine = String(verdict)
 
         if firstLine.contains("File is not AS-DCP") || firstLine.contains("not proper OP-Atom") {
             throw ProbeError.notMXF

@@ -79,6 +79,75 @@ final class MXFProbeTests: XCTestCase {
         XCTAssertEqual(result.durationEditUnits, 172800)
     }
 
+    // MARK: A warning ahead of the essence line
+    //
+    // DaVinci Resolve 21.2.1 writes a UL asdcp-info's dictionary lacks
+    // (060e2b34.0101010e.04040503), and asdcp-info warns about it on stderr
+    // before stdout's first line arrives. Every track file it wrote was
+    // refused as "not an AS-DCP MXF" when imported on its own.
+
+    private let unknownULWarning = "UL Dictionary: unknown UL: 060e2b34.0101010e.04040503.00000000"
+
+    func testAWarningBeforeTheEssenceLineIsNotAVerdict() throws {
+        let result = try MXFProbe.parse(unknownULWarning + "\n" + plaintextPictureMXFOutput,
+                                        fileURL: URL(fileURLWithPath: "/pic.mxf"))
+        XCTAssertEqual(result.kind, .picture)
+        XCTAssertEqual(result.durationEditUnits, 172800)
+        XCTAssertEqual(result.editRateNum, 24)
+    }
+
+    func testTheProbeReadsStdoutApartFromStderr() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MXFProbeTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // A stand-in asdcp-info: the warning on stderr first, then the dump.
+        let tool = dir.appendingPathComponent("asdcp-info")
+        try """
+        #!/bin/sh
+        echo '\(unknownULWarning)' >&2
+        cat <<'EOF'
+        \(plaintextPictureMXFOutput)
+        EOF
+        """.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let mxf = dir.appendingPathComponent("pic.mxf")
+        try Data([0x06, 0x0e, 0x2b, 0x34]).write(to: mxf)
+
+        let saved = MXFProbe.asdcpInfoOverride
+        MXFProbe.asdcpInfoOverride = tool.path
+        defer { MXFProbe.asdcpInfoOverride = saved }
+        let result = try MXFProbe.probe(url: mxf)
+        XCTAssertEqual(result.kind, .picture)
+        XCTAssertFalse(result.rawOutput.contains("UL Dictionary"))
+    }
+
+    func testAFileTheToolCannotOpenIsStillRefused() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MXFProbeTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tool = dir.appendingPathComponent("asdcp-info")
+        try """
+        #!/bin/sh
+        echo 'Unexpected UL preamble: 3c.3f.78.6d' >&2
+        echo 'Program stopped on error.' >&2
+        exit 1
+        """.write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let xml = dir.appendingPathComponent("not.mxf")
+        try Data("<?xml".utf8).write(to: xml)
+
+        let saved = MXFProbe.asdcpInfoOverride
+        MXFProbe.asdcpInfoOverride = tool.path
+        defer { MXFProbe.asdcpInfoOverride = saved }
+        XCTAssertThrowsError(try MXFProbe.probe(url: xml)) { error in
+            guard case MXFProbe.ProbeError.notMXF = error else {
+                return XCTFail("expected notMXF, got \(error)")
+            }
+        }
+    }
+
     // MARK: Picture geometry (ST 429-7 MainPicture requires it)
     //
     // Captured from the DaVinci Resolve 21 picture track file that produced an
