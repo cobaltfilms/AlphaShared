@@ -24,4 +24,28 @@ final class BugReportRoutingTests: XCTestCase {
                        "https://github.com/\(ReportingApp.issueRepository)/issues/new")
         XCTAssertNotNil(URL(string: BugReport.newIssueURL))
     }
+
+    // MARK: The feedback relay
+
+    /// Reports go to the relay on its own name, never to a product website
+    /// (the old one lived on the licence server, which went down).
+    func testReportsGoToTheRelay() {
+        XCTAssertEqual(FeedbackClient.endpoint.absoluteString,
+                       "https://feedback.cobaltfilms.be/api/feedback")
+    }
+
+    func testTheIssueTheRelayCreatedIsRead() {
+        let data = Data(#"{"ok":true,"url":"https://github.com/cobaltfilms/AlphaDCP/issues/9","number":9}"#.utf8)
+        XCTAssertEqual(FeedbackClient.issueURL(in: data),
+                       URL(string: "https://github.com/cobaltfilms/AlphaDCP/issues/9"))
+    }
+
+    /// Only a GitHub page is ever opened from the relay's answer.
+    func testAnythingButAGitHubPageIsNotOpened() {
+        for body in [#"{"url":"https://example.com/x"}"#, #"{"url":"http://github.com/x"}"#,
+                     #"{"ok":true}"#, "not json"] {
+            XCTAssertNil(FeedbackClient.issueURL(in: Data(body.utf8)), body)
+        }
+        XCTAssertNil(FeedbackClient.issueURL(in: nil))
+    }
 }

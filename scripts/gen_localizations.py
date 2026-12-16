@@ -53,6 +53,11 @@ T.update({
 })
 
 T.update({
+    # Send Feedback / Report a Bug: the report becomes a public GitHub issue (BugReport.swift)
+    'Reports are published as public issues on GitHub, without file paths or e-mail addresses. The issue opens in your browser once it is sent.': {'fr': 'Les rapports sont publiés comme issues publiques sur GitHub, sans chemins de fichiers ni adresses e-mail. L’issue s’ouvre dans votre navigateur une fois le rapport envoyé.', 'de': 'Berichte werden als öffentliche Issues auf GitHub veröffentlicht, ohne Dateipfade und E-Mail-Adressen. Das Issue öffnet sich nach dem Senden in Ihrem Browser.', 'nl': 'Meldingen worden als openbare issues op GitHub gepubliceerd, zonder bestandspaden of e-mailadressen. Het issue opent in je browser zodra het verzonden is.', 'es': 'Los informes se publican como issues públicas en GitHub, sin rutas de archivo ni direcciones de correo. La issue se abre en tu navegador una vez enviada.', 'pt': 'Os relatórios são publicados como issues públicas no GitHub, sem caminhos de ficheiros nem endereços de e-mail. A issue abre-se no seu navegador depois de enviada.', 'it': 'Le segnalazioni vengono pubblicate come issue pubbliche su GitHub, senza percorsi di file né indirizzi e-mail. La issue si apre nel browser una volta inviata.'},
+})
+
+T.update({
     # Empty label: shortcut-only invisible buttons (Button("")). The correct
     # translation of an empty string is empty in every language; the strict
     # completeness check skips this key.

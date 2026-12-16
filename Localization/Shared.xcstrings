@@ -202,6 +202,46 @@
         }
       }
     },
+    "Reports are published as public issues on GitHub, without file paths or e-mail addresses. The issue opens in your browser once it is sent.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les rapports sont publiés comme issues publiques sur GitHub, sans chemins de fichiers ni adresses e-mail. L’issue s’ouvre dans votre navigateur une fois le rapport envoyé."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Berichte werden als öffentliche Issues auf GitHub veröffentlicht, ohne Dateipfade und E-Mail-Adressen. Das Issue öffnet sich nach dem Senden in Ihrem Browser."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meldingen worden als openbare issues op GitHub gepubliceerd, zonder bestandspaden of e-mailadressen. Het issue opent in je browser zodra het verzonden is."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los informes se publican como issues públicas en GitHub, sin rutas de archivo ni direcciones de correo. La issue se abre en tu navegador una vez enviada."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Os relatórios são publicados como issues públicas no GitHub, sem caminhos de ficheiros nem endereços de e-mail. A issue abre-se no seu navegador depois de enviada."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le segnalazioni vengono pubblicate come issue pubbliche su GitHub, senza percorsi di file né indirizzi e-mail. La issue si apre nel browser una volta inviata."
+          }
+        }
+      }
+    },
     "": {
       "localizations": {}
     },

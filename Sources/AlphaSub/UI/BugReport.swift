@@ -167,12 +167,35 @@ enum Feedback {
 
 // MARK: - Feedback submission client
 
-/// Submits an in-app report to the AlphaSub feedback service, which files it
-/// for the team (issues@alpha-sub.com). Blocked in Secure Mode (network egress).
+/// Submits an in-app report to the feedback relay, which files it as a public
+/// issue in the app's own GitHub repository (`Services/feedback-worker`).
+/// Blocked in Secure Mode (network egress).
+///
+/// The relay is a Cloudflare Worker on its own name, under neither app's
+/// website: the apps are open source and anyone may report, and the old
+/// endpoint lived on the licence server, which went down and took every
+/// report with it.
 enum FeedbackClient {
-    static let endpoint = URL(string: "https://license.alpha-sub.com/api/feedback")!
+    static let endpoint = URL(string: "https://feedback.cobaltfilms.be/api/feedback")!
 
-    /// POST the report. `completion(true)` on HTTP 200.
+    /// What the sheet says before anything is sent: the report is public.
+    static var publicNotice: String {
+        String(localized: "Reports are published as public issues on GitHub, without file paths or e-mail addresses. The issue opens in your browser once it is sent.")
+    }
+
+    /// The issue's address in the relay's answer, if it sent one back.
+    static func issueURL(in data: Data?) -> URL? {
+        guard let data,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let text = object["url"] as? String,
+              let url = URL(string: text),
+              url.scheme == "https", url.host == "github.com"
+        else { return nil }
+        return url
+    }
+
+    /// POST the report. `completion(true)` on HTTP 200; the issue it became
+    /// is opened in the browser, so the reporter can follow it.
     ///
     /// A report carries no identity: there is no licence, so there is no
     /// e-mail to attach. Someone who wants an answer says so in the text.
@@ -198,9 +221,13 @@ enum FeedbackClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         req.timeoutInterval = 15
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            DispatchQueue.main.async { completion(ok) }
+            let issue = ok ? issueURL(in: data) : nil
+            DispatchQueue.main.async {
+                if let issue { NSWorkspace.shared.open(issue) }
+                completion(ok)
+            }
         }.resume()
     }
 }
@@ -260,6 +287,11 @@ public struct FeedbackSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .font(.caption)
+
+            Text(FeedbackClient.publicNotice)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             if secureMode.isEnabled {
                 Label(SecureMode.blockedMessage(feature: String(localized: "Sending feedback")),
@@ -357,6 +389,11 @@ public struct BugReportSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .font(.caption)
+
+            Text(FeedbackClient.publicNotice)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             if secureMode.isEnabled {
                 Label(SecureMode.blockedMessage(feature: String(localized: "Sending bug reports")),
