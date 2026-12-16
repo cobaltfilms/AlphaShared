@@ -32,14 +32,15 @@ spot: no network, no real App.
 
 ## Setting it up (once)
 
-1. **Create the GitHub App** — github.com/organizations/cobaltfilms ▸
-   Settings ▸ Developer settings ▸ GitHub Apps ▸ New GitHub App.
-   - Name: e.g. `Alpha Feedback`; homepage: the organisation's page.
+1. **Create the GitHub App** — `cobaltfilms` is a user account, so:
+   github.com/settings/apps/new, signed in as `cobaltfilms`.
+   - Name: e.g. `Alpha Feedback` (names are unique on GitHub); homepage:
+     https://github.com/cobaltfilms.
    - Webhook: **off** (untick Active).
    - Repository permissions: **Issues: Read and write** (Metadata: Read-only
      comes with it). Nothing else.
    - Where can it be installed: *Only on this account*.
-2. **Install it** on the organisation, *Only select repositories*:
+2. **Install it** on the `cobaltfilms` account, *Only select repositories*:
    `AlphaDCP` and `AlphaSub`.
 3. **Generate a private key** (App page ▸ Private keys) and convert it to
    PKCS#8, the form the Worker's WebCrypto reads:
