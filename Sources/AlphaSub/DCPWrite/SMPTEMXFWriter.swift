@@ -216,6 +216,54 @@ public enum SMPTEMXFWriter {
                          sampleRateHz: Int(rate), totalSamples: Int(samples))
     }
 
+    /// Unwraps a sound MXF into one mono WAV per channel, in channel order,
+    /// named `<prefix>-ch<N>.wav` in `directory`, at the file's own rate and
+    /// width.
+    ///
+    /// The routed writer reads WAVs only, so a sound track file taken from an
+    /// existing DCP goes through here before it can be routed — without it the
+    /// export stopped with "could not be read as a WAV". One file per channel
+    /// because a WAV's sizes are 32-bit: a 16-channel hour does not fit in one.
+    /// An encrypted file needs `sourceKeyHex`.
+    public static func unwrapPCMChannels(_ source: URL, into directory: URL, prefix: String,
+                                         sourceKeyHex: String? = nil,
+                                         progress: @escaping (Int, Int) -> Bool = { _, _ in true })
+        throws -> [URL] {
+        guard let layout = probePCM(source), layout.channelCount > 0 else {
+            throw MXFError.writeFailed(String(localized: "Not a readable PCM MXF."))
+        }
+        let outputs = (1...layout.channelCount).map {
+            directory.appendingPathComponent("\(prefix)-ch\($0).wav")
+        }
+        var err = [CChar](repeating: 0, count: 512)
+
+        final class Box { let cb: (Int, Int) -> Bool; init(_ cb: @escaping (Int, Int) -> Bool) { self.cb = cb } }
+        let box = Box(progress)
+        let ctx = Unmanaged.passRetained(box).toOpaque()
+        defer { Unmanaged<Box>.fromOpaque(ctx).release() }
+
+        let cPaths = outputs.map { strdup($0.path) }
+        defer { cPaths.forEach { free($0) } }
+        let status = cPaths.map { UnsafePointer($0) }.withUnsafeBufferPointer { paths in
+            source.path.withCString { inC in
+                withOptionalCString(sourceKeyHex) { keyC in
+                    asdcpb_unwrap_pcm_channels(inC, paths.baseAddress, Int32(paths.count), keyC,
+                                               { rawCtx, frame, total in
+                                                   guard let rawCtx else { return 0 }
+                                                   let box = Unmanaged<Box>.fromOpaque(rawCtx).takeUnretainedValue()
+                                                   return box.cb(Int(frame), Int(total)) ? 0 : 1
+                                               }, ctx, &err, 512)
+                }
+            }
+        }
+        guard status == 0 else {
+            outputs.forEach { try? FileManager.default.removeItem(at: $0) }
+            if status == 2 { throw CancellationError() }
+            throw MXFError.writeFailed(String(cString: err))
+        }
+        return outputs
+    }
+
     /// One edit unit of PCM essence, as 24-bit signed samples per container
     /// channel: `samples[channel][sampleIndex]`. Plaintext files only.
     ///

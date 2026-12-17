@@ -1900,6 +1900,151 @@ int asdcpb_rewrap_mxf(const char *inPath,
     });
 }
 
+// MARK: - Reading a sound track file back out as WAVs
+//
+// A sound MXF from an existing DCP is a routing source like any WAV — the
+// import sheet has offered it since the routing was written — but the routed
+// writer reads WAVs only, and handed the MXF it failed with "not a readable
+// RIFF/WAVE file" at export. Unwrapping it to mono WAVs first keeps the writer
+// exactly as it is: one parser, one copy loop.
+
+static void put_le16(unsigned char *p, unsigned int v) { p[0] = v & 0xff; p[1] = (v >> 8) & 0xff; }
+static void put_le32(unsigned char *p, unsigned long v) {
+    p[0] = v & 0xff; p[1] = (v >> 8) & 0xff; p[2] = (v >> 16) & 0xff; p[3] = (v >> 24) & 0xff;
+}
+
+/// The 44-byte canonical header of a mono integer-PCM WAV holding
+/// `dataBytes` of samples.
+static void mono_wav_header(unsigned char h[44], unsigned int rate, unsigned int bits,
+                            unsigned long dataBytes)
+{
+    const unsigned int block = bits / 8;
+    // An odd data chunk is followed by a pad byte, which RIFF counts.
+    memcpy(h, "RIFF", 4);  put_le32(h + 4, 36 + dataBytes + (dataBytes & 1));
+    memcpy(h + 8, "WAVEfmt ", 8);
+    put_le32(h + 16, 16); put_le16(h + 20, 1); put_le16(h + 22, 1);
+    put_le32(h + 24, rate); put_le32(h + 28, rate * block);
+    put_le16(h + 32, block); put_le16(h + 34, bits);
+    memcpy(h + 36, "data", 4); put_le32(h + 40, dataBytes);
+}
+
+int asdcpb_unwrap_pcm_channels(const char *inPath,
+                               const char *const *outPaths, int outCount,
+                               const char *sourceKeyHex,
+                               ASDCPBProgress progress, void *progressCtx,
+                               char *errOut, int errCap)
+{
+    return guarded(errOut, errCap, 1, [&]() -> int {
+    if (!inPath || !outPaths || outCount < 1) return 1;
+
+    Kumu::FileReaderFactory factory;
+    PCM::MXFReader reader(factory);
+    Kumu::Result_t result = reader.OpenRead(inPath);
+    if (ASDCP_FAILURE(result)) { fill_error(errOut, errCap, "OpenRead", result); return 1; }
+
+    PCM::AudioDescriptor d;
+    result = reader.FillAudioDescriptor(d);
+    if (ASDCP_FAILURE(result)) { fill_error(errOut, errCap, "FillAudioDescriptor", result); return 1; }
+
+    ui32_t frameSize = 0;
+    if (!checked_pcm_frame_bytes(d, 64, &frameSize, errOut, errCap)) return 1;
+    if ((int)d.ChannelCount != outCount) {
+        if (errOut && errCap > 0)
+            snprintf(errOut, (size_t)errCap, "the file has %u channel(s), %d output(s) given",
+                     d.ChannelCount, outCount);
+        return 1;
+    }
+    const ui32_t rate = (ui32_t)d.AudioSamplingRate.Quotient();
+    const ui32_t bytes = d.QuantizationBits / 8;
+    const ui32_t block = bytes * d.ChannelCount;
+
+    AESDecContext *dec = nullptr; HMACContext *hmac = nullptr;
+    if (!setup_decrypt(reader, sourceKeyHex, &dec, &hmac, errOut, errCap)) return 1;
+
+    std::vector<FILE *> files((size_t)outCount, nullptr);
+    auto closeAll = [&]() {
+        for (auto *f : files) if (f) fclose(f);
+        files.assign(files.size(), nullptr);
+        delete dec; delete hmac; dec = nullptr; hmac = nullptr;
+    };
+    unsigned char header[44];
+    mono_wav_header(header, rate, d.QuantizationBits, 0);   // sizes filled at the end
+    for (int c = 0; c < outCount; ++c) {
+        files[c] = outPaths[c] ? fopen(outPaths[c], "wb") : nullptr;
+        if (!files[c] || fwrite(header, 1, 44, files[c]) != 44) {
+            if (errOut && errCap > 0)
+                snprintf(errOut, (size_t)errCap, "cannot write channel %d's WAV", c + 1);
+            closeAll();
+            return 1;
+        }
+    }
+
+    PCM::FrameBuffer frame(frameSize + 128);
+    std::vector<unsigned char> mono(frameSize / block * bytes + bytes);
+    unsigned long long dataBytes = 0;
+    const ui32_t total = d.ContainerDuration;
+    for (ui32_t f = 0; f < total; ++f) {
+        result = reader.ReadFrame(f, frame, dec, hmac);
+        if (ASDCP_FAILURE(result)) {
+            closeAll();
+            fill_error(errOut, errCap, "ReadFrame", result);
+            return 1;
+        }
+        if (frame.Size() > frameSize || frame.Size() % block != 0) {
+            closeAll();
+            if (errOut && errCap > 0)
+                snprintf(errOut, (size_t)errCap, "edit unit %u does not match its descriptor", f);
+            return 1;
+        }
+        const ui32_t samples = frame.Size() / block;
+        const unsigned char *in = frame.RoData();
+        for (int c = 0; c < outCount; ++c) {
+            const unsigned char *src = in + c * bytes;
+            unsigned char *dst = mono.data();
+            for (ui32_t i = 0; i < samples; ++i) {
+                memcpy(dst, src, bytes);
+                dst += bytes; src += block;
+            }
+            if (fwrite(mono.data(), 1, (size_t)samples * bytes, files[c]) != (size_t)samples * bytes) {
+                closeAll();
+                if (errOut && errCap > 0)
+                    snprintf(errOut, (size_t)errCap, "cannot write channel %d's WAV", c + 1);
+                return 1;
+            }
+        }
+        dataBytes += (unsigned long long)samples * bytes;
+        if (dataBytes > 0xFFFFFFFFull - 36) {
+            closeAll();
+            if (errOut && errCap > 0)
+                snprintf(errOut, (size_t)errCap, "a channel is too long for a WAV");
+            return 1;
+        }
+        if (progress && progress(progressCtx, f + 1, total)) {
+            closeAll();
+            if (errOut && errCap > 0) snprintf(errOut, (size_t)errCap, "cancelled");
+            return 2;
+        }
+    }
+
+    mono_wav_header(header, rate, d.QuantizationBits, (unsigned long)dataBytes);
+    const unsigned char pad = 0;
+    for (int c = 0; c < outCount; ++c) {
+        if (((dataBytes & 1) && fwrite(&pad, 1, 1, files[c]) != 1)
+            || fseeko(files[c], 0, SEEK_SET) != 0 || fwrite(header, 1, 44, files[c]) != 44
+            || fclose(files[c]) != 0) {
+            files[c] = nullptr;
+            closeAll();
+            if (errOut && errCap > 0)
+                snprintf(errOut, (size_t)errCap, "cannot finish channel %d's WAV", c + 1);
+            return 1;
+        }
+        files[c] = nullptr;
+    }
+    closeAll();
+    return 0;
+    });
+}
+
 // MARK: - Authoring a picture track file from JPEG2000 codestreams
 //
 // The mirror of the rewrap path: rewrap moves essence that is already wrapped,

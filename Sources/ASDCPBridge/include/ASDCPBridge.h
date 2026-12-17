@@ -279,6 +279,24 @@ int asdcpb_relay_pcm_channels(const char *inPath,
                               ASDCPBProgress progress, void *progressCtx,
                               char *errOut, int errCap);
 
+/// Unwraps a PCM sound MXF into one mono WAV per channel, in channel order:
+/// `outPaths[i]` receives channel i + 1, at the file's own sample rate and
+/// sample width. `outCount` must equal the file's channel count.
+///
+/// One file per channel, not the mix as it is: a WAV's size fields are 32-bit,
+/// and a 16-channel reel of an hour does not fit in one. A mono 24-bit WAV
+/// holds over eight hours. This is what lets a sound track file from an
+/// existing DCP be a routing source: the routed writer reads WAVs only.
+///
+/// `sourceKeyHex` (32 hex digits) decrypts an encrypted file; NULL for a
+/// plaintext one, and an encrypted file without it fails by name.
+/// Returns 0 on success, 2 on cancellation, 1 on failure.
+int asdcpb_unwrap_pcm_channels(const char *inPath,
+                               const char *const *outPaths, int outCount,
+                               const char *sourceKeyHex,
+                               ASDCPBProgress progress, void *progressCtx,
+                               char *errOut, int errCap);
+
 /// Generates a SMPTE 430-2 signer certificate chain (root, intermediate,
 /// leaf) as PEM files root.pem/.key, intermediate.pem/.key, leaf.pem/.key
 /// in outDir. Returns 0 on success.

@@ -314,4 +314,64 @@ final class RoutedSoundWriterTests: XCTestCase {
         XCTAssertEqual(frame.count, 6)
         XCTAssertTrue(frame.allSatisfy { $0.allSatisfy { $0 == 0 } })
     }
+
+    // MARK: A sound MXF as a routing source
+
+    /// A DCP's sound track file is offered as a routing source, and the export
+    /// read it as a WAV and stopped ("not a readable RIFF/WAVE file"). Unwrapped
+    /// to mono WAVs it comes back sample for sample, in channel order, as files
+    /// the writer itself accepts — and routes through it again unchanged.
+    func testASoundMXFUnwrapsToMonoWAVsTheWriterAccepts() throws {
+        let levels: [Int32] = [0x111100, -0x222200, 0x333300, 0x444400, -0x555500, 0x666600]
+        let channels = try levels.enumerated().map { index, level in
+            SMPTEMXFWriter.RoutedChannel(sourcePath: try mono("stem\(index).wav", level: level).path)
+        }
+        let mxf = out("dcp_audio.mxf")
+        try SMPTEMXFWriter.writeRoutedSound(channels: channels, editRateNum: 24,
+                                            durationFrames: 3, interOpLabels: false,
+                                            assetUUID: UUID(), to: mxf)
+
+        var calls = 0
+        let wavs = try SMPTEMXFWriter.unwrapPCMChannels(mxf, into: dir, prefix: "unwrapped") { _, _ in
+            calls += 1; return true
+        }
+        XCTAssertEqual(calls, 3, "one progress call per edit unit")
+        XCTAssertEqual(wavs.map(\.lastPathComponent), (1...6).map { "unwrapped-ch\($0).wav" })
+        for wav in wavs {
+            let format = try XCTUnwrap(RoutedSourcePrep.probe(wav), wav.lastPathComponent)
+            XCTAssertEqual(format.channelCount, 1)
+            XCTAssertTrue(format.isWritableAsIs)
+            XCTAssertEqual(format.frameCount, 3 * 2000)
+        }
+
+        // Back through the writer: every level in its own slot again.
+        let again = out("rewritten.mxf")
+        try SMPTEMXFWriter.writeRoutedSound(
+            channels: wavs.map { SMPTEMXFWriter.RoutedChannel(sourcePath: $0.path) },
+            editRateNum: 24, durationFrames: 3, interOpLabels: false,
+            assetUUID: UUID(), to: again)
+        for frameIndex in 0..<3 {
+            let frame = try SMPTEMXFWriter.readPCMFrame(again, frameIndex: frameIndex)
+            for (index, level) in levels.enumerated() {
+                XCTAssertEqual(frame[index][0], level, "channel \(index + 1), edit unit \(frameIndex)")
+                XCTAssertEqual(frame[index][1999], level, "channel \(index + 1), edit unit \(frameIndex) end")
+            }
+        }
+    }
+
+    /// A cancelled unwrap leaves no half-written WAV behind.
+    func testACancelledUnwrapLeavesNothing() throws {
+        let mxf = out("cancel.mxf")
+        try SMPTEMXFWriter.writeRoutedSound(
+            channels: [SMPTEMXFWriter.RoutedChannel(sourcePath: try mono("one.wav", level: 1).path)],
+            editRateNum: 24, durationFrames: 2, interOpLabels: false, assetUUID: UUID(), to: mxf)
+        XCTAssertThrowsError(try SMPTEMXFWriter.unwrapPCMChannels(mxf, into: dir, prefix: "gone") { _, _ in false })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("gone-ch1.wav").path))
+    }
+
+    /// A WAV is not a sound MXF, and says so.
+    func testUnwrappingAWAVIsRefused() throws {
+        let wav = try mono("plain.wav", level: 1)
+        XCTAssertThrowsError(try SMPTEMXFWriter.unwrapPCMChannels(wav, into: dir, prefix: "x"))
+    }
 }
