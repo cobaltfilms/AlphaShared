@@ -33165,6 +33165,46 @@
         }
       }
     },
+    "One colour component of a frame came out at %@ bytes, over the DCI ceiling of %@ bytes for a component.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Une composante de couleur d'une image atteint %1$@ octets, au-dessus du plafond DCI de %2$@ octets par composante."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine Farbkomponente eines Bildes kam mit %1$@ Bytes heraus und liegt damit über der DCI-Obergrenze von %2$@ Bytes pro Komponente."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eén kleurcomponent van een beeld kwam uit op %1$@ bytes, boven het DCI-plafond van %2$@ bytes per component."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Una componente de color de un fotograma ocupa %1$@ bytes, por encima del límite DCI de %2$@ bytes por componente."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uma componente de cor de uma imagem ficou com %1$@ bytes, acima do limite DCI de %2$@ bytes por componente."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Una componente di colore di un fotogramma occupa %1$@ byte, oltre il limite DCI di %2$@ byte per componente."
+          }
+        }
+      }
+    },
     "A frame came out at %@ bytes, over its %@-byte budget.": {
       "localizations": {
         "fr": {

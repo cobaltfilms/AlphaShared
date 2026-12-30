@@ -25,6 +25,9 @@ public struct J2KEncoder: Sendable {
         case encodeFailed(String)
         case sourceSizeMismatch(expected: Int, got: Int)
         case overBudget(bytes: Int, limit: Int)
+        /// One colour component, not the frame: `bytes` is that component's
+        /// size and `limit` DCI's ceiling for one component.
+        case componentOverBudget(bytes: Int, limit: Int)
 
         public var errorDescription: String? {
             switch self {
@@ -37,6 +40,9 @@ public struct J2KEncoder: Sendable {
             case .overBudget(let bytes, let limit):
                 let bytesText = "\(bytes)", limitText = "\(limit)"
                 return String(localized: "A frame came out at \(bytesText) bytes, over its \(limitText)-byte budget.")
+            case .componentOverBudget(let bytes, let limit):
+                let bytesText = "\(bytes)", limitText = "\(limit)"
+                return String(localized: "One colour component of a frame came out at \(bytesText) bytes, over the DCI ceiling of \(limitText) bytes for a component.")
             }
         }
     }
@@ -145,9 +151,20 @@ public struct J2KEncoder: Sendable {
     /// then Z.
     ///
     /// Returns the codestream's size in bytes, which is never over the
-    /// frame's budget.
+    /// frame's budget, and no colour component of which is over DCI's own
+    /// 200 Mb/s (see `componentBudget`) — as far as the codestream can be
+    /// read: one that is not laid out as a cinema codestream is answered
+    /// for by its size alone (see `componentBytes`), and logged once.
     @discardableResult
     public func encode(planar: Data, profile: DCIProfile, to output: URL) throws -> Int {
+        try encode(planar: planar, profile: profile, to: output, componentLimit: componentBudget(for: profile))
+    }
+
+    /// `encode` with the component ceiling given: the tests set it a few
+    /// bytes under what the tool makes of a frame, which is the miss a
+    /// feature showed at 24 fps and cannot be had on demand.
+    @discardableResult
+    func encode(planar: Data, profile: DCIProfile, to output: URL, componentLimit: Int) throws -> Int {
         guard let binary = resolvedBinary else { throw EncodeError.encoderMissing }
         let (w, h) = profile.size
         let expected = w * h * 3 * MemoryLayout<UInt16>.size
@@ -159,19 +176,141 @@ public struct J2KEncoder: Sendable {
         // on a real ProRes master, 6 to 14 bytes over the 24 fps ceiling on
         // some frames (2026-09-10). Over is what DCI forbids, so a frame that
         // misses is encoded again, aimed under by what it missed and a little
-        // more. One retry is the rule; four is a bound, not an expectation.
+        // more. One retry is the rule for a frame a few bytes over; six is
+        // a bound, not an expectation.
+        //
+        // The component ceiling is the second thing a frame can miss, and
+        // `-r` says nothing about it. Grok holds each component to 1,041,666
+        // bytes whenever Rsiz names a cinema profile — the 24 fps figure, at
+        // every frame rate, and with the same either-side landing. So a frame
+        // that lives in one component (black and white, or close to it) came
+        // out 3 to 11 bytes over at 24 fps on 49 frames of a feature, and at
+        // 25, 30 or 48 fps would be 4 to 25 % over on every dense frame
+        // (measured against Grok 20.4.25, 2026-12-30). Such a frame is aimed
+        // lower as a whole until its largest component fits: one more encode
+        // at 24 fps, two as a rule at the other rates and up to four for a
+        // frame that is partly in colour (150 synthetic frames, 25 to 60
+        // fps: 29 took one encode, 95 two, 24 three, 2 four). The first
+        // frame that fits is kept, so such a frame can end a few percent
+        // under what it could have had; that was measured at 0.1 dB on
+        // film-like grain and is the price of not encoding it yet again.
         let budget = frameBudget(for: profile)
+        // What a component is aimed at once it has missed: half a percent
+        // under, because the other components give way first and leave it
+        // more than its share of the smaller frame.
+        let componentAim = componentLimit - max(64, componentLimit / 200)
         var target = budget
         var bytes = 0
-        for _ in 0..<4 {
+        var largest = 0
+        var componentMisses = 0
+        for _ in 0..<6 {
             bytes = try runOnce(binary: binary, planar: planar,
                                 arguments: arguments(for: profile, output: output, budget: target),
                                 output: output)
-            if bytes <= budget { return bytes }
-            target -= (bytes - budget) + max(64, budget / 1000)
+            if let components = Self.componentBytes(ofCodestreamAt: output) {
+                largest = components.max() ?? 0
+            } else {
+                largest = 0
+                _ = Self.unreadableCodestreamLogged
+            }
+            let overFrame = bytes - budget
+            let overComponent = largest - componentLimit
+            if overFrame <= 0 && overComponent <= 0 { return bytes }
+
+            var next = target
+            if overFrame > 0 {
+                next = target - (overFrame + max(64, budget / 1000))
+            }
+            if overComponent > 0 {
+                componentMisses += 1
+                let aim: Int
+                switch componentMisses {
+                case 1:
+                    // The component keeps its share of a smaller frame.
+                    aim = Int(Double(bytes) * Double(componentAim) / Double(largest))
+                case 2:
+                    // It kept more than its share: the others shrank first.
+                    aim = bytes - 4 * (largest - componentAim)
+                default:
+                    // A frame no larger than the limit holds no component
+                    // over it.
+                    aim = componentAim
+                }
+                next = min(next, max(aim, componentAim))
+            }
+            // Always down, whatever the arithmetic above made of an odd frame.
+            if next >= target { next = target - max(64, budget / 1000) }
+            target = next
             if target < 1 { break }
         }
+        if bytes <= budget, largest > componentLimit {
+            throw EncodeError.componentOverBudget(bytes: largest, limit: componentLimit)
+        }
         throw EncodeError.overBudget(bytes: bytes, limit: budget)
+    }
+
+    /// Said once a run, the first time the tool's answer cannot be read for
+    /// its components: from then on only a frame's size is being checked —
+    /// another build of the tool, or a layout this parser does not know.
+    private static let unreadableCodestreamLogged: Void = {
+        NSLog("J2KEncoder: the codestream's tile-parts could not be read; the per-component DCI ceiling is not being checked")
+    }()
+
+    /// Bytes one colour component of a frame of `profile` may take: DCI's
+    /// 200 Mb/s, whatever data rate the picture as a whole was given.
+    public func componentBudget(for profile: DCIProfile) -> Int {
+        profile.frameRate.maximumComponentBytes
+    }
+
+    /// The bytes of each colour component the ceiling is counted on, read
+    /// from a cinema codestream: its first three tile-parts, SOT marker to
+    /// the next one — "including all relevant tile-part headers", as DCI
+    /// counts them. At 2K a tile-part is a component; at 4K the first three
+    /// are the 2K portion of each, which is what the ceiling is set on, and
+    /// the three after them are the rest.
+    ///
+    /// Nil for anything that is not laid out that way. The encoder then
+    /// answers for the frame's size alone, as it did before it looked here:
+    /// a frame it cannot read is not a reason to stop an export.
+    public static func componentBytes(of codestream: Data) -> [Int]? {
+        let sizes = tilePartBytes(of: codestream)
+        return sizes.count >= 3 ? Array(sizes.prefix(3)) : nil
+    }
+
+    static func componentBytes(ofCodestreamAt url: URL) -> [Int]? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return componentBytes(of: data)
+    }
+
+    /// Every tile-part's length, in order: the main header's marker segments
+    /// are walked to the first SOT, then each SOT's Psot leads to the next.
+    /// Walked, not searched for: 0xFF90 also turns up inside a marker
+    /// segment's own bytes.
+    static func tilePartBytes(of codestream: Data) -> [Int] {
+        let bytes = [UInt8](codestream)
+        func word(_ i: Int) -> Int { Int(bytes[i]) << 8 | Int(bytes[i + 1]) }
+        guard bytes.count >= 4, word(0) == 0xFF4F else { return [] }
+        var i = 2
+        while i + 4 <= bytes.count, word(i) != 0xFF90 {
+            guard bytes[i] == 0xFF else { return [] }
+            i += 2 + word(i + 2)
+        }
+        var sizes: [Int] = []
+        while i + 12 <= bytes.count, word(i) == 0xFF90 {
+            let psot = word(i + 6) << 16 | word(i + 8)
+            if psot == 0 {
+                // The last tile-part may leave its length out: it runs to EOC.
+                let end = bytes.count >= 2 && word(bytes.count - 2) == 0xFFD9 ? bytes.count - 2 : bytes.count
+                sizes.append(max(0, end - i))
+                break
+            }
+            // A length that is too short to hold its own header, or that
+            // runs past the data, is not a codestream this can answer for.
+            guard psot >= 14, i + psot <= bytes.count else { return [] }
+            sizes.append(psot)
+            i += psot
+        }
+        return sizes
     }
 
     /// One `grk_compress` run: the frame on stdin, the codestream to `output`.

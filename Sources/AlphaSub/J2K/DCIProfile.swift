@@ -111,6 +111,14 @@ public enum DCIFrameRate: Int, CaseIterable, Sendable, Codable {
     /// DCI's 250 Mb/s ceiling, as bytes for one frame at this rate.
     public var maximumFrameBytes: Int { frameBytes(atBitRate: Self.maximumBitRate) }
 
+    /// DCI's second ceiling: one colour component of a picture, in bits per
+    /// second — the same at every frame rate, like the first.
+    public static let maximumComponentBitRate = 200_000_000
+
+    /// That ceiling as bytes of one frame at this rate, tile-part headers
+    /// included: 1,041,666 at 24 fps, 520,833 at 48 (DCI DCSS §4.4).
+    public var maximumComponentBytes: Int { Self.maximumComponentBitRate / 8 / rawValue }
+
     /// Bytes for one frame of a picture running at `bitRate` bits per
     /// second. A rate over DCI's ceiling is held to it.
     public func frameBytes(atBitRate bitRate: Int) -> Int {
