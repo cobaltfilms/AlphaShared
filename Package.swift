@@ -351,7 +351,10 @@ let package = Package(
         ),
         .testTarget(
             name: "AlphaSubUITests",
-            dependencies: ["AlphaSubUI", "AlphaSubCore", "AlphaSubLanguage"],
+            dependencies: ["AlphaSubUI", "AlphaSubCore", "AlphaSubLanguage",
+                           // DCPPictureHostView is tested with players made
+                           // from a provider, with no file and no decoder.
+                           "AlphaSubDCPPlayback"],
             path: "Tests/UITests"
         ),
         .testTarget(

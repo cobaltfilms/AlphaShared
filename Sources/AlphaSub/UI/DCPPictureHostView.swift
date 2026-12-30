@@ -31,41 +31,70 @@ public struct DCPPictureHostView: NSViewRepresentable {
         self.engine = engine
     }
 
-    public func makeCoordinator() -> Coordinator { Coordinator(player: player) }
+    public func makeCoordinator() -> Coordinator { Coordinator() }
 
     public func makeNSView(context: Context) -> DCPPictureNSView {
         let view = DCPPictureNSView()
         // Each host (main / fullscreen / detached) gets its own layer, all fed
         // by the player's single off-main loop. externalClock is set by the
         // view model (live AVPlayer time, thread-safe).
-        let layer = player.addLayer()
-        context.coordinator.layer = layer
-        view.host(layer: layer, background: viewerGuides.background.nsColor)
-        // The viewer's size in device pixels, so a parked frame can be shown
-        // at the resolution of the screen it is on (GitHub issue
-        // cobaltfilms/AlphaSub#42).
-        let player = self.player
-        view.onBackingSizeChange = { [weak player, weak layer] size in
-            guard let player, let layer else { return }
-            player.setViewportPixelSize(size, for: layer)
-        }
+        context.coordinator.show(player, in: view, background: viewerGuides.background.nsColor)
         return view
     }
 
     public func updateNSView(_ nsView: DCPPictureNSView, context: Context) {
+        // SwiftUI keeps this view when only `player` has changed — a reel was
+        // deleted, another CPL or another project was loaded — and a view
+        // that went on showing the layer it was made with showed the OLD
+        // player, which nothing drives any more: the cut on screen stayed the
+        // one before the edit while the timecode and the timeline moved on.
+        // AlphaDCP worked around it by giving the view the player's identity;
+        // the host follows its player itself, so no caller has to know.
+        context.coordinator.show(player, in: nsView, background: viewerGuides.background.nsColor)
         nsView.setBackground(viewerGuides.background.nsColor)
     }
 
     public static func dismantleNSView(_ nsView: DCPPictureNSView, coordinator: Coordinator) {
-        MainActor.assumeIsolated {
-            if let layer = coordinator.layer { coordinator.player.removeLayer(layer) }
-        }
+        MainActor.assumeIsolated { coordinator.detach(from: nsView) }
     }
 
+    /// The player a host view is showing, and the layer of it the view holds.
+    @MainActor
     public final class Coordinator {
-        let player: DCPPlayer
-        var layer: AVSampleBufferDisplayLayer?
-        init(player: DCPPlayer) { self.player = player }
+        private(set) var player: DCPPlayer?
+        private(set) var layer: AVSampleBufferDisplayLayer?
+
+        nonisolated init() {}
+
+        /// Make `view` show `player`. Nothing happens when it already does;
+        /// otherwise the layer of the player it showed is handed back and one
+        /// of the new player takes its place.
+        func show(_ player: DCPPlayer, in view: DCPPictureNSView, background: NSColor) {
+            guard self.player !== player else { return }
+            detach(from: view)
+            let layer = player.addLayer()
+            self.player = player
+            self.layer = layer
+            // The viewer's size in device pixels, so a parked frame can be
+            // shown at the resolution of the screen it is on (GitHub issue
+            // cobaltfilms/AlphaSub#42). Set before the layer is hosted: a view
+            // already in a window reports its size as it takes the layer.
+            view.onBackingSizeChange = { [weak player, weak layer] size in
+                guard let player, let layer else { return }
+                player.setViewportPixelSize(size, for: layer)
+            }
+            view.host(layer: layer, background: background)
+        }
+
+        /// Hand the layer back to its player and take it out of `view`.
+        func detach(from view: DCPPictureNSView) {
+            if let layer {
+                player?.removeLayer(layer)
+                view.unhost(layer)
+            }
+            layer = nil
+            player = nil
+        }
     }
 }
 
@@ -85,7 +114,20 @@ public final class DCPPictureNSView: NSView {
         self.layer?.backgroundColor = background.cgColor
         self.layer?.addSublayer(layer)
         sampleLayer = layer
+        // A layer of another player has been told nothing about this viewer.
+        reportedBackingSize = .zero
+        reportBackingSize()
     }
+
+    /// Take `layer` out of the view — its player is no longer the one shown.
+    func unhost(_ layer: AVSampleBufferDisplayLayer) {
+        layer.removeFromSuperlayer()
+        if sampleLayer === layer { sampleLayer = nil }
+        onBackingSizeChange = nil
+    }
+
+    /// The layer on screen. Test hook.
+    var hostedLayerForTesting: AVSampleBufferDisplayLayer? { sampleLayer }
 
     /// Follows the viewer setting while the picture is on screen — the layer
     /// is what paints the bars either side of an aspect-fitted frame.
