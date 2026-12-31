@@ -113,7 +113,14 @@ public final class VideoExportModel: ObservableObject {
 
     // Queue
     @Published public private(set) var jobs: [QueuedJob] = []
-    private var runner: Task<Void, Never>?
+    /// `isRunning` reads it, and the queue's header draws Start or Pause from
+    /// `isRunning`. It said nothing when it changed, so the last thing the
+    /// window heard of a queue was its last job done while this was still
+    /// set: "Pause" stayed over a queue with nothing left in it (seen in
+    /// AlphaDCP 1.6.17, 2026-12-31).
+    private var runner: Task<Void, Never>? {
+        willSet { objectWillChange.send() }
+    }
 
     public struct QueuedJob: Identifiable {
         public enum State {
@@ -344,9 +351,14 @@ public final class VideoExportModel: ObservableObject {
 
     /// Builds a job from the current document state and queues it.
     /// `startImmediately: false` stacks the job without running (batch mode);
-    /// the user starts the queue explicitly.
+    /// the user starts the queue explicitly. `startImmediately: true` is
+    /// Export…: the queue runs from the moment it is pressed, the jobs that
+    /// waited first.
     public func enqueue(input: VideoExportInput, outputURL: URL, startImmediately: Bool = true) {
-        if !startImmediately { queuePaused = true }
+        // Held or let go when the button is pressed, not when the job is
+        // ready: the job may be added after a wait (below), and a Pause or
+        // an Add to Queue pressed during that wait is the later word.
+        if startImmediately { startQueue() } else { queuePaused = true }
         // The job's sound is decided from how wide the DCP's sound is. On a
         // slow volume that may not be read yet when Export… is pressed, and
         // a master queued then went out in stereo without a word.
@@ -978,6 +990,10 @@ public final class VideoExportModel: ObservableObject {
 
     public var hasWaitingJobs: Bool { jobs.contains { $0.state.isWaiting } }
 
+    /// Lets the queue run: the Start button, and Export…. An Add to Queue or
+    /// a Pause holds the queue, and Export… used to add its job to a held
+    /// queue and leave it held — nothing rendered, under a hint that reads
+    /// "Use Export… to render now" (seen in AlphaDCP 1.6.17, 2026-12-31).
     public func startQueue() {
         queuePaused = false
         pumpQueue()
