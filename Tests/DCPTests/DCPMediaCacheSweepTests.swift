@@ -86,4 +86,17 @@ final class DCPMediaCacheSweepTests: XCTestCase {
         XCTAssertTrue(exists("\(kept)/audio-stereo-abc.wav"))
         XCTAssertFalse(exists("other"))
     }
+    /// A test that extracts a composition's sound wrote it where the apps
+    /// keep theirs: nine folders from one run of AlphaDCP's suite
+    /// (2026-12-30). Under a test runner the cache is the run's own.
+    func testUnderATestRunnerTheMediaCacheIsTheRunsOwn() {
+        let real = AppPaths.applicationSupportDirectory.standardizedFileURL.path
+        let temp = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let composition = DCPComposition(standard: .smpte, title: "Film", editRateNum: 24, editRateDen: 1)
+        for folder in [DCPMediaExtractor.cacheRoot, DCPMediaExtractor.cacheDirectory(for: composition)] {
+            let path = folder.standardizedFileURL.path
+            XCTAssertFalse(path.hasPrefix(real), "\(path) is under the real Application Support")
+            XCTAssertTrue(path.hasPrefix(temp), "\(path) is not under the temporary folder")
+        }
+    }
 }

@@ -223,6 +223,46 @@ final class J2KComponentCeilingTests: XCTestCase {
         }
     }
 
+    /// A frame that misses a ceiling is encoded again, up to six times, and
+    /// a cancelled export used to wait for every one of them. The question is
+    /// asked between two tries of a frame — never before the first, which
+    /// the caller has just answered for.
+    func testCancellingIsLookedAtBetweenTheTriesOfOneFrame() throws {
+        let encoder = try requireEncoder()
+        let profile = DCIProfile(container: .k2, aspect: .flat, frameRate: .fps24)
+        let (w, h) = profile.size
+        let frame = greyFrame(width: w, height: h)
+        // A ceiling four bytes under what the tool makes of this frame: the
+        // first try misses it and a second one is due.
+        let raw = try unchecked(encoder, frame, profile, name: "raw-stop.j2c")
+        let limit = try XCTUnwrap(J2KEncoder.componentBytes(of: raw)?.max()) - 4
+
+        var asked = 0
+        let out = scratch.appendingPathComponent("stopped.j2c")
+        XCTAssertThrowsError(try encoder.encode(planar: frame, profile: profile, to: out,
+                                                componentLimit: limit,
+                                                stopWhen: { asked += 1; return true })) { error in
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertEqual(asked, 1, "asked once, after the first try, and stopped there")
+
+        // Answered no, the frame is encoded again and ends under, as before.
+        asked = 0
+        let bytes = try encoder.encode(planar: frame, profile: profile, to: out,
+                                       componentLimit: limit, stopWhen: { asked += 1; return false })
+        XCTAssertGreaterThanOrEqual(asked, 1, "asked before each try after the first")
+        XCTAssertLessThanOrEqual(bytes, profile.maximumFrameBytes)
+        let kept = try XCTUnwrap(J2KEncoder.componentBytes(of: try Data(contentsOf: out))?.max())
+        XCTAssertLessThanOrEqual(kept, limit)
+
+        // A frame that fits at once is not asked about.
+        asked = 0
+        _ = try encoder.encode(planar: frame, profile: profile,
+                               to: scratch.appendingPathComponent("fits.j2c"),
+                               componentLimit: .max, stopWhen: { asked += 1; return true })
+        XCTAssertEqual(asked, 0)
+    }
+
     /// The case behind it: the tool's own hold on a component is the 24 fps
     /// figure at every rate, so above 24 a grey frame is tens of thousands of
     /// bytes over unless the encoder looks. The first half of each pass shows

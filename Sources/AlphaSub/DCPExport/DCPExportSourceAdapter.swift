@@ -47,7 +47,8 @@ public struct DCPExportSourceAdapter: DCPExportSource {
     public init(composition: DCPComposition, contentKeys: [UUID: Data],
                 colorSpace: ColorSpace = .rec709,
                 colorAdaptation: ChromaticAdaptation = .bradford,
-                colorRange: ColorRange = .full) async throws {
+                colorRange: ColorRange = .full,
+                audio: URL? = nil) async throws {
         // Collect every reel's picture asset (URL + key + the reel's window) —
         // the same entry list each app's real-time player builds when it starts
         // DCP playback. The window matters here too: a render that ran the whole
@@ -95,7 +96,9 @@ public struct DCPExportSourceAdapter: DCPExportSource {
         self.sourceSize = CGSize(width: firstFrame.width, height: firstFrame.height)
         // Audio: the already-extracted WAV (cached from the open flow) — exports
         // need it for the encoder's audio input. nil for a picture-only DCP.
-        self.audioURL = DCPMediaExtractor.cachedAudioURL(for: composition)
+        // `audio` is the caller's choice of another WAV: the six discrete
+        // channels of a 5.1 instead of the monitoring fold-down.
+        self.audioURL = audio ?? DCPMediaExtractor.cachedAudioURL(for: composition)
     }
 
     public func frame(at index: Int) async throws -> CVPixelBuffer {

@@ -37964,6 +37964,646 @@
           }
         }
       }
+    },
+    "Sound": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Son"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ton"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geluid"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sonido"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Som"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suono"
+          }
+        }
+      }
+    },
+    "Channels": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canaux"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kanäle"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kanalen"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canales"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canais"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Canali"
+          }
+        }
+      }
+    },
+    "Stereo mix": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mixage stéréo"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stereomix"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stereomix"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mezcla estéreo"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mistura estéreo"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mix stereo"
+          }
+        }
+      }
+    },
+    "The DCP's six channels, each as it is, in one 5.1 track.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les six canaux du DCP, chacun tel quel, dans une seule piste 5.1."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die sechs Kanäle des DCP, jeder unverändert, in einer 5.1-Spur."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De zes kanalen van de DCP, elk ongewijzigd, in één 5.1-spoor."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los seis canales del DCP, cada uno tal cual, en una sola pista 5.1."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Os seis canais do DCP, cada um tal como está, numa única pista 5.1."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I sei canali del DCP, ciascuno così com'è, in un'unica traccia 5.1."
+          }
+        }
+      }
+    },
+    "The DCP's 5.1 folded down to two channels: centre and surrounds at −3 dB, no LFE.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le 5.1 du DCP réduit à deux canaux : centre et surrounds à −3 dB, sans LFE."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das 5.1 des DCP auf zwei Kanäle heruntergemischt: Center und Surrounds mit −3 dB, ohne LFE."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De 5.1 van de DCP teruggebracht tot twee kanalen: center en surrounds op −3 dB, zonder LFE."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El 5.1 del DCP reducido a dos canales: central y surrounds a −3 dB, sin LFE."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O 5.1 do DCP reduzido a dois canais: central e surrounds a −3 dB, sem LFE."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il 5.1 del DCP ridotto a due canali: centrale e surround a −3 dB, senza LFE."
+          }
+        }
+      }
+    },
+    "from the 720p viewing proxy": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "depuis le proxy de visionnage 720p"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aus dem 720p-Ansichtsproxy"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "uit de 720p-kijkproxy"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "desde el proxy de visionado 720p"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "a partir do proxy de visionamento 720p"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "dal proxy di visione 720p"
+          }
+        }
+      }
+    },
+    "Not exported: this DCP could not be decoded at its own size, and a master is not made from the 720p viewing proxy. %@": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non exporté : ce DCP n'a pas pu être décodé à sa taille d'origine, et un master ne se fait pas à partir du proxy de visionnage 720p. %@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nicht exportiert: Dieses DCP konnte nicht in seiner eigenen Größe dekodiert werden, und ein Master wird nicht aus dem 720p-Ansichtsproxy erstellt. %@"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Niet geëxporteerd: deze DCP kon niet op zijn eigen formaat worden gedecodeerd, en een master wordt niet uit de 720p-kijkproxy gemaakt. %@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No exportado: este DCP no se pudo decodificar a su propio tamaño, y un máster no se hace a partir del proxy de visionado 720p. %@"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não exportado: este DCP não pôde ser descodificado no seu próprio tamanho, e um master não se faz a partir do proxy de visionamento 720p. %@"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non esportato: questo DCP non ha potuto essere decodificato alla sua dimensione, e un master non si fa dal proxy di visione 720p. %@"
+          }
+        }
+      }
+    },
+    "Decoding a DCP at its own size needs a Mac with Apple silicon.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Décoder un DCP à sa taille d'origine demande un Mac avec puce Apple."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Um ein DCP in seiner eigenen Größe zu dekodieren, ist ein Mac mit Apple Chip erforderlich."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voor het decoderen van een DCP op zijn eigen formaat is een Mac met Apple-chip nodig."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Decodificar un DCP a su propio tamaño requiere un Mac con chip de Apple."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Descodificar um DCP no seu próprio tamanho requer um Mac com chip Apple."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Decodificare un DCP alla sua dimensione richiede un Mac con chip Apple."
+          }
+        }
+      }
+    },
+    "The sound taken from the DCP could not be read: nothing was exported.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le son extrait du DCP n'a pas pu être lu : rien n'a été exporté."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der dem DCP entnommene Ton konnte nicht gelesen werden: Es wurde nichts exportiert."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Het geluid uit het DCP kon niet worden gelezen: er is niets geëxporteerd."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El sonido extraído del DCP no se pudo leer: no se exportó nada."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O som extraído do DCP não pôde ser lido: nada foi exportado."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il suono estratto dal DCP non ha potuto essere letto: non è stato esportato nulla."
+          }
+        }
+      }
+    },
+    "An export is still running. Quit anyway?": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un export est encore en cours. Quitter quand même ?"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ein Export läuft noch. Trotzdem beenden?"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Er loopt nog een export. Toch stoppen?"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aún hay una exportación en curso. ¿Salir de todos modos?"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ainda há uma exportação em curso. Sair mesmo assim?"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un’esportazione è ancora in corso. Uscire comunque?"
+          }
+        }
+      }
+    },
+    "Exports are still waiting. Quit anyway?": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Des exports sont encore en attente. Quitter quand même ?"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Es warten noch Exporte. Trotzdem beenden?"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Er wachten nog exports. Toch stoppen?"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aún hay exportaciones en espera. ¿Salir de todos modos?"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ainda há exportações em espera. Sair mesmo assim?"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ci sono ancora esportazioni in attesa. Uscire comunque?"
+          }
+        }
+      }
+    },
+    "Exports waiting in the queue: %@. If you quit, they are not written.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exports en attente dans la file : %@. Si vous quittez, ils ne sont pas écrits."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wartende Exporte in der Warteschlange: %@. Beim Beenden werden sie nicht geschrieben."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exports in de wachtrij: %@. Als je stopt, worden ze niet geschreven."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportaciones en espera en la cola: %@. Si sales, no se escriben."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportações em espera na fila: %@. Se sair, não são escritas."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esportazioni in attesa nella coda: %@. Se esci, non vengono scritte."
+          }
+        }
+      }
+    },
+    "“%@” is not finished. If you quit, it stops and has to be exported again from the start.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "« %@ » n’est pas terminé. Si vous quittez, l’export s’arrête et doit être refait depuis le début."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%@“ ist nicht fertig. Beim Beenden wird der Export abgebrochen und muss von Anfang an neu gestartet werden."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” is niet klaar. Als je stopt, wordt de export afgebroken en moet die vanaf het begin opnieuw."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%@» no ha terminado. Si sales, la exportación se detiene y hay que repetirla desde el principio."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” não terminou. Se sair, a exportação é interrompida e tem de ser repetida desde o início."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%@» non è terminato. Se esci, l’esportazione si interrompe e va rifatta dall’inizio."
+          }
+        }
+      }
+    },
+    "Exports waiting behind it: %@.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exports en attente derrière : %@."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dahinter wartende Exporte: %@."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exports die erachter wachten: %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportaciones en espera detrás: %@."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportações em espera a seguir: %@."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esportazioni in attesa dopo questa: %@."
+          }
+        }
+      }
+    },
+    "Keep Exporting": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continuer l’export"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weiter exportieren"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doorgaan met exporteren"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seguir exportando"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continuar a exportar"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continua a esportare"
+          }
+        }
+      }
+    },
+    "Quit": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quitter"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beenden"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salir"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sair"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esci"
+          }
+        }
+      }
     }
   }
 }

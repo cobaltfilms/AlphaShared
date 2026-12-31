@@ -72,6 +72,13 @@ public struct VideoExportInput: Sendable {
     public var storedPictureSize: CGSize?
     public var activePictureSize: CGSize?
 
+    /// True when the compositions' sound files are sources the host still
+    /// routes into the DCP's channels — an AlphaDCP project whose sound came
+    /// in as WAVs, each channel assigned by hand. Their channel order is the
+    /// files', not the DCP's: the first six are not known to be L R C LFE Ls
+    /// Rs, and no 5.1 is offered from them.
+    public var dcpSoundIsRouted = false
+
     public init(dcpComposition: DCPComposition? = nil,
                 dcpCompositions: [DCPComposition] = [],
                 mediaURL: URL? = nil,

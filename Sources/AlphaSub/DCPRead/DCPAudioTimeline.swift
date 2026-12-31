@@ -92,8 +92,9 @@ public enum DCPAudioTimeline {
         return segments
     }
 
-    /// Bytes one segment occupies in a 16-bit interleaved stream.
-    public static func byteCount(frames: Int, channels: Int) -> Int {
-        max(0, frames) * channels * 2
+    /// Bytes one segment occupies in an interleaved stream: 16-bit samples
+    /// unless `bytesPerSample` says otherwise.
+    public static func byteCount(frames: Int, channels: Int, bytesPerSample: Int = 2) -> Int {
+        max(0, frames) * channels * bytesPerSample
     }
 }

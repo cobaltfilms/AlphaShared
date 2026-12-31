@@ -338,6 +338,14 @@ public final class VideoExportEngine {
         let hasAudio = source.audioURL != nil
         let audioAsset = source.audioURL.map { AVURLAsset(url: $0) }
         let audioTrack = try? await audioAsset?.loadTracks(withMediaType: .audio).first
+        // The WAV decides how many channels the file carries: two for the
+        // fold-down, six for the DCP's 5.1 kept as it is. Six go out as PCM
+        // only — the ffmpeg sink copies the WAV's channels as they come, the
+        // native one is told below.
+        var surround = false
+        if case .aac = preset.audio {} else {
+            surround = await SurroundAudio.channelCount(of: audioTrack) == 6
+        }
 
         let startWallClock = Date()
 
@@ -386,17 +394,28 @@ public final class VideoExportEngine {
                 var audioReader: AVAssetReader?
                 if let audioTrack, let asset = audioAsset,
                    let reader = try? AVAssetReader(asset: asset) {
-                    let out = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: [
+                    var readerSettings: [String: Any] = [
                         AVFormatIDKey: kAudioFormatLinearPCM,
                         AVSampleRateKey: 48_000,
-                        AVNumberOfChannelsKey: 2,
+                        AVNumberOfChannelsKey: surround ? 6 : 2,
                         AVLinearPCMBitDepthKey: 32,
                         AVLinearPCMIsFloatKey: true,
                         AVLinearPCMIsBigEndianKey: false,
                         AVLinearPCMIsNonInterleaved: false,
-                    ])
+                    ]
+                    if surround { readerSettings[AVChannelLayoutKey] = SurroundAudio.fivePointOneLayout }
+                    let out = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: readerSettings)
                     out.alwaysCopiesSampleData = false
                     if reader.canAdd(out) { reader.add(out); audioOutput = out; audioReader = reader }
+                }
+                // A sound that is there and cannot be opened used to give a
+                // file with no sound, and a 5.1 whose width could not be read
+                // a two-channel one — each without a word, a master included.
+                if hasAudio, audioOutput == nil {
+                    throw VideoExportError.soundUnreadable(nil)
+                }
+                if job.dcpSound == .surround51, hasAudio, !surround {
+                    throw VideoExportError.soundUnreadable(nil)
                 }
 
                 // DCP picture carries no source colour tags to propagate: the
@@ -404,6 +423,7 @@ public final class VideoExportEngine {
                 // the file must declare is the space it was converted INTO.
                 let sink = try NativeAssetWriterSink(job: stagedJob, outputSize: outputSize,
                                                      fps: outputFPS, hasAudio: audioOutput != nil,
+                                                     audioChannels: surround ? 6 : 2,
                                                      sourceColorProperties: nil,
                                                      outputColorSpace: source.colorSpace)
 
@@ -595,6 +615,11 @@ public final class VideoExportEngine {
                     while audioInput.isReadyForMoreMediaData {
                         if state.isFailed { audioInput.markAsFinished(); group.leave(); return }
                         guard let sample = audioOutput.copyNextSampleBuffer() else {
+                            // The end of the sound, or a read that failed: the
+                            // second left a file whose sound stops early.
+                            if let audioReader, audioReader.status == .failed {
+                                state.fail(VideoExportError.soundUnreadable(audioReader.error?.localizedDescription))
+                            }
                             audioInput.markAsFinished()
                             group.leave()
                             return

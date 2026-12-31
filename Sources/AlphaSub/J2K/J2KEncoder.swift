@@ -155,16 +155,24 @@ public struct J2KEncoder: Sendable {
     /// 200 Mb/s (see `componentBudget`) — as far as the codestream can be
     /// read: one that is not laid out as a cinema codestream is answered
     /// for by its size alone (see `componentBytes`), and logged once.
+    ///
+    /// `stopWhen` is asked before each encode after the first: a frame that
+    /// misses a ceiling is encoded again, up to six times, and a cancelled
+    /// export used to wait for all of them. True ends it there with
+    /// `CancellationError` — the caller, who asked, knows why.
     @discardableResult
-    public func encode(planar: Data, profile: DCIProfile, to output: URL) throws -> Int {
-        try encode(planar: planar, profile: profile, to: output, componentLimit: componentBudget(for: profile))
+    public func encode(planar: Data, profile: DCIProfile, to output: URL,
+                       stopWhen: (() -> Bool)? = nil) throws -> Int {
+        try encode(planar: planar, profile: profile, to: output,
+                   componentLimit: componentBudget(for: profile), stopWhen: stopWhen)
     }
 
     /// `encode` with the component ceiling given: the tests set it a few
     /// bytes under what the tool makes of a frame, which is the miss a
     /// feature showed at 24 fps and cannot be had on demand.
     @discardableResult
-    func encode(planar: Data, profile: DCIProfile, to output: URL, componentLimit: Int) throws -> Int {
+    func encode(planar: Data, profile: DCIProfile, to output: URL, componentLimit: Int,
+                stopWhen: (() -> Bool)? = nil) throws -> Int {
         guard let binary = resolvedBinary else { throw EncodeError.encoderMissing }
         let (w, h) = profile.size
         let expected = w * h * 3 * MemoryLayout<UInt16>.size
@@ -203,7 +211,10 @@ public struct J2KEncoder: Sendable {
         var bytes = 0
         var largest = 0
         var componentMisses = 0
-        for _ in 0..<6 {
+        for attempt in 0..<6 {
+            // Between two tries of one frame, not before the first: whoever
+            // starts a frame has just looked.
+            if attempt > 0, stopWhen?() == true { throw CancellationError() }
             bytes = try runOnce(binary: binary, planar: planar,
                                 arguments: arguments(for: profile, output: output, budget: target),
                                 output: output)

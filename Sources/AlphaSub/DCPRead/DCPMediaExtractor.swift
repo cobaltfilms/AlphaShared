@@ -103,9 +103,27 @@ public final class DCPMediaExtractor {
 
     /// `~/Library/Application Support/AlphaSub/DCPMedia`, one folder per
     /// composition. Both apps write it.
+    ///
+    /// Under a test runner, a folder of the run's own: a test that extracts
+    /// a composition's sound wrote it where the apps keep theirs — nine
+    /// folders from one run of AlphaDCP's suite on 2026-12-30 — and the
+    /// sweep that follows an extraction then held the operator's real cache
+    /// to a ceiling on a test's behalf.
     public static var cacheRoot: URL {
-        AppPaths.applicationSupportDirectory.appendingPathComponent("DCPMedia", isDirectory: true)
+        testRunCacheRoot
+            ?? AppPaths.applicationSupportDirectory.appendingPathComponent("DCPMedia", isDirectory: true)
     }
+
+    /// `<temp>/AlphaSub-test-DCPMedia-<pid>` when XCTest is loaded in this
+    /// process, which it never is in an app. Gone with the run that made it.
+    static let testRunCacheRoot: URL? = {
+        guard NSClassFromString("XCTestCase") != nil else { return nil }
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AlphaSub-test-DCPMedia-\(ProcessInfo.processInfo.processIdentifier)",
+                                    isDirectory: true)
+        atexit_b { try? FileManager.default.removeItem(at: folder) }
+        return folder
+    }()
 
     /// Keep the cache from growing for ever (see `DiskCacheJanitor`): the
     /// scratch a crash or a force quit left in a composition's folder, then
@@ -354,10 +372,16 @@ public final class DCPMediaExtractor {
     /// first six or eight are the mix — the rest are HI, VI-N and sync — so
     /// extracting all of them to play a 5.1 costs eleven gigabytes to carry
     /// ten channels nobody will hear.
+    ///
+    /// `bitsPerSample` is 16, what a room is played from, or 24: a DCP's
+    /// sound is 24-bit, and a file made from it to be kept must not lose the
+    /// eight low bits on the way.
     public func extractDiscreteAudio(composition: DCPComposition,
-                                     channelLimit: Int? = nil) throws -> URL {
+                                     channelLimit: Int? = nil,
+                                     bitsPerSample: Int = 16) throws -> URL {
         guard let url = try extractAudioCore(composition: composition, monitor: nil,
-                                             channelLimit: channelLimit) else {
+                                             channelLimit: channelLimit,
+                                             bitsPerSample: bitsPerSample) else {
             throw ExtractError.failed("audio extraction produced no file")
         }
         return url
@@ -365,10 +389,12 @@ public final class DCPMediaExtractor {
 
     /// The cached discrete WAV, if one has already been extracted.
     public static func cachedDiscreteAudioURL(for composition: DCPComposition,
-                                              channelLimit: Int? = nil) -> URL? {
+                                              channelLimit: Int? = nil,
+                                              bitsPerSample: Int = 16) -> URL? {
         let url = cacheDirectory(for: composition)
             .appendingPathComponent(discreteAudioCacheFilename(for: composition,
-                                                               channelLimit: channelLimit))
+                                                               channelLimit: channelLimit,
+                                                               bitsPerSample: bitsPerSample))
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         DiskCacheJanitor.markUsed(url)
         return url
@@ -377,21 +403,36 @@ public final class DCPMediaExtractor {
     /// The width is part of the NAME. Without it a six-channel extraction and
     /// a sixteen-channel one share a file, and the second caller silently gets
     /// the first one's width — the same class of fault as a monitoring cache
-    /// that ignores its mode.
+    /// that ignores its mode. So is the sample size, for the same reason: a
+    /// 24-bit extraction must never be handed a 16-bit file made earlier.
     static func discreteAudioCacheFilename(for composition: DCPComposition,
-                                           channelLimit: Int? = nil) -> String {
+                                           channelLimit: Int? = nil,
+                                           bitsPerSample: Int = 16) -> String {
         let digest = assetDigest(for: composition)
+        let depth = bitsPerSample == 24 ? "24bit-" : ""
         guard let channelLimit, channelLimit > 0 else {
-            return "audio-discrete-\(digest).wav"
+            return "audio-discrete-\(depth)\(digest).wav"
         }
-        return "audio-discrete-\(channelLimit)ch-\(digest).wav"
+        return "audio-discrete-\(channelLimit)ch-\(depth)\(digest).wav"
+    }
+
+    /// Channels in the composition's sound files, read from the first reel
+    /// whose sound is on disk; nil when there is none or it cannot be read.
+    /// Runs ffprobe and waits for it: not for the main thread.
+    public static func soundChannelCount(of composition: DCPComposition) -> Int? {
+        composition.reels.lazy.compactMap { $0.sound?.filePath }
+            .compactMap { channelCount(of: $0) }.first
     }
 
     /// The ffmpeg `pan` spec that keeps the first `count` channels in order.
     /// Named layouts where one exists, so the WAV carries a channel mask a
     /// player can read rather than an unknown layout — see the 16-channel
     /// Bv2.1 case, where an unknown layout is what breaks `-ac`.
-    static func channelSelectFilter(count: Int) -> String {
+    ///
+    /// `sourceChannels` is how wide the file is, when it is narrower than
+    /// `count`: the channels it has stay where they are and the others are
+    /// silent.
+    static func channelSelectFilter(count: Int, sourceChannels: Int? = nil) -> String {
         let layout: String
         switch count {
         case 1: layout = "mono"
@@ -400,7 +441,11 @@ public final class DCPMediaExtractor {
         case 8: layout = "7.1"
         default: layout = "\(count)c"
         }
-        let taps = (0..<count).map { "c\($0)=c\($0)" }.joined(separator: "|")
+        let taps = (0..<count).map { channel -> String in
+            // `0*c0` and not nothing: an output channel has to be given a
+            // source, and a channel the file does not have cannot be named.
+            channel < (sourceChannels ?? count) ? "c\(channel)=c\(channel)" : "c\(channel)=0*c0"
+        }.joined(separator: "|")
         return "pan=\(layout)|\(taps)"
     }
 
@@ -456,6 +501,7 @@ public final class DCPMediaExtractor {
     private func extractAudioCore(composition: DCPComposition,
                                   monitor: DCPAudioMonitor?,
                                   channelLimit: Int? = nil,
+                                  bitsPerSample: Int = 16,
                                   onFormat: ((Int, Double, Double) -> Void)? = nil,
                                   sink: ((Data) -> Void)? = nil) throws -> URL? {
         guard let ffmpeg = resolvedFFmpeg else { throw ExtractError.ffmpegMissing }
@@ -479,7 +525,8 @@ public final class DCPMediaExtractor {
         let wavURL = dir.appendingPathComponent(
             monitor.map { Self.audioCacheFilename(for: composition, monitor: $0) }
                 ?? Self.discreteAudioCacheFilename(for: composition,
-                                                   channelLimit: channelLimit))
+                                                   channelLimit: channelLimit,
+                                                   bitsPerSample: bitsPerSample))
         // A scratch file of this pass's own. The slug alone kept two monitors
         // apart, but not two passes for the same one (a reload while the
         // first extraction runs, or the other app): they wrote one file, and
@@ -506,7 +553,10 @@ public final class DCPMediaExtractor {
             // outputs may legitimately be fed a six-channel package.
             channels = min(probed, channelLimit ?? probed)
         }
-        let bytesPerFrame = channels * 2   // 16-bit
+        // 16-bit, but for a discrete pass asked for the DCP's own 24 bits. A
+        // monitoring mix is always 16-bit: it is summed and scaled anyway.
+        let bytesPerSample = (monitor == nil && bitsPerSample == 24) ? 3 : 2
+        let bytesPerFrame = channels * bytesPerSample
         // The scratch file exists only for the caching path. A streaming caller
         // is avoiding exactly this file.
         var rawHandle: FileHandle?
@@ -556,15 +606,17 @@ public final class DCPMediaExtractor {
         // 2.6 GB, between "Play this CPL" and the first sound (GitHub issue
         // cobaltfilms/AlphaSub#6).
         let plannedBytes = plan.reduce(0) {
-            $0 + DCPAudioTimeline.byteCount(frames: $1.sampleFrames, channels: channels)
+            $0 + DCPAudioTimeline.byteCount(frames: $1.sampleFrames, channels: channels,
+                                            bytesPerSample: bytesPerSample)
         }
         rawHandle?.write(Self.wavHeader(dataBytes: plannedBytes, channels: channels,
-                                        sampleRate: 48_000, bitsPerSample: 16))
+                                        sampleRate: 48_000, bitsPerSample: bytesPerSample * 8))
 
         /// Silence, in whole sample frames, written in blocks so a long
         /// picture-only reel does not build a multi-megabyte Data first.
         func writeSilence(frames: Int) {
-            var remaining = DCPAudioTimeline.byteCount(frames: frames, channels: channels)
+            var remaining = DCPAudioTimeline.byteCount(frames: frames, channels: channels,
+                                                       bytesPerSample: bytesPerSample)
             let block = Data(count: min(remaining, 1 << 20))
             while remaining > 0 {
                 let n = min(remaining, block.count)
@@ -575,7 +627,8 @@ public final class DCPMediaExtractor {
 
         for segment in plan {
             if cancelled { throw ExtractError.cancelled }
-            let expected = DCPAudioTimeline.byteCount(frames: segment.sampleFrames, channels: channels)
+            let expected = DCPAudioTimeline.byteCount(frames: segment.sampleFrames, channels: channels,
+                                                      bytesPerSample: bytesPerSample)
             guard expected > 0 else { continue }
             guard !segment.isSilent, let sound = composition.reels[segment.reelIndex].sound,
                   var path = sound.filePath else {
@@ -614,11 +667,16 @@ public final class DCPMediaExtractor {
             // narrowed — otherwise the channels stay exactly as they are.
             if let monitor {
                 args += monitor.ffmpegArguments(sourceChannels: Self.channelCount(of: path))
-            } else if let probed = Self.channelCount(of: path), probed > channels {
-                args += ["-af", Self.channelSelectFilter(count: channels)]
+            } else if let probed = Self.channelCount(of: path), probed != channels {
+                // Wider: the first channels are kept. Narrower — a stereo
+                // reel after a 5.1 one — used to go out at its own width into
+                // the wider stream: two channels spread over six, three
+                // times too fast, then silence to the end of the reel.
+                args += ["-af", Self.channelSelectFilter(count: channels,
+                                                         sourceChannels: min(probed, channels))]
             }
             args += ["-ar", "48000", "-t", String(format: "%.6f", segment.durationSeconds),
-                     "-f", "wav", "-c:a", "pcm_s16le", "pipe:1"]
+                     "-f", "wav", "-c:a", bytesPerSample == 3 ? "pcm_s24le" : "pcm_s16le", "pipe:1"]
             var headerBuffer = Data()
             var pastHeader = false
             var written = 0

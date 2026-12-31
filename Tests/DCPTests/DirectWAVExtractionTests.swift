@@ -71,6 +71,116 @@ final class DirectWAVExtractionTests: XCTestCase {
         XCTAssertEqual(DCPMediaExtractor.cachedDiscreteAudioURL(for: composition, channelLimit: 6), wav)
     }
 
+    /// A one-second reel whose sound is a WAV of `channels` channels, each
+    /// holding a level of its own in every sample: 1000 in the first, 2000
+    /// in the second, and so on.
+    private func levelReel(channels: Int) throws -> DCPReel {
+        let frames = 48_000
+        var pcm = Data(capacity: frames * channels * 2)
+        for _ in 0..<frames {
+            for channel in 0..<channels {
+                withUnsafeBytes(of: Int16((channel + 1) * 1000).littleEndian) { pcm.append(contentsOf: $0) }
+            }
+        }
+        let url = scratch.appendingPathComponent("\(UUID().uuidString).wav")
+        try (DCPMediaExtractor.wavHeader(dataBytes: pcm.count, channels: channels,
+                                         sampleRate: 48_000, bitsPerSample: 16) + pcm).write(to: url)
+        return DCPReel(picture: DCPAssetRef(kind: .picture, editRateNum: 24,
+                                            intrinsicDuration: 24, duration: 24),
+                       sound: DCPAssetRef(kind: .sound, editRateNum: 24, intrinsicDuration: 24,
+                                          duration: 24, filePath: url.path))
+    }
+
+    /// The level of each channel of `wav`, `seconds` in.
+    private func levels(in data: Data, channels: Int, at seconds: Double) -> [Int] {
+        let frame = Int(seconds * 48_000)
+        return (0..<channels).map { channel in
+            let offset = 44 + (frame * channels + channel) * 2
+            return Int(Int16(littleEndian: data.subdata(in: offset ..< offset + 2)
+                .withUnsafeBytes { $0.loadUnaligned(as: Int16.self) }))
+        }
+    }
+
+    /// A reel narrower than the stream — a stereo reel after a 5.1 one —
+    /// went out at its own width: two channels spread over six, three times
+    /// too fast, then silence to the end of the reel. Its channels now stay
+    /// where they are and the ones it does not have are silent.
+    func testAReelNarrowerThanTheStreamKeepsItsChannelsInPlace() throws {
+        try XCTSkipIf(FFTool.ffmpeg == nil || FFTool.ffprobe == nil, "no ffmpeg to read the sound with")
+        let composition = DCPComposition(standard: .smpte, title: "widths",
+                                         reels: [try levelReel(channels: 6), try levelReel(channels: 2),
+                                                 try levelReel(channels: 8)])
+        defer { try? FileManager.default.removeItem(at: DCPMediaExtractor.cacheDirectory(for: composition)) }
+
+        let wav = try DCPMediaExtractor().extractDiscreteAudio(composition: composition, channelLimit: 6)
+        let data = try Data(contentsOf: wav)
+        XCTAssertEqual(data.count, 44 + 3 * 48_000 * 6 * 2, "three seconds, six channels wide")
+
+        XCTAssertEqual(levels(in: data, channels: 6, at: 0.5), [1000, 2000, 3000, 4000, 5000, 6000])
+        for seconds in [1.1, 1.5, 1.9] {
+            XCTAssertEqual(levels(in: data, channels: 6, at: seconds), [1000, 2000, 0, 0, 0, 0],
+                           "the stereo reel, \(seconds) s in")
+        }
+        XCTAssertEqual(levels(in: data, channels: 6, at: 2.5), [1000, 2000, 3000, 4000, 5000, 6000],
+                       "a wider reel gives its first six")
+    }
+
+    /// A DCP's sound is 24-bit, and an extraction asked for 24 bits keeps
+    /// every one of them, in a file of its own: the 16-bit file the player
+    /// is fed from is another file and is not handed out in its place.
+    func testA24BitExtractionKeepsEveryBitInAFileOfItsOwn() throws {
+        try XCTSkipIf(FFTool.ffmpeg == nil || FFTool.ffprobe == nil, "no ffmpeg to read the sound with")
+        // One second, six channels, each sample a value whose low byte is
+        // not zero: 0x010203 in the first channel, twice that in the second…
+        let frames = 48_000, channels = 6
+        func value(_ channel: Int) -> Int { (channel + 1) * 0x010203 }
+        var pcm = Data(capacity: frames * channels * 3)
+        for _ in 0..<frames {
+            for channel in 0..<channels {
+                let v = UInt32(value(channel))
+                pcm.append(contentsOf: [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF)])
+            }
+        }
+        let url = scratch.appendingPathComponent("\(UUID().uuidString).wav")
+        try (DCPMediaExtractor.wavHeader(dataBytes: pcm.count, channels: channels,
+                                         sampleRate: 48_000, bitsPerSample: 24) + pcm).write(to: url)
+        let reel = DCPReel(picture: DCPAssetRef(kind: .picture, editRateNum: 24,
+                                                intrinsicDuration: 24, duration: 24),
+                           sound: DCPAssetRef(kind: .sound, editRateNum: 24, intrinsicDuration: 24,
+                                              duration: 24, filePath: url.path))
+        // A second reel with no sound: its silence has to be 24-bit wide too.
+        let silent = DCPReel(picture: DCPAssetRef(kind: .picture, editRateNum: 24,
+                                                  intrinsicDuration: 24, duration: 24))
+        let composition = DCPComposition(standard: .smpte, title: "depth", reels: [reel, silent])
+        defer { try? FileManager.default.removeItem(at: DCPMediaExtractor.cacheDirectory(for: composition)) }
+
+        XCTAssertNil(DCPMediaExtractor.cachedDiscreteAudioURL(for: composition, channelLimit: 6, bitsPerSample: 24))
+        let deep = try DCPMediaExtractor().extractDiscreteAudio(composition: composition, channelLimit: 6,
+                                                                bitsPerSample: 24)
+        let data = try Data(contentsOf: deep)
+        XCTAssertEqual(data.count, 44 + 2 * frames * channels * 3, "two seconds of six 24-bit channels")
+        XCTAssertEqual(le32(data, 40), 2 * frames * channels * 3)
+        XCTAssertEqual(Int(data[34]) | Int(data[35]) << 8, 24, "the header says what the samples are")
+        XCTAssertEqual(Int(data[32]) | Int(data[33]) << 8, channels * 3, "block align")
+        for frame in [0, 24_000, 47_999] {
+            let found = (0..<channels).map { channel -> Int in
+                let offset = 44 + (frame * channels + channel) * 3
+                return Int(data[offset]) | Int(data[offset + 1]) << 8 | Int(data[offset + 2]) << 16
+            }
+            XCTAssertEqual(found, (0..<channels).map(value), "sample frame \(frame)")
+        }
+        XCTAssertTrue(data.suffix(frames * channels * 3).allSatisfy { $0 == 0 }, "the silent reel, at its own length")
+
+        // The 16-bit extraction is another file, and still what it was.
+        XCTAssertNil(DCPMediaExtractor.cachedDiscreteAudioURL(for: composition, channelLimit: 6),
+                     "the 24-bit file was handed out as the 16-bit one")
+        let shallow = try DCPMediaExtractor().extractDiscreteAudio(composition: composition, channelLimit: 6)
+        XCTAssertNotEqual(shallow, deep)
+        XCTAssertEqual(try Data(contentsOf: shallow).count, 44 + 2 * frames * channels * 2)
+        XCTAssertEqual(DCPMediaExtractor.cachedDiscreteAudioURL(for: composition, channelLimit: 6, bitsPerSample: 24),
+                       deep, "the second extraction removed the first one's file")
+    }
+
     /// Two passes on one encrypted sound — a re-read still running when the
     /// composition is loaded again — each decrypt to a file of their own: one
     /// shared by name was rewritten and deleted under the other's ffmpeg.
@@ -167,10 +277,10 @@ final class DirectWAVExtractionTests: XCTestCase {
 
     /// The duration AVFoundation — what the transport plays through — reads
     /// from each header, on sparse files that occupy no disk.
-    private func duration(dataBytes: Int, channels: Int) async throws -> Double {
+    private func duration(dataBytes: Int, channels: Int, bitsPerSample: Int = 16) async throws -> Double {
         let url = scratch.appendingPathComponent("\(UUID().uuidString).wav")
         let header = DCPMediaExtractor.wavHeader(dataBytes: dataBytes, channels: channels,
-                                                 sampleRate: 48_000, bitsPerSample: 16)
+                                                 sampleRate: 48_000, bitsPerSample: bitsPerSample)
         FileManager.default.createFile(atPath: url.path, contents: header)
         let handle = try FileHandle(forWritingTo: url)
         try handle.truncate(atOffset: UInt64(header.count + dataBytes))
@@ -190,6 +300,86 @@ final class DirectWAVExtractionTests: XCTestCase {
         // 7.1 crosses the limit sooner.
         let eight = try await duration(dataBytes: 6_000 * 768_000, channels: 8)
         XCTAssertEqual(eight, 6_000, accuracy: 0.01)
+    }
+
+    /// The 5.1 an export is made from is 24-bit, 864,000 bytes a second: it
+    /// is past the limit after 83 minutes, so a feature's is always RF64.
+    func testAVFoundationReadsTheFullLengthOfA24BitFeature() async throws {
+        let header = DCPMediaExtractor.wavHeader(dataBytes: 8_000 * 864_000, channels: 6,
+                                                 sampleRate: 48_000, bitsPerSample: 24)
+        XCTAssertEqual(String(data: header.prefix(4), encoding: .ascii), "RF64")
+        XCTAssertEqual(le64(header, 36), 8_000 * 48_000, "sample frames, eighteen bytes each")
+        XCTAssertEqual(Int(header[68]) | Int(header[69]) << 8, 18, "block align")
+        XCTAssertEqual(Int(header[70]) | Int(header[71]) << 8, 24, "bits per sample")
+        let feature = try await duration(dataBytes: 8_000 * 864_000, channels: 6, bitsPerSample: 24)
+        XCTAssertEqual(feature, 8_000, accuracy: 0.01, "6.9 GB of sound, 133 minutes")
+        let short = try await duration(dataBytes: 4_000 * 864_000, channels: 6, bitsPerSample: 24)
+        XCTAssertEqual(short, 4_000, accuracy: 0.01)
+    }
+
+    /// The export reads that file with AVAssetReader, as 32-bit float and
+    /// six channels wide. A sample written past 4 GiB comes back where it
+    /// was put and as what it was, on a sparse file that occupies no disk.
+    func testAVAssetReaderReadsA24BitSamplePastFourGigabytes() async throws {
+        let channels = 6, seconds = 8_000
+        let dataBytes = seconds * 864_000
+        let url = scratch.appendingPathComponent("\(UUID().uuidString).wav")
+        let header = DCPMediaExtractor.wavHeader(dataBytes: dataBytes, channels: channels,
+                                                 sampleRate: 48_000, bitsPerSample: 24)
+        FileManager.default.createFile(atPath: url.path, contents: header)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(header.count + dataBytes))
+        // A hundredth of a second, one second before the end: 6.9 GB in.
+        // Each channel holds a value of its own, the last one negative.
+        let values = [0x010203, 0x020406, 0x030609, 0x04080C, 0x7FFFFF, -0x800000]
+        let frame = (seconds - 1) * 48_000
+        var marked = Data(capacity: 480 * channels * 3)
+        for _ in 0..<480 {
+            for value in values {
+                let v = UInt32(truncatingIfNeeded: value)
+                marked.append(contentsOf: [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF)])
+            }
+        }
+        try handle.seek(toOffset: UInt64(header.count + frame * channels * 3))
+        try handle.write(contentsOf: marked)
+        try handle.close()
+
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(tracks.first)
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(start: CMTime(value: CMTimeValue(frame), timescale: 48_000),
+                                       duration: CMTime(value: 480, timescale: 48_000))
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: channels,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading(), reader.error?.localizedDescription ?? "")
+        var samples = [Float]()
+        while let buffer = output.copyNextSampleBuffer(), let block = CMSampleBufferGetDataBuffer(buffer) {
+            var length = 0
+            var pointer: UnsafeMutablePointer<Int8>?
+            CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil,
+                                        totalLengthOut: &length, dataPointerOut: &pointer)
+            guard let pointer else { continue }
+            pointer.withMemoryRebound(to: Float.self, capacity: length / 4) {
+                samples.append(contentsOf: UnsafeBufferPointer(start: $0, count: length / 4))
+            }
+        }
+        XCTAssertEqual(reader.status, .completed, reader.error?.localizedDescription ?? "")
+        XCTAssertEqual(samples.count, 480 * channels, "a hundredth of a second, six channels wide")
+        guard samples.count >= 2 * channels else { return }
+        // A 24-bit value survives 32-bit float exactly: back to an integer.
+        let first = samples.prefix(channels).map { Int(($0 * 8_388_608).rounded()) }
+        XCTAssertEqual(first, values, "the first marked frame, past 4 GiB")
+        let last = samples.suffix(channels).map { Int(($0 * 8_388_608).rounded()) }
+        XCTAssertEqual(last, values, "the last marked frame")
     }
 
     // MARK: Failure, cancellation, two passes at once

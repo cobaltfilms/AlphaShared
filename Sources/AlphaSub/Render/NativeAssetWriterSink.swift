@@ -100,6 +100,28 @@ private func makeWriterInput(mediaType: AVMediaType,
     return input
 }
 
+// MARK: - The 5.1 of a DCP
+
+enum SurroundAudio {
+    /// L, R, C, LFE, Ls, Rs: the order of a DCP's 5.1 (ST 429-2), of the WAV
+    /// extracted from it, and of this layout — so no channel changes place
+    /// between the package and the file.
+    static var fivePointOneLayout: Data {
+        var layout = AudioChannelLayout()
+        layout.mChannelLayoutTag = kAudioChannelLayoutTag_MPEG_5_1_A
+        return Data(bytes: &layout, count: MemoryLayout<AudioChannelLayout>.size)
+    }
+
+    /// Channels of an audio track as the file declares them; 2 when unknown.
+    static func channelCount(of track: AVAssetTrack?) async -> Int {
+        guard let track,
+              let description = try? await track.load(.formatDescriptions).first,
+              let format = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
+        else { return 2 }
+        return Int(format.mChannelsPerFrame)
+    }
+}
+
 // MARK: - Native AVAssetWriter sink
 
 /// Writes MOV/MP4 through AVAssetWriter: all ProRes flavors, H.264 and HEVC,
@@ -115,7 +137,11 @@ final class NativeAssetWriterSink {
     /// `outputColorSpace` is the space the engine converted the picture into;
     /// when set it wins over the source's own tags, because the source's tags
     /// stopped describing these pixels the moment they were converted.
+    ///
+    /// `audioChannels` is 2, or 6 for a DCP's 5.1 kept as it is — PCM only:
+    /// an AAC preset writes two channels whatever it is told here.
     init(job: VideoExportJob, outputSize: CGSize, fps: Double, hasAudio: Bool,
+         audioChannels: Int = 2,
          sourceColorProperties: [String: String]? = nil,
          outputColorSpace: ColorSpace? = nil) throws {
         let preset = job.preset
@@ -205,15 +231,18 @@ final class NativeAssetWriterSink {
                     AVEncoderBitRateKey: min(kbps, 320) * 1_000,
                 ]
             case .pcm24, .passthrough:
-                audioSettings = [
+                var pcm: [String: Any] = [
                     AVFormatIDKey: kAudioFormatLinearPCM,
                     AVSampleRateKey: 48_000,
-                    AVNumberOfChannelsKey: 2,
+                    AVNumberOfChannelsKey: audioChannels == 6 ? 6 : 2,
                     AVLinearPCMBitDepthKey: 24,
                     AVLinearPCMIsFloatKey: false,
                     AVLinearPCMIsBigEndianKey: false,
                     AVLinearPCMIsNonInterleaved: false,
                 ]
+                // More than two channels are refused without a layout.
+                if audioChannels == 6 { pcm[AVChannelLayoutKey] = SurroundAudio.fivePointOneLayout }
+                audioSettings = pcm
             }
             let input = try makeWriterInput(mediaType: .audio, outputSettings: audioSettings,
                                             what: "audio settings")

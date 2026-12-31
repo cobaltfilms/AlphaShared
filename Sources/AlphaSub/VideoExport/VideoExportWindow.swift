@@ -277,6 +277,25 @@ struct ExportConfigForm: View {
                 }
             }
 
+            // A DCP's sound is a 5.1, and the file used to carry only the
+            // two-channel fold-down made for listening at a desk, without a
+            // word. Where the 5.1 can be had the choice is the operator's;
+            // where it cannot, the file is the fold-down as before and there
+            // is nothing to choose.
+            if model.offersSurround(for: input(), preset: preset) {
+                Section(String(localized: "Sound")) {
+                    Picker(String(localized: "Channels"), selection: $model.dcpSound) {
+                        Text(verbatim: "5.1 — L, R, C, LFE, Ls, Rs").tag(DCPExportSound.surround51)
+                        Text("Stereo mix").tag(DCPExportSound.stereoMix)
+                    }
+                    Text(model.dcpSound == .surround51
+                         ? String(localized: "The DCP's six channels, each as it is, in one 5.1 track.")
+                         : String(localized: "The DCP's 5.1 folded down to two channels: centre and surrounds at −3 dB, no LFE."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section(String(localized: "Subtitles")) {
                 if compositionDrivenSubtitles {
                     // The reel editor drives per-reel subtitle assignments;
@@ -417,6 +436,23 @@ struct ExportConfigForm: View {
             }
         }
         .formStyle(.grouped)
+        // How wide the chosen CPL's sound is, read once per CPL and off the
+        // main actor: the Sound section waits for it.
+        .task(id: soundTaskID) {
+            await model.refreshSound(for: selectedComposition)
+        }
+    }
+
+    /// The CPL the job will be made from: the one chosen in the picker.
+    private var selectedComposition: DCPComposition? {
+        input().composition(withUUID: model.selectedCompositionUUID)
+    }
+
+    /// Changes when the chosen CPL, or the sound files it points at, do.
+    private var soundTaskID: String {
+        guard let composition = selectedComposition else { return "" }
+        return composition.uuid.uuidString + "|"
+            + composition.reels.map { $0.sound?.filePath ?? "-" }.joined(separator: "|")
     }
 
     private var summaryLine: String {
@@ -487,8 +523,7 @@ struct ExportConfigForm: View {
     /// answer for the same CPL: the Mode picker is hidden when the reels'
     /// assignments decide, and shown when the job will follow it.
     private var compositionDrivenSubtitles: Bool {
-        VideoExportModel.hasReelAssignedSubtitles(
-            input().composition(withUUID: model.selectedCompositionUUID))
+        VideoExportModel.hasReelAssignedSubtitles(selectedComposition)
     }
 
     private func chooseDestinationAndExport(startImmediately: Bool) {

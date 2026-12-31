@@ -20,7 +20,21 @@ import AlphaSubColor
 @MainActor
 public final class VideoExportModel: ObservableObject {
 
-    public init() {}
+    public init() { Self.live.add(self) }
+
+    // What quitting would lose (see `VideoExportQuitQuestion`). The models
+    // alive in this process, one per open Export Video window, for the jobs
+    // that wait; and the renders in progress on their own, because a render
+    // goes on after its window, and so its model, are gone.
+    private static let live = NSHashTable<VideoExportModel>.weakObjects()
+    private static var rendering: [UUID: String] = [:]
+
+    /// The file being rendered (the first by name when several queues run)
+    /// and how many jobs wait, over every Export Video queue of this app.
+    static func queueState() -> (running: String?, waiting: Int) {
+        let waiting = live.allObjects.reduce(0) { $0 + $1.jobs.filter { $0.state.isWaiting }.count }
+        return (rendering.values.sorted().first, waiting)
+    }
 
     // Selection. Default to the broadcast workhorse, not the first catalog
     // entry (4444 XQ) — the heaviest flavor is a poor first-run default.
@@ -54,6 +68,15 @@ public final class VideoExportModel: ObservableObject {
     @Published public var watermarkHorizontal: WatermarkOptions.HorizontalPlacement = .center
     /// Queue-only mode: jobs wait until the user starts the queue.
     @Published public var queuePaused = false
+
+    /// The sound of a DCP export: its 5.1 as it is, or the stereo fold-down.
+    /// A master preset starts on the 5.1 and every other on the fold-down
+    /// (`selectPreset`); the first preset shown is a master. Followed only
+    /// where `offersSurround` says the 5.1 can be had.
+    @Published public var dcpSound: DCPExportSound = .surround51
+    /// How many channels the sound files of a composition hold, once read
+    /// (`refreshSound`); 0 when there is no sound or it cannot be read.
+    @Published private var soundChannels: [String: Int] = [:]
 
     /// Which composition to export from a multi-CPL package. nil follows the
     /// package's first, which is what every export did before the choice
@@ -159,6 +182,101 @@ public final class VideoExportModel: ObservableObject {
         }
         bitrateMbps = preset.video.bitrateMbps ?? 0
         copyVideo = preset.copyVideo
+        dcpSound = Self.defaultSound(for: preset)
+    }
+
+    // MARK: Sound of a DCP export
+
+    /// A master is asked for to be worked on or kept: it starts on the
+    /// DCP's own channels. A reference or a web file is for watching.
+    nonisolated static func defaultSound(for preset: ExportPreset) -> DCPExportSound {
+        refusesProxy(preset) ? .surround51 : .stereoMix
+    }
+
+    /// How many channels a surround export of a composition carries, or nil
+    /// when it is offered in stereo only.
+    ///
+    /// Six, for a 5.1. The CPL's own statement decides when there is one
+    /// ("51/L,R,C,LFE,Ls,Rs", in six slots or in the sixteen of RDD 52): a
+    /// 7.1 keeps its rear surrounds in channels 11 and 12, and its first six
+    /// are not a 5.1. With no statement — Interop — a file of exactly six
+    /// channels is a 5.1; a wider one cannot be told from a 7.1 and is not
+    /// guessed at.
+    nonisolated static func surroundChannels(configuration: String?, sourceChannels: Int?) -> Int? {
+        guard let sourceChannels, sourceChannels >= 6 else { return nil }
+        if let configuration, let slash = configuration.firstIndex(of: "/") {
+            return configuration[..<slash].trimmingCharacters(in: .whitespaces) == "51" ? 6 : nil
+        }
+        return sourceChannels == 6 ? 6 : nil
+    }
+
+    private static func soundKey(_ composition: DCPComposition) -> String {
+        composition.uuid.uuidString + "|"
+            + composition.reels.map { $0.sound?.filePath ?? "-" }.joined(separator: "|")
+    }
+
+    /// Reads how wide the composition's sound files are, once per composition
+    /// and set of files, off the main actor: it runs ffprobe. The window asks
+    /// when the chosen CPL changes; until the answer is in, `offersSurround`
+    /// says no.
+    public func refreshSound(for composition: DCPComposition?) async {
+        guard let composition else { return }
+        let key = Self.soundKey(composition)
+        guard soundChannels[key] == nil else { return }
+        let channels = await Task.detached(priority: .utility) {
+            DCPMediaExtractor.soundChannelCount(of: composition)
+        }.value
+        // A width that could not be read is not kept: the volume may be
+        // back the next time it is asked.
+        if let channels { soundChannels[key] = channels }
+    }
+
+    /// True when an export of the CPL chosen in `input` with `preset` can
+    /// carry the DCP's 5.1: the picture is decoded directly (the viewing
+    /// proxy holds two channels and nothing else), the preset's sound is PCM
+    /// in a QuickTime or MXF file, the sound files are in the DCP's channel
+    /// order (`dcpSoundIsRouted`), and the composition is a 5.1 as far as
+    /// can be told (`surroundChannels`).
+    public func offersSurround(for input: VideoExportInput, preset: ExportPreset) -> Bool {
+        guard let composition = input.composition(withUUID: selectedCompositionUUID) else { return false }
+        return Self.offersSurround(
+            directDecode: Self.grokAndPictureAvailable(composition: composition),
+            routed: input.dcpSoundIsRouted, preset: preset,
+            configuration: composition.metadata.mainSoundConfiguration,
+            sourceChannels: soundChannels[Self.soundKey(composition)])
+    }
+
+    /// The rule itself, on what it is decided from.
+    nonisolated static func offersSurround(directDecode: Bool, routed: Bool, preset: ExportPreset,
+                                           configuration: String?, sourceChannels: Int?) -> Bool {
+        guard directDecode, !routed else { return false }
+        guard case .pcm24 = preset.audio, preset.container != .mkv, !preset.copyVideo else { return false }
+        return surroundChannels(configuration: configuration, sourceChannels: sourceChannels) != nil
+    }
+
+    /// The sound a job is made with: the operator's choice where the 5.1 is
+    /// on offer, the fold-down everywhere else.
+    func jobSound(for input: VideoExportInput, preset: ExportPreset) -> DCPExportSound {
+        offersSurround(for: input, preset: preset) ? dcpSound : .stereoMix
+    }
+
+    /// True for a preset that is not made from the 720p viewing proxy: a
+    /// master — the Professional group, and a preset of the operator's own
+    /// that keeps a master's codec. A reference or a web file made from the
+    /// proxy is a smaller picture; a master made from it is not a master.
+    nonisolated static func refusesProxy(_ preset: ExportPreset) -> Bool {
+        switch preset.platform {
+        case .professional: return true
+        case .custom:
+            // A copy keeps what its original was. A reference file carries a
+            // watermark or a timecode window; a master carries neither, in a
+            // ProRes or DNx codec.
+            switch preset.video.codec {
+            case .h264, .h265: return false
+            default: return !(preset.watermark || preset.bitc)
+            }
+        default: return false
+        }
     }
 
     /// The selected preset's codec takes a manual bitrate (H.264/HEVC).
@@ -223,7 +341,17 @@ public final class VideoExportModel: ObservableObject {
     /// the user starts the queue explicitly.
     public func enqueue(input: VideoExportInput, outputURL: URL, startImmediately: Bool = true) {
         if !startImmediately { queuePaused = true }
-        addJob(input: input, outputURL: outputURL)
+        // The job's sound is decided from how wide the DCP's sound is. On a
+        // slow volume that may not be read yet when Export… is pressed, and
+        // a master queued then went out in stereo without a word.
+        guard let composition = input.composition(withUUID: selectedCompositionUUID),
+              soundChannels[Self.soundKey(composition)] == nil else {
+            return addJob(input: input, outputURL: outputURL)
+        }
+        Task {
+            await refreshSound(for: composition)
+            addJob(input: input, outputURL: outputURL)
+        }
     }
 
     /// A job as it is queued, with what its run needs to know about the DCP.
@@ -355,6 +483,10 @@ public final class VideoExportModel: ObservableObject {
                 vertical: watermarkVertical,
                 horizontal: watermarkHorizontal)
         }
+        // The DCP's 5.1 or the fold-down, and where the picture comes from:
+        // both are in the file, so both are in the job and in its row.
+        job.dcpSound = jobSound(for: input, preset: effective)
+        job.rendersFromProxy = dcpComposition != nil && !useDirectDCP
 
         return PreparedJob(job: job, composition: dcpComposition,
                            useDirectDCP: useDirectDCP, proxyToBuild: proxyToBuild)
@@ -407,12 +539,83 @@ public final class VideoExportModel: ObservableObject {
         let extractor = DCPMediaExtractor()
         extractor.contentKeys = contentKeys
         do {
-            _ = try await Task.detached(priority: .userInitiated) {
+            _ = try await Self.cancellable(extractor) {
                 try extractor.extractAudio(composition: composition)
-            }.value
+            }
         } catch DCPMediaExtractor.ExtractError.noSoundTrack
                     where composition.reels.allSatisfy({ $0.picture?.filePath != nil }) {
             // Nothing to extract: the export has no sound track.
+        }
+    }
+
+    /// The six channels of the composition's 5.1 as one WAV, L R C LFE Ls
+    /// Rs, extracted now unless the cache holds it. 24 bits, the DCP's own:
+    /// the 16-bit file the player is fed from would cost a master the eight
+    /// low bits of every sample, inside a track that says 24.
+    nonisolated static func ensureSurroundAudio(for composition: DCPComposition,
+                                                contentKeys: [UUID: Data]) async throws -> URL {
+        let channels = DCPExportSound.surround51.channelCount
+        if let cached = DCPMediaExtractor.cachedDiscreteAudioURL(for: composition, channelLimit: channels,
+                                                                 bitsPerSample: 24) {
+            return cached
+        }
+        let extractor = DCPMediaExtractor()
+        extractor.contentKeys = contentKeys
+        return try await Self.cancellable(extractor) {
+            try extractor.extractDiscreteAudio(composition: composition, channelLimit: channels,
+                                               bitsPerSample: 24)
+        }
+    }
+
+    /// Runs an extraction off the caller's thread and stops it when the job
+    /// is cancelled. A detached task does not hear of its caller's
+    /// cancellation: Cancel did nothing until the whole sound of a feature
+    /// had been read, and the queue stood behind it.
+    nonisolated private static func cancellable<T: Sendable>(
+        _ extractor: DCPMediaExtractor,
+        _ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated, operation: work).value
+        } onCancel: {
+            extractor.cancel()
+        }
+    }
+
+    /// The direct decode strings together the pictures it finds. With a
+    /// reel's picture missing — a Version File without its Original Version
+    /// — it would write a shorter film under the sound of the whole one and
+    /// call it done: refused here, in the extractor's own words for a
+    /// picture that is not on disk.
+    nonisolated static func requireEveryPicture(of composition: DCPComposition) throws {
+        guard composition.reels.allSatisfy({ $0.picture?.filePath != nil }) else {
+            throw DCPMediaExtractor.ExtractError.noAsset("picture")
+        }
+    }
+
+    /// What a master's row says when the DCP's own frames cannot be had.
+    struct MasterNeedsFullSize: LocalizedError {
+        let reason: String
+        init(because error: Error) { reason = error.localizedDescription }
+        var errorDescription: String? {
+            String(localized: "Not exported: this DCP could not be decoded at its own size, and a master is not made from the 720p viewing proxy. \(reason)")
+        }
+    }
+
+    /// Why the DCP's own frames are not to be had, when that is known before
+    /// the job runs: this Mac has no direct decode, or the decoder is not
+    /// there, or no picture of the composition is on disk.
+    nonisolated static func directDecodeObstacle() -> Error {
+        #if arch(arm64)
+        if !GrokDecoder().isAvailable { return GrokDecoder.DecodeError.grokMissing }
+        return DCPMediaExtractor.ExtractError.noAsset("picture")
+        #else
+        return NeedsAppleSilicon()
+        #endif
+    }
+
+    struct NeedsAppleSilicon: LocalizedError {
+        var errorDescription: String? {
+            String(localized: "Decoding a DCP at its own size needs a Mac with Apple silicon.")
         }
     }
 
@@ -423,6 +626,17 @@ public final class VideoExportModel: ObservableObject {
         let proxyToBuild = prepared.proxyToBuild
         let composition = prepared.composition
 
+        // What the row says if the picture ends up coming from the proxy
+        // after all: written now, shown by the run when it falls back.
+        var fallen = job
+        fallen.rendersFromProxy = true
+        fallen.dcpSound = .stereoMix
+        let fallenDetail = Self.jobDetail(for: fallen)
+        let jobID = job.id
+        let saysItFellBack: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in self?.setDetail(jobID, fallenDetail) }
+        }
+
         // One preset from here on, the job's: the engine renders from it, so
         // the sidecar and the queue row are read from it too.
         let sidecarFormat: FormatID?
@@ -430,6 +644,13 @@ public final class VideoExportModel: ObservableObject {
         let platform = job.preset.platform
         let run: @Sendable (@escaping @Sendable (ExportProgress) -> Void) async throws -> [URL] = { [job] progress in
             var job = job
+
+            // A master is not made from the 720p viewing proxy, whatever the
+            // reason the DCP's own frames are not to be had — known from the
+            // start, as here, or found out below.
+            if composition != nil, !useDirectDCP, Self.refusesProxy(job.preset) {
+                throw MasterNeedsFullSize(because: Self.directDecodeObstacle())
+            }
 
             // Direct decode (arm64 + Grok): build the adapter and set the job's
             // DCP source. The audio WAV is needed for the sink; if it hasn't
@@ -440,15 +661,22 @@ public final class VideoExportModel: ObservableObject {
                 progress(ExportProgress(phase: .preparing, fraction: 0, fps: 0,
                                         framesWritten: 0, totalFrames: 0, label: prepLabel))
                 do {
+                    try Self.requireEveryPicture(of: comp)
                     let contentKeys = await Self.resolveContentKeys(for: comp)
-                    // Ensure the audio WAV is available for the encoder — or
-                    // that there is none to have.
-                    try await Self.ensureDirectDecodeAudio(for: comp, contentKeys: contentKeys)
+                    // The sound the file will carry: the DCP's six channels,
+                    // or the fold-down — or none, when there is none to have.
+                    var surround: URL?
+                    if job.dcpSound == .surround51 {
+                        surround = try await Self.ensureSurroundAudio(for: comp, contentKeys: contentKeys)
+                    } else {
+                        try await Self.ensureDirectDecodeAudio(for: comp, contentKeys: contentKeys)
+                    }
                     // The preset picks the display space the DCP is decoded
                     // into; unset keeps the historical Rec.709.
                     let adapter = try await DCPExportSourceAdapter(
                         composition: comp, contentKeys: contentKeys,
-                        colorSpace: job.preset.colorSpace ?? .rec709)
+                        colorSpace: job.preset.colorSpace ?? .rec709,
+                        audio: surround)
                     job.dcpSource = adapter
                     // Point sourceURL at the WAV so FFmpegPipeSink reads audio
                     // from it (the native path opens its own reader).
@@ -456,8 +684,21 @@ public final class VideoExportModel: ObservableObject {
                         job.sourceURL = wav
                     }
                 } catch {
-                    // Fall back to the proxy path if direct decode setup fails.
+                    // The DCP's own frames cannot be had. This used to fall
+                    // back to the 720p viewing proxy without a word, for every
+                    // preset: a master came out 720 lines high under a row
+                    // that said nothing of it.
+                    if Task.isCancelled { throw CancellationError() }
                     job.dcpSource = nil
+                    // A master is not made from the proxy: it says why and stops.
+                    if Self.refusesProxy(job.preset) {
+                        throw MasterNeedsFullSize(because: error)
+                    }
+                    // Anything else is: a smaller picture with two channels,
+                    // and a row that says so.
+                    job.dcpSound = .stereoMix
+                    job.rendersFromProxy = true
+                    saysItFellBack()
                     if let proxyToBuild {
                         let proxyLabel = String(localized: "Building DCP viewing proxy")
                         progress(ExportProgress(phase: .preparing, fraction: 0, fps: 0,
@@ -682,8 +923,10 @@ public final class VideoExportModel: ObservableObject {
         case .sidecar(let f): parts.append(String(localized: "sidecar \(f.rawValue.uppercased())"))
         default: break
         }
+        if job.dcpSound == .surround51 { parts.append("5.1") }
         if job.bitc != nil { parts.append("BITC") }
         if job.watermark != nil { parts.append(String(localized: "watermark")) }
+        if job.rendersFromProxy { parts.append(String(localized: "from the 720p viewing proxy")) }
         return parts.joined(separator: " · ")
     }
 
@@ -746,6 +989,7 @@ public final class VideoExportModel: ObservableObject {
         let work = next.run
         let onFinish = next.onFinish
         let fallbackURL = next.outputURL
+        Self.rendering[jobID] = next.outputURL.lastPathComponent
         runner = Task { [weak self] in
             // Without this, App Nap drops the whole app — and every encoder
             // it spawns — to the background band on the efficiency cores as
@@ -775,6 +1019,9 @@ public final class VideoExportModel: ObservableObject {
                 }
             }
             await MainActor.run { [weak self] in
+                // Without `self`: the render ends whether or not its window
+                // is still there to hear of it.
+                Self.rendering[jobID] = nil
                 self?.runner = nil
                 self?.runningJobID = nil
                 self?.pumpQueue()
@@ -785,5 +1032,10 @@ public final class VideoExportModel: ObservableObject {
     private func setState(_ id: UUID, _ state: QueuedJob.State) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[idx].state = state
+    }
+
+    private func setDetail(_ id: UUID, _ detail: String) {
+        guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        jobs[idx].detail = detail
     }
 }

@@ -54,11 +54,34 @@ public struct VideoExportJob: Identifiable {
     /// audio-driven mux passes keep working. nil on Intel (proxy path).
     public var dcpSource: DCPExportSource?
 
+    /// The sound a DCP export carries. The engine follows the WAV it is
+    /// handed — two channels or six — and this is what the queue row says.
+    public var dcpSound: DCPExportSound = .stereoMix
+    /// True when the picture comes from the 720p viewing proxy and not from
+    /// the DCP's own frames: said in the queue row, because the file is then
+    /// 720 lines high whatever the preset is called.
+    public var rendersFromProxy = false
+
     public init(sourceURL: URL, outputURL: URL, preset: ExportPreset) {
         self.sourceURL = sourceURL
         self.outputURL = outputURL
         self.preset = preset
     }
+}
+
+/// The sound of a file exported from a DCP.
+///
+/// A DCP's sound is a 5.1 (or wider) and the export used to carry only the
+/// two-channel fold-down made for listening at a desk — a ProRes "master" of
+/// a 5.1 feature came out in stereo, and nothing on screen said so.
+public enum DCPExportSound: String, Sendable, CaseIterable, Codable {
+    /// The fold-down to two channels: centre and surrounds at −3 dB, no LFE.
+    case stereoMix
+    /// The DCP's six channels, each as it is: L, R, C, LFE, Ls, Rs.
+    case surround51
+
+    /// Channels in the file.
+    public var channelCount: Int { self == .surround51 ? 6 : 2 }
 }
 
 /// Burnt-in timecode window options. The frame counter follows the SOURCE
@@ -146,9 +169,15 @@ public enum VideoExportError: LocalizedError {
     case codecUnsupported(String)
     case writerFailed(String)
     case cancelled
+    /// The sound taken from a DCP for the export could not be read; the
+    /// system's own words, when it gave any.
+    case soundUnreadable(String?)
 
     public var errorDescription: String? {
         switch self {
+        case .soundUnreadable(let detail):
+            let sentence = String(localized: "The sound taken from the DCP could not be read: nothing was exported.")
+            return detail.map { "\(sentence) \($0)" } ?? sentence
         case .sourceUnreadable(let m):
             return String(localized: "The source video could not be read. \(m)")
         case .noVideoTrack:

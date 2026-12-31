@@ -1217,5 +1217,94 @@ T.update({
     "Move one of them, or retime them so they are not on screen together. Text over text can be deliberate, a forced translation over dialogue for instance: check it on the picture.": {'fr': "Déplacez l'un des deux, ou modifiez leur timing pour qu'ils ne soient pas à l'image en même temps. Un texte sur un autre peut être voulu, un sous-titre forcé sur un dialogue par exemple : vérifiez-le à l'image.", 'de': 'Verschieben Sie einen der beiden oder ändern Sie das Timing, damit sie nicht gleichzeitig im Bild sind. Text über Text kann gewollt sein, etwa eine erzwungene Übersetzung über einem Dialog: Prüfen Sie es im Bild.', 'nl': 'Verplaats een van beide, of pas de timing aan zodat ze niet tegelijk in beeld zijn. Tekst over tekst kan bewust zijn, bijvoorbeeld een gedwongen vertaling over dialoog: controleer het in beeld.', 'es': 'Mueva uno de los dos o cambie su tiempo para que no estén en pantalla a la vez. Un texto sobre otro puede ser intencionado, por ejemplo una traducción forzada sobre un diálogo: compruébelo en la imagen.', 'pt': 'Mova uma delas, ou altere o tempo para que não estejam no ecrã ao mesmo tempo. Texto sobre texto pode ser intencional, por exemplo uma tradução forçada sobre um diálogo: verifique-o na imagem.', 'it': 'Spostane uno, o cambia il timing perché non siano sullo schermo insieme. Un testo sopra un altro può essere voluto, per esempio una traduzione forzata sopra un dialogo: verificalo sull’immagine.'},
 })
 
+# Export Video, 2026-12-31: the sound of a DCP export is a choice (its 5.1 or
+# the stereo fold-down), a master is refused instead of being made from the
+# 720p viewing proxy and any other file says in its row that it was, Quit
+# asks about a render in progress.
+T.update({
+    "Sound": {'fr': "Son", 'de': "Ton", 'nl': "Geluid", 'es': "Sonido", 'pt': "Som", 'it': "Suono"},
+    "Channels": {'fr': "Canaux", 'de': "Kanäle", 'nl': "Kanalen", 'es': "Canales", 'pt': "Canais", 'it': "Canali"},
+    "Stereo mix": {'fr': "Mixage stéréo", 'de': "Stereomix", 'nl': "Stereomix", 'es': "Mezcla estéreo", 'pt': "Mistura estéreo", 'it': "Mix stereo"},
+    "The DCP's six channels, each as it is, in one 5.1 track.": {
+        'fr': "Les six canaux du DCP, chacun tel quel, dans une seule piste 5.1.",
+        'de': "Die sechs Kanäle des DCP, jeder unverändert, in einer 5.1-Spur.",
+        'nl': "De zes kanalen van de DCP, elk ongewijzigd, in één 5.1-spoor.",
+        'es': "Los seis canales del DCP, cada uno tal cual, en una sola pista 5.1.",
+        'pt': "Os seis canais do DCP, cada um tal como está, numa única pista 5.1.",
+        'it': "I sei canali del DCP, ciascuno così com'è, in un'unica traccia 5.1."},
+    "The DCP's 5.1 folded down to two channels: centre and surrounds at −3 dB, no LFE.": {
+        'fr': "Le 5.1 du DCP réduit à deux canaux : centre et surrounds à −3 dB, sans LFE.",
+        'de': "Das 5.1 des DCP auf zwei Kanäle heruntergemischt: Center und Surrounds mit −3 dB, ohne LFE.",
+        'nl': "De 5.1 van de DCP teruggebracht tot twee kanalen: center en surrounds op −3 dB, zonder LFE.",
+        'es': "El 5.1 del DCP reducido a dos canales: central y surrounds a −3 dB, sin LFE.",
+        'pt': "O 5.1 do DCP reduzido a dois canais: central e surrounds a −3 dB, sem LFE.",
+        'it': "Il 5.1 del DCP ridotto a due canali: centrale e surround a −3 dB, senza LFE."},
+    "from the 720p viewing proxy": {
+        'fr': "depuis le proxy de visionnage 720p",
+        'de': "aus dem 720p-Ansichtsproxy",
+        'nl': "uit de 720p-kijkproxy",
+        'es': "desde el proxy de visionado 720p",
+        'pt': "a partir do proxy de visionamento 720p",
+        'it': "dal proxy di visione 720p"},
+    "Not exported: this DCP could not be decoded at its own size, and a master is not made from the 720p viewing proxy. %@": {
+        'fr': "Non exporté : ce DCP n'a pas pu être décodé à sa taille d'origine, et un master ne se fait pas à partir du proxy de visionnage 720p. %@",
+        'de': "Nicht exportiert: Dieses DCP konnte nicht in seiner eigenen Größe dekodiert werden, und ein Master wird nicht aus dem 720p-Ansichtsproxy erstellt. %@",
+        'nl': "Niet geëxporteerd: deze DCP kon niet op zijn eigen formaat worden gedecodeerd, en een master wordt niet uit de 720p-kijkproxy gemaakt. %@",
+        'es': "No exportado: este DCP no se pudo decodificar a su propio tamaño, y un máster no se hace a partir del proxy de visionado 720p. %@",
+        'pt': "Não exportado: este DCP não pôde ser descodificado no seu próprio tamanho, e um master não se faz a partir do proxy de visionamento 720p. %@",
+        'it': "Non esportato: questo DCP non ha potuto essere decodificato alla sua dimensione, e un master non si fa dal proxy di visione 720p. %@"},
+    "Decoding a DCP at its own size needs a Mac with Apple silicon.": {
+        'fr': "Décoder un DCP à sa taille d'origine demande un Mac avec puce Apple.",
+        'de': "Um ein DCP in seiner eigenen Größe zu dekodieren, ist ein Mac mit Apple Chip erforderlich.",
+        'nl': "Voor het decoderen van een DCP op zijn eigen formaat is een Mac met Apple-chip nodig.",
+        'es': "Decodificar un DCP a su propio tamaño requiere un Mac con chip de Apple.",
+        'pt': "Descodificar um DCP no seu próprio tamanho requer um Mac com chip Apple.",
+        'it': "Decodificare un DCP alla sua dimensione richiede un Mac con chip Apple."},
+    "The sound taken from the DCP could not be read: nothing was exported.": {
+        'fr': "Le son extrait du DCP n'a pas pu être lu : rien n'a été exporté.",
+        'de': "Der dem DCP entnommene Ton konnte nicht gelesen werden: Es wurde nichts exportiert.",
+        'nl': "Het geluid uit het DCP kon niet worden gelezen: er is niets geëxporteerd.",
+        'es': "El sonido extraído del DCP no se pudo leer: no se exportó nada.",
+        'pt': "O som extraído do DCP não pôde ser lido: nada foi exportado.",
+        'it': "Il suono estratto dal DCP non ha potuto essere letto: non è stato esportato nulla."},
+    "An export is still running. Quit anyway?": {
+        'fr': "Un export est encore en cours. Quitter quand même ?",
+        'de': "Ein Export läuft noch. Trotzdem beenden?",
+        'nl': "Er loopt nog een export. Toch stoppen?",
+        'es': "Aún hay una exportación en curso. ¿Salir de todos modos?",
+        'pt': "Ainda há uma exportação em curso. Sair mesmo assim?",
+        'it': "Un’esportazione è ancora in corso. Uscire comunque?"},
+    "Exports are still waiting. Quit anyway?": {
+        'fr': "Des exports sont encore en attente. Quitter quand même ?",
+        'de': "Es warten noch Exporte. Trotzdem beenden?",
+        'nl': "Er wachten nog exports. Toch stoppen?",
+        'es': "Aún hay exportaciones en espera. ¿Salir de todos modos?",
+        'pt': "Ainda há exportações em espera. Sair mesmo assim?",
+        'it': "Ci sono ancora esportazioni in attesa. Uscire comunque?"},
+    "Exports waiting in the queue: %@. If you quit, they are not written.": {
+        'fr': "Exports en attente dans la file : %@. Si vous quittez, ils ne sont pas écrits.",
+        'de': "Wartende Exporte in der Warteschlange: %@. Beim Beenden werden sie nicht geschrieben.",
+        'nl': "Exports in de wachtrij: %@. Als je stopt, worden ze niet geschreven.",
+        'es': "Exportaciones en espera en la cola: %@. Si sales, no se escriben.",
+        'pt': "Exportações em espera na fila: %@. Se sair, não são escritas.",
+        'it': "Esportazioni in attesa nella coda: %@. Se esci, non vengono scritte."},
+    "“%@” is not finished. If you quit, it stops and has to be exported again from the start.": {
+        'fr': "« %@ » n’est pas terminé. Si vous quittez, l’export s’arrête et doit être refait depuis le début.",
+        'de': "„%@“ ist nicht fertig. Beim Beenden wird der Export abgebrochen und muss von Anfang an neu gestartet werden.",
+        'nl': "“%@” is niet klaar. Als je stopt, wordt de export afgebroken en moet die vanaf het begin opnieuw.",
+        'es': "«%@» no ha terminado. Si sales, la exportación se detiene y hay que repetirla desde el principio.",
+        'pt': "“%@” não terminou. Se sair, a exportação é interrompida e tem de ser repetida desde o início.",
+        'it': "«%@» non è terminato. Se esci, l’esportazione si interrompe e va rifatta dall’inizio."},
+    "Exports waiting behind it: %@.": {
+        'fr': "Exports en attente derrière : %@.",
+        'de': "Dahinter wartende Exporte: %@.",
+        'nl': "Exports die erachter wachten: %@.",
+        'es': "Exportaciones en espera detrás: %@.",
+        'pt': "Exportações em espera a seguir: %@.",
+        'it': "Esportazioni in attesa dopo questa: %@."},
+    "Keep Exporting": {'fr': "Continuer l’export", 'de': "Weiter exportieren", 'nl': "Doorgaan met exporteren", 'es': "Seguir exportando", 'pt': "Continuar a exportar", 'it': "Continua a esportare"},
+    "Quit": {'fr': "Quitter", 'de': "Beenden", 'nl': "Stop", 'es': "Salir", 'pt': "Sair", 'it': "Esci"},
+})
+
 if __name__ == "__main__":
     build()

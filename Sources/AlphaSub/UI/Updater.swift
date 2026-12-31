@@ -139,6 +139,31 @@ private final class ProgressDownloader: NSObject, URLSessionDownloadDelegate {
 
 // MARK: - Update manager
 
+/// The last steps of an update, in their order: the app is asked what it
+/// asks on Quit; on a yes the helper that swaps the bundle is started; the
+/// app is told it is about to end, so that what it does when it quits is
+/// done on this road too; and the process ends.
+///
+/// The order is the point. The helper waits for this process to end and
+/// then replaces the app: started before the question, a "no" would leave
+/// it waiting to swap the app at the next quit, whenever that is. And the
+/// app is told only once nothing can fail any more — a helper that cannot
+/// be started leaves an app that goes on running, with its exports.
+enum UpdateQuitGate {
+    /// False when the app answered no: nothing was started and nothing ends.
+    @MainActor
+    static func run(mayQuit: (@MainActor () -> Bool)?,
+                    startHelper: () throws -> Void,
+                    willQuit: (@MainActor () -> Void)?,
+                    end: () -> Void) throws -> Bool {
+        guard mayQuit?() ?? true else { return false }
+        try startHelper()
+        willQuit?()
+        end()
+        return true
+    }
+}
+
 @MainActor
 public final class UpdateManager: ObservableObject {
 
@@ -262,6 +287,18 @@ public final class UpdateManager: ObservableObject {
     @Published public var showingSheet = false
     @Published public var showingBetaRevertSheet = false
 
+    /// What the app asks before it quits — an export still running, unsaved
+    /// changes. Installing an update ends the process with `exit(0)`, which
+    /// passes every question Quit would have asked: an export went with it
+    /// without a word. Asked once the update is downloaded and checked, just
+    /// before the swap; false leaves the app running, nothing installed, and
+    /// the update on offer as it was.
+    public var mayQuitToInstall: (@MainActor () -> Bool)?
+    /// Run once the answer is yes and the swap is under way, just before the
+    /// process ends: what the app does when it quits.
+    /// `applicationWillTerminate` is not called on this road.
+    public var willQuitToInstall: (@MainActor () -> Void)?
+
     private var didAutoCheck = false
 
     /// Whether the build now on offer came from a deliberate channel switch.
@@ -372,8 +409,22 @@ public final class UpdateManager: ObservableObject {
                 try verifySignature(of: appURL, bundleIdentifier: bundleID, team: team)
                 try verifyVersion(of: appURL, offered: info.version, running: running,
                                   acrossChannels: acrossChannels)
-                try relaunch(replacingWith: appURL)
-                // relaunch() terminates the app; nothing past here runs.
+                let ending = try UpdateQuitGate.run(
+                    mayQuit: mayQuitToInstall,
+                    startHelper: { try self.startInstallHelper(replacingWith: appURL) },
+                    willQuit: willQuitToInstall,
+                    // exit(0) and not NSApp.terminate(): terminate() goes
+                    // through the normal shutdown path and can get stuck on
+                    // a sheet. The questions it would ask were asked above.
+                    end: { exit(0) })
+                // The app was kept open: the update is still on offer, to
+                // be installed when the operator is ready to quit. Nothing
+                // of this download is kept; the next Install fetches it again.
+                if !ending {
+                    try? FileManager.default.removeItem(at: appURL.deletingLastPathComponent())
+                    try? FileManager.default.removeItem(at: zipURL)
+                    phase = .available(info)
+                }
             } catch {
                 phase = .failed(String(localized: "Update failed: \(error.localizedDescription)"))
             }
@@ -491,7 +542,7 @@ public final class UpdateManager: ObservableObject {
     /// Locate the replacement bundle inside an unpacked update, and prove it is
     /// actually *this* application before it can be swapped in.
     ///
-    /// Matching on file name alone is not sufficient. `relaunch(replacingWith:)`
+    /// Matching on file name alone is not sufficient. `startInstallHelper(replacingWith:)`
     /// copies whatever this returns over `Bundle.main.bundleURL`, so any archive
     /// that merely happens to contain a bundle with the expected name would be
     /// installed over the running app unchecked. Every candidate is therefore
@@ -557,7 +608,7 @@ public final class UpdateManager: ObservableObject {
     /// copies the new app into the original path, then launches it. This
     /// avoids file-lock races where rm -rf on the running app fails silently.
     /// The old ".old" bundle is cleaned up after the new app starts.
-    private func relaunch(replacingWith newApp: URL) throws {
+    private func startInstallHelper(replacingWith newApp: URL) throws {
         // The script text is constant and every path is an argument (L7):
         // it used to splice the paths into double-quoted shell, and log to
         // /tmp/alphasub-update-<pid>.log, a name any account could plant a
@@ -567,7 +618,7 @@ public final class UpdateManager: ObservableObject {
             in: FileManager.default.temporaryDirectory)
 
         // Launch the script in a background subshell so it is NOT a child
-        // of this process. When we call exit(0) below, the subshell survives
+        // of this process. When the process ends, the subshell survives
         // because it was backgrounded inside bash -c.
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -576,14 +627,9 @@ public final class UpdateManager: ObservableObject {
             installed: Bundle.main.bundleURL, replacement: newApp, log: logURL)
         try launcher.run()
 
-        // Give the helper a moment to enter its wait loop.
+        // Give the helper a moment to enter its wait loop. The caller ends
+        // the process next (`UpdateQuitGate.run`).
         Thread.sleep(forTimeInterval: 0.5)
-
-        // Use exit(0) instead of NSApp.terminate() — terminate() goes
-        // through the normal shutdown path and can get stuck (e.g. the
-        // app prompts to save, a sheet stays open, etc.). exit() is
-        // instant and lets the helper script proceed immediately.
-        exit(0)
     }
 
     // MARK: Version compare

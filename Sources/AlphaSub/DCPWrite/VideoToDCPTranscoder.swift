@@ -382,7 +382,12 @@ public struct VideoToDCPTranscoder: Sendable {
             defer { slots.signal() }
             if state.isCancelled || state.failure != nil { return }
             do {
-                try encoder.encode(planar: planar, profile: profile, to: output)
+                try encoder.encode(planar: planar, profile: profile, to: output,
+                                   stopWhen: { state.isCancelled })
+            } catch is CancellationError {
+                // Cancelled between two tries of this frame: no failure to
+                // report, the run ends as cancelled.
+                return
             } catch {
                 state.fail(error)
                 return
