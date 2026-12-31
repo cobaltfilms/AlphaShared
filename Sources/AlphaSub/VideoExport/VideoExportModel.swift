@@ -226,8 +226,21 @@ public final class VideoExportModel: ObservableObject {
         addJob(input: input, outputURL: outputURL)
     }
 
-    private func addJob(input: VideoExportInput, outputURL: URL) {
-        guard let preset = selectedPreset else { return }
+    /// A job as it is queued, with what its run needs to know about the DCP.
+    struct PreparedJob {
+        var job: VideoExportJob
+        /// The CPL being exported; nil for a video file.
+        var composition: DCPComposition?
+        var useDirectDCP: Bool
+        var proxyToBuild: DCPComposition?
+    }
+
+    /// Builds the job from the panel's state; nil when there is nothing to
+    /// export. Internal rather than private: what is decided here — above all
+    /// the subtitle mode the job is rendered with — is what the file will
+    /// hold, and a test has to be able to read it.
+    func prepareJob(input: VideoExportInput, outputURL: URL) -> PreparedJob? {
+        guard let preset = selectedPreset else { return nil }
         // DCP timelines: videoURL is the extracted audio WAV (the real-time
         // Grok picture never lives in a playable file). Two export paths:
         //
@@ -260,10 +273,20 @@ public final class VideoExportModel: ObservableObject {
         // only really missing when no DCP path will produce one.
         let dcpSuppliesSource = useDirectDCP || proxyToBuild != nil
         guard let sourceURL = cachedProxy ?? wavURL
-                ?? (dcpSuppliesSource ? Self.pendingDCPSource : nil) else { return }
+                ?? (dcpSuppliesSource ? Self.pendingDCPSource : nil) else { return nil }
+
+        // Composition-driven subtitles: the reel editor's per-reel assignments
+        // drive the export, burned in, and the panel's Mode and Track pickers
+        // are hidden. Decided HERE, before the job is built: the job carries
+        // its preset and the engine renders from the job's. It used to be set
+        // on the local copy after the job had been made, so only the queue row
+        // heard of it — "burn-in" over a file with no subtitle in it, for
+        // every preset whose own default is none or a sidecar.
+        let reelSubtitles = Self.hasReelAssignedSubtitles(dcpComposition)
+        let mode = Self.jobSubtitleMode(panelMode: subtitleMode, reelSubtitles: reelSubtitles)
 
         var effective = preset
-        effective.subtitleDefault = subtitleMode
+        effective.subtitleDefault = mode
         if preset.container == .mkv {
             effective.copyVideo = copyVideo
             if !copyVideo {
@@ -282,27 +305,25 @@ public final class VideoExportModel: ObservableObject {
         var job = VideoExportJob(sourceURL: sourceURL, outputURL: outputURL, preset: effective)
         let tracks = input.tracks
 
-        // Composition-driven subtitles: the reel editor's per-reel assignments
-        // drive the export. Merge every reel's authored track into one
-        // composition-timeline track and force burn-in (the reel editor is
-        // the source of truth; the panel's track picker is hidden).
-        if let comp = dcpComposition, comp.reels.contains(where: { $0.subtitle?.isAuthored == true }) {
-            effective.subtitleDefault = .burnIn
+        // Reel-assigned subtitles: merge every reel's authored track into one
+        // composition-timeline track (the reel editor is the source of truth).
+        // The branches below read `mode`, the one the job is rendered with.
+        if reelSubtitles, let comp = dcpComposition {
             job.burnInTrack = Self.mergedReelBurnInTrack(composition: comp, tracks: tracks)
-        } else if case .burnIn = subtitleMode, tracks.indices.contains(burnInTrackIndex) {
+        } else if case .burnIn = mode, tracks.indices.contains(burnInTrackIndex) {
             job.burnInTrack = tracks[burnInTrackIndex]
         }
-        if case .sidecar = subtitleMode {
+        if case .sidecar = mode {
             let indices = sidecarTrackIndices.isEmpty ? [burnInTrackIndex] : Array(sidecarTrackIndices)
             job.sidecarTracks = indices.sorted().compactMap { tracks.indices.contains($0) ? tracks[$0] : nil }
         }
-        if case .soft(.cea608) = subtitleMode, tracks.indices.contains(burnInTrackIndex) {
+        if case .soft(.cea608) = mode, tracks.indices.contains(burnInTrackIndex) {
             job.captionTrack = tracks[burnInTrackIndex]
         }
-        if case .soft(let kind) = subtitleMode, kind != .cea608 {
+        if case .soft(let kind) = mode, kind != .cea608 {
             // MKV embeds every non-empty track by default (archival); other
             // containers carry the selected track.
-            if effective.container == .mkv && sidecarTrackIndices.isEmpty {
+            if job.preset.container == .mkv && sidecarTrackIndices.isEmpty {
                 job.softSubTracks = tracks.filter { !$0.subtitles.isEmpty }
             } else {
                 let indices = sidecarTrackIndices.isEmpty ? [burnInTrackIndex] : Array(sidecarTrackIndices)
@@ -335,10 +356,78 @@ public final class VideoExportModel: ObservableObject {
                 horizontal: watermarkHorizontal)
         }
 
+        return PreparedJob(job: job, composition: dcpComposition,
+                           useDirectDCP: useDirectDCP, proxyToBuild: proxyToBuild)
+    }
+
+    /// True when a reel of `composition` carries a subtitle placed in the reel
+    /// editor: those assignments then decide the export's subtitles and the
+    /// panel offers no mode. The window asks this too, of the same CPL the
+    /// job is made from — it used to look at the package's first CPL, and so
+    /// could show a Mode picker for a job that was not going to follow it.
+    public static func hasReelAssignedSubtitles(_ composition: DCPComposition?) -> Bool {
+        composition?.reels.contains { $0.subtitle?.isAuthored == true } ?? false
+    }
+
+    /// The subtitle mode a job is rendered with.
+    ///
+    /// Without reel-assigned subtitles it is the panel's. With them the panel
+    /// shows no picker, so `panelMode` is only the preset's own default, and
+    /// the reels' assignments are burned in — except for a preset that embeds
+    /// a subtitle track (mov_text, CEA-608, the MKV archive): that one goes on
+    /// embedding, as it always did. Burning in over it would change what such
+    /// a file is, and the MKV archive copies its video and cannot draw at all.
+    static func jobSubtitleMode(panelMode: SubtitleMode, reelSubtitles: Bool) -> SubtitleMode {
+        guard reelSubtitles else { return panelMode }
+        if case .soft = panelMode { return panelMode }
+        return .burnIn
+    }
+
+    /// The monitoring WAV a direct-decode export takes its sound from,
+    /// extracted now if the open flow has not done it yet.
+    ///
+    /// A composition that declares no sound track has nothing to extract,
+    /// and that is no failure of the direct decode. The extractor's refusal
+    /// used to be caught with every real error, and the job fell back to the
+    /// 720p viewing proxy without a word: a ProRes master of a 2K picture
+    /// came out 1365×720 under a panel that said "No proxy". Such a
+    /// composition is exported silent, at the picture's own size.
+    ///
+    /// Only that case. A sound track that is declared and not in the package
+    /// (a Version File without its Original Version) is still a refusal, as
+    /// it was: its sound exists and this export would not have it. And only
+    /// when every reel's picture is on disk — the decode strings together
+    /// the pictures it finds, so with one missing it would write a shorter
+    /// film and call it done.
+    ///
+    /// Internal rather than private so a test can hold it to that.
+    nonisolated static func ensureDirectDecodeAudio(for composition: DCPComposition,
+                                                    contentKeys: [UUID: Data]) async throws {
+        guard DCPMediaExtractor.cachedAudioURL(for: composition) == nil else { return }
+        let extractor = DCPMediaExtractor()
+        extractor.contentKeys = contentKeys
+        do {
+            _ = try await Task.detached(priority: .userInitiated) {
+                try extractor.extractAudio(composition: composition)
+            }.value
+        } catch DCPMediaExtractor.ExtractError.noSoundTrack
+                    where composition.reels.allSatisfy({ $0.picture?.filePath != nil }) {
+            // Nothing to extract: the export has no sound track.
+        }
+    }
+
+    private func addJob(input: VideoExportInput, outputURL: URL) {
+        guard let prepared = prepareJob(input: input, outputURL: outputURL) else { return }
+        let job = prepared.job
+        let useDirectDCP = prepared.useDirectDCP
+        let proxyToBuild = prepared.proxyToBuild
+        let composition = prepared.composition
+
+        // One preset from here on, the job's: the engine renders from it, so
+        // the sidecar and the queue row are read from it too.
         let sidecarFormat: FormatID?
-        if case .sidecar(let f) = effective.subtitleDefault { sidecarFormat = f } else { sidecarFormat = nil }
-        let platform = effective.platform
-        let composition = dcpComposition
+        if case .sidecar(let f) = job.preset.subtitleDefault { sidecarFormat = f } else { sidecarFormat = nil }
+        let platform = job.preset.platform
         let run: @Sendable (@escaping @Sendable (ExportProgress) -> Void) async throws -> [URL] = { [job] progress in
             var job = job
 
@@ -352,19 +441,14 @@ public final class VideoExportModel: ObservableObject {
                                         framesWritten: 0, totalFrames: 0, label: prepLabel))
                 do {
                     let contentKeys = await Self.resolveContentKeys(for: comp)
-                    // Ensure the audio WAV is available for the encoder.
-                    if DCPMediaExtractor.cachedAudioURL(for: comp) == nil {
-                        let extractor = DCPMediaExtractor()
-                        extractor.contentKeys = contentKeys
-                        _ = try await Task.detached(priority: .userInitiated) {
-                            try extractor.extractAudio(composition: comp)
-                        }.value
-                    }
+                    // Ensure the audio WAV is available for the encoder — or
+                    // that there is none to have.
+                    try await Self.ensureDirectDecodeAudio(for: comp, contentKeys: contentKeys)
                     // The preset picks the display space the DCP is decoded
                     // into; unset keeps the historical Rec.709.
                     let adapter = try await DCPExportSourceAdapter(
                         composition: comp, contentKeys: contentKeys,
-                        colorSpace: effective.colorSpace ?? .rec709)
+                        colorSpace: job.preset.colorSpace ?? .rec709)
                     job.dcpSource = adapter
                     // Point sourceURL at the WAV so FFmpegPipeSink reads audio
                     // from it (the native path opens its own reader).
@@ -415,8 +499,8 @@ public final class VideoExportModel: ObservableObject {
             }
             return [job.outputURL]
         }
-        jobs.append(QueuedJob(id: job.id, presetName: preset.name, outputURL: outputURL,
-                              detail: Self.jobDetail(for: effective, job: job), run: run))
+        jobs.append(QueuedJob(id: job.id, presetName: job.preset.name, outputURL: outputURL,
+                              detail: Self.jobDetail(for: job), run: run))
         if !queuePaused { pumpQueue() }
     }
 
@@ -578,7 +662,11 @@ public final class VideoExportModel: ObservableObject {
         }
     }
 
-    private static func jobDetail(for preset: ExportPreset, job: VideoExportJob) -> String {
+    /// What the queue row says of a job. It reads the job's own preset — the
+    /// one the engine renders from — so the row cannot promise what the file
+    /// will not hold.
+    static func jobDetail(for job: VideoExportJob) -> String {
+        let preset = job.preset
         var parts: [String] = []
         if preset.copyVideo {
             parts.append(String(localized: "copy video"))

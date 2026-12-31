@@ -482,9 +482,13 @@ struct ExportConfigForm: View {
         }
     }
 
+    /// Asked of the CPL the job will be made from (the one chosen in the
+    /// picker above), with the model's own test, so the panel and the job
+    /// answer for the same CPL: the Mode picker is hidden when the reels'
+    /// assignments decide, and shown when the job will follow it.
     private var compositionDrivenSubtitles: Bool {
-        guard let comp = input().dcpComposition else { return false }
-        return comp.reels.contains { $0.subtitle?.isAuthored == true }
+        VideoExportModel.hasReelAssignedSubtitles(
+            input().composition(withUUID: model.selectedCompositionUUID))
     }
 
     private func chooseDestinationAndExport(startImmediately: Bool) {
