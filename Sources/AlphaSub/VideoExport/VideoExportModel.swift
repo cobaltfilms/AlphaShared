@@ -254,6 +254,12 @@ public final class VideoExportModel: ObservableObject {
         return surroundChannels(configuration: configuration, sourceChannels: sourceChannels) != nil
     }
 
+    /// The 24-bit sound files this queue's jobs read, each held from the
+    /// moment its job is queued until the job ends, is cancelled or is
+    /// removed — and all of them given back when the queue itself goes, with
+    /// its window, for the jobs that were still waiting.
+    nonisolated let exportSounds = ExportSoundHolds()
+
     /// The sound a job is made with: the operator's choice where the 5.1 is
     /// on offer, the fold-down everywhere else.
     func jobSound(for input: VideoExportInput, preset: ExportPreset) -> DCPExportSound {
@@ -515,8 +521,12 @@ public final class VideoExportModel: ObservableObject {
         return .burnIn
     }
 
-    /// The monitoring WAV a direct-decode export takes its sound from,
-    /// extracted now if the open flow has not done it yet.
+    /// The stereo mix a direct-decode export takes its sound from, extracted
+    /// now unless the cache holds it; nil when the composition has no sound
+    /// track. 24 bits, like the 5.1: the mix used to be the 16-bit file the
+    /// player listens to, so a master's 24-bit stereo track had its low
+    /// eight bits empty. The fold-down is the player's own, summed from the
+    /// DCP's 24-bit samples.
     ///
     /// A composition that declares no sound track has nothing to extract,
     /// and that is no failure of the direct decode. The extractor's refusal
@@ -533,18 +543,36 @@ public final class VideoExportModel: ObservableObject {
     /// film and call it done.
     ///
     /// Internal rather than private so a test can hold it to that.
-    nonisolated static func ensureDirectDecodeAudio(for composition: DCPComposition,
-                                                    contentKeys: [UUID: Data]) async throws {
-        guard DCPMediaExtractor.cachedAudioURL(for: composition) == nil else { return }
+    nonisolated static func ensureStereoMixAudio(for composition: DCPComposition,
+                                                 contentKeys: [UUID: Data]) async throws -> URL? {
+        if let cached = DCPMediaExtractor.cachedAudioURL(for: composition, bitsPerSample: 24) {
+            return cached
+        }
         let extractor = DCPMediaExtractor()
         extractor.contentKeys = contentKeys
         do {
-            _ = try await Self.cancellable(extractor) {
-                try extractor.extractAudio(composition: composition)
+            return try await Self.cancellable(extractor) {
+                try extractor.extractAudio(composition: composition, bitsPerSample: 24)
             }
         } catch DCPMediaExtractor.ExtractError.noSoundTrack
                     where composition.reels.allSatisfy({ $0.picture?.filePath != nil }) {
             // Nothing to extract: the export has no sound track.
+            return nil
+        }
+    }
+
+    /// The sound file a direct-decode job of `composition` reads: the six
+    /// channels or the stereo mix, at 24 bits. Both are made for exports
+    /// alone — the player has 16-bit files of its own — so the queue removes
+    /// them when no job needs them any more (`ExportSoundLease`).
+    nonisolated static func exportSoundURL(for composition: DCPComposition,
+                                           sound: DCPExportSound) -> URL {
+        switch sound {
+        case .surround51:
+            return DCPMediaExtractor.discreteAudioCacheURL(
+                for: composition, channelLimit: DCPExportSound.surround51.channelCount, bitsPerSample: 24)
+        case .stereoMix:
+            return DCPMediaExtractor.audioCacheURL(for: composition, bitsPerSample: 24)
         }
     }
 
@@ -619,7 +647,8 @@ public final class VideoExportModel: ObservableObject {
         }
     }
 
-    private func addJob(input: VideoExportInput, outputURL: URL) {
+    /// Internal rather than private: a test queues a job without running it.
+    func addJob(input: VideoExportInput, outputURL: URL) {
         guard let prepared = prepareJob(input: input, outputURL: outputURL) else { return }
         let job = prepared.job
         let useDirectDCP = prepared.useDirectDCP
@@ -665,18 +694,19 @@ public final class VideoExportModel: ObservableObject {
                     let contentKeys = await Self.resolveContentKeys(for: comp)
                     // The sound the file will carry: the DCP's six channels,
                     // or the fold-down — or none, when there is none to have.
-                    var surround: URL?
+                    // Either way a 24-bit file of this export's own.
+                    let sound: URL?
                     if job.dcpSound == .surround51 {
-                        surround = try await Self.ensureSurroundAudio(for: comp, contentKeys: contentKeys)
+                        sound = try await Self.ensureSurroundAudio(for: comp, contentKeys: contentKeys)
                     } else {
-                        try await Self.ensureDirectDecodeAudio(for: comp, contentKeys: contentKeys)
+                        sound = try await Self.ensureStereoMixAudio(for: comp, contentKeys: contentKeys)
                     }
                     // The preset picks the display space the DCP is decoded
                     // into; unset keeps the historical Rec.709.
                     let adapter = try await DCPExportSourceAdapter(
                         composition: comp, contentKeys: contentKeys,
                         colorSpace: job.preset.colorSpace ?? .rec709,
-                        audio: surround)
+                        audio: sound)
                     job.dcpSource = adapter
                     // Point sourceURL at the WAV so FFmpegPipeSink reads audio
                     // from it (the native path opens its own reader).
@@ -739,6 +769,13 @@ public final class VideoExportModel: ObservableObject {
                                           besides: job.outputURL, platform: platform)
             }
             return [job.outputURL]
+        }
+        // The sound a direct decode will extract is this export's own, eight
+        // gigabytes for a feature's 5.1: held from now, so that a job waiting
+        // behind another of the same composition finds it still there, and
+        // removed with the last job that needs it.
+        if useDirectDCP, let composition {
+            exportSounds.take(Self.exportSoundURL(for: composition, sound: job.dcpSound), for: job.id)
         }
         jobs.append(QueuedJob(id: job.id, presetName: job.preset.name, outputURL: outputURL,
                               detail: Self.jobDetail(for: job), run: run))
@@ -953,6 +990,8 @@ public final class VideoExportModel: ObservableObject {
 
     public func removeJob(_ id: UUID) {
         if let idx = jobs.firstIndex(where: { $0.id == id }), jobs[idx].state.isWaiting {
+            // It will never run: the sound kept for it is given back.
+            exportSounds.giveBack(id)
             jobs.remove(at: idx)
         }
     }
@@ -961,8 +1000,10 @@ public final class VideoExportModel: ObservableObject {
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
             if case .waiting = jobs[idx].state {
                 jobs[idx].state = .cancelled
+                exportSounds.giveBack(id)
             }
         }
+        // A running job gives its sound back when its run ends.
         if runningJobID == id { runner?.cancel() }
     }
 
@@ -989,6 +1030,9 @@ public final class VideoExportModel: ObservableObject {
         let work = next.run
         let onFinish = next.onFinish
         let fallbackURL = next.outputURL
+        // Held by the run itself: it ends, and gives its sound back, whether
+        // or not this queue is still there.
+        let exportSounds = exportSounds
         Self.rendering[jobID] = next.outputURL.lastPathComponent
         runner = Task { [weak self] in
             // Without this, App Nap drops the whole app — and every encoder
@@ -1018,6 +1062,9 @@ public final class VideoExportModel: ObservableObject {
                     self?.setState(jobID, .failed(error.localizedDescription))
                 }
             }
+            // Done, failed or cancelled: the export's own sound file is not
+            // kept for it any longer.
+            exportSounds.giveBack(jobID)
             await MainActor.run { [weak self] in
                 // Without `self`: the render ends whether or not its window
                 // is still there to hear of it.

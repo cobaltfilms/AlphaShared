@@ -27,7 +27,8 @@ final class DirectDecodeSilentCompositionTests: XCTestCase {
 
     private func refusal(_ composition: DCPComposition) async -> DCPMediaExtractor.ExtractError? {
         do {
-            try await VideoExportModel.ensureDirectDecodeAudio(for: composition, contentKeys: [:])
+            let sound = try await VideoExportModel.ensureStereoMixAudio(for: composition, contentKeys: [:])
+            XCTAssertNil(sound, "none of these compositions has a sound to hand over")
             return nil
         } catch let e as DCPMediaExtractor.ExtractError {
             return e
@@ -45,6 +46,8 @@ final class DirectDecodeSilentCompositionTests: XCTestCase {
         XCTAssertNil(refused, "nothing to extract is not a refusal")
         XCTAssertNil(DCPMediaExtractor.cachedAudioURL(for: composition),
                      "nothing to extract, so nothing extracted")
+        XCTAssertNil(DCPMediaExtractor.cachedAudioURL(for: composition, bitsPerSample: 24),
+                     "nor at the export's own sample size")
     }
 
     /// A Version File whose sound stays with its Original Version: the sound

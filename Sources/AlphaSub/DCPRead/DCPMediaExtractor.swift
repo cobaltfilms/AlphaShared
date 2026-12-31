@@ -161,9 +161,14 @@ public final class DCPMediaExtractor {
             // them, unless it never got to: a crash leaves a feature-sized
             // file, and in the decrypted case plaintext essence. A day keeps
             // a pass running in the other app out of reach.
+            //
+            // And the 24-bit sound an export made for itself: the export
+            // removes it when it ends, unless the app was quit under it —
+            // eight gigabytes for a feature's 5.1, which nothing reads again.
             let leftovers = DiskCacheJanitor.removeLeftovers(in: folder, olderThan: 86_400, now: now) { name in
                 (name.hasPrefix("audio") && name.hasSuffix(".raw"))
                     || name.hasPrefix("decrypt-") || name.hasPrefix("proxy-partial")
+                    || Self.isExportSound(name)
             }
             result.removedEntries += leftovers.removedEntries
             result.freedBytes += leftovers.freedBytes
@@ -193,10 +198,26 @@ public final class DCPMediaExtractor {
     /// different asset to a reel — the stale WAV was handed straight back, so
     /// the picture was the new one and the sound was the old one, and saving
     /// and re-opening the project did not help since the cache outlives it.
+    ///
+    /// And the sample size, when it is not the 16 bits a room is played from:
+    /// a file made to be kept asks for the DCP's own 24, and must never be
+    /// handed the 16-bit one the player made of the same mix.
     static func audioCacheFilename(for composition: DCPComposition,
-                                   monitor: DCPAudioMonitor) -> String {
+                                   monitor: DCPAudioMonitor,
+                                   bitsPerSample: Int = 16) -> String {
         let base = (monitor.cacheFilename as NSString).deletingPathExtension
-        return "\(base)-\(assetDigest(for: composition)).wav"
+        let depth = bitsPerSample == 24 ? "24bit-" : ""
+        return "\(base)-\(depth)\(assetDigest(for: composition)).wav"
+    }
+
+    /// Where the WAV for `monitor` at this sample size is cached, whether or
+    /// not it has been extracted yet.
+    public static func audioCacheURL(for composition: DCPComposition,
+                                     monitor: DCPAudioMonitor = .default,
+                                     bitsPerSample: Int = 16) -> URL {
+        cacheDirectory(for: composition)
+            .appendingPathComponent(audioCacheFilename(for: composition, monitor: monitor,
+                                                       bitsPerSample: bitsPerSample))
     }
 
     /// Short, stable digest of everything about this composition that changes
@@ -220,9 +241,9 @@ public final class DCPMediaExtractor {
     /// The cached WAV for `monitor` and the composition's current assets, if
     /// one has already been extracted.
     public static func cachedAudioURL(for composition: DCPComposition,
-                                      monitor: DCPAudioMonitor = .default) -> URL? {
-        let url = cacheDirectory(for: composition)
-            .appendingPathComponent(audioCacheFilename(for: composition, monitor: monitor))
+                                      monitor: DCPAudioMonitor = .default,
+                                      bitsPerSample: Int = 16) -> URL? {
+        let url = audioCacheURL(for: composition, monitor: monitor, bitsPerSample: bitsPerSample)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         DiskCacheJanitor.markUsed(url)
         return url
@@ -231,7 +252,12 @@ public final class DCPMediaExtractor {
     /// Delete monitoring WAVs for this composition that no longer describe its
     /// assets. Without this every asset swap leaves a feature-length WAV behind
     /// in Application Support forever.
-    static func pruneStaleAudioCaches(for composition: DCPComposition) {
+    ///
+    /// An export's own 24-bit sound made or read within the day is left
+    /// alone: it belongs to a job, queued with the composition as it was
+    /// then, that will read it and remove it. Older than that, its job is
+    /// gone and it goes like the others.
+    static func pruneStaleAudioCaches(for composition: DCPComposition, now: Date = Date()) {
         let dir = cacheDirectory(for: composition)
         // Kept by digest rather than by an exhaustive list of monitor names:
         // the monitor is a struct with a continuous gain, so there is no finite
@@ -241,8 +267,18 @@ public final class DCPMediaExtractor {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
         for name in names where name.hasPrefix("audio") && name.hasSuffix(".wav")
             && !name.hasSuffix(current) {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+            let url = dir.appendingPathComponent(name)
+            if isExportSound(name),
+               let used = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               now.timeIntervalSince(used) <= 86_400 { continue }
+            try? FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// True for the name of a sound file made for exports alone: the 24-bit
+    /// stereo mix or the 24-bit discrete channels. The player's are 16-bit.
+    static func isExportSound(_ name: String) -> Bool {
+        name.hasPrefix("audio") && name.hasSuffix(".wav") && name.contains("-24bit-")
     }
 
     public static func cachedProxyURL(for composition: DCPComposition) -> URL? {
@@ -349,9 +385,15 @@ public final class DCPMediaExtractor {
     /// needed, so the minimal bundled ffmpeg suffices). Encrypted sound MXFs
     /// (SMPTE 429-6) are decrypted to a temporary WAV with the bundled
     /// asdcp-unwrap first — ffmpeg cannot read encrypted essence.
+    ///
+    /// `bitsPerSample` is 16, what a room is played from, or 24 for a mix
+    /// that goes into a file to be kept: the fold-down is then summed from
+    /// the DCP's 24-bit samples and written at 24, under a name of its own.
     public func extractAudio(composition: DCPComposition,
-                             monitor: DCPAudioMonitor = .default) throws -> URL {
-        guard let url = try extractAudioCore(composition: composition, monitor: monitor) else {
+                             monitor: DCPAudioMonitor = .default,
+                             bitsPerSample: Int = 16) throws -> URL {
+        guard let url = try extractAudioCore(composition: composition, monitor: monitor,
+                                             bitsPerSample: bitsPerSample) else {
             throw ExtractError.failed("audio extraction produced no file")
         }
         return url
@@ -391,13 +433,22 @@ public final class DCPMediaExtractor {
     public static func cachedDiscreteAudioURL(for composition: DCPComposition,
                                               channelLimit: Int? = nil,
                                               bitsPerSample: Int = 16) -> URL? {
-        let url = cacheDirectory(for: composition)
-            .appendingPathComponent(discreteAudioCacheFilename(for: composition,
-                                                               channelLimit: channelLimit,
-                                                               bitsPerSample: bitsPerSample))
+        let url = discreteAudioCacheURL(for: composition, channelLimit: channelLimit,
+                                        bitsPerSample: bitsPerSample)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         DiskCacheJanitor.markUsed(url)
         return url
+    }
+
+    /// Where the discrete WAV of this width and sample size is cached,
+    /// whether or not it has been extracted yet.
+    public static func discreteAudioCacheURL(for composition: DCPComposition,
+                                             channelLimit: Int? = nil,
+                                             bitsPerSample: Int = 16) -> URL {
+        cacheDirectory(for: composition)
+            .appendingPathComponent(discreteAudioCacheFilename(for: composition,
+                                                               channelLimit: channelLimit,
+                                                               bitsPerSample: bitsPerSample))
     }
 
     /// The width is part of the NAME. Without it a six-channel extraction and
@@ -523,7 +574,8 @@ public final class DCPMediaExtractor {
         let dir = Self.cacheDirectory(for: composition)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let wavURL = dir.appendingPathComponent(
-            monitor.map { Self.audioCacheFilename(for: composition, monitor: $0) }
+            monitor.map { Self.audioCacheFilename(for: composition, monitor: $0,
+                                                  bitsPerSample: bitsPerSample) }
                 ?? Self.discreteAudioCacheFilename(for: composition,
                                                    channelLimit: channelLimit,
                                                    bitsPerSample: bitsPerSample))
@@ -553,9 +605,11 @@ public final class DCPMediaExtractor {
             // outputs may legitimately be fed a six-channel package.
             channels = min(probed, channelLimit ?? probed)
         }
-        // 16-bit, but for a discrete pass asked for the DCP's own 24 bits. A
-        // monitoring mix is always 16-bit: it is summed and scaled anyway.
-        let bytesPerSample = (monitor == nil && bitsPerSample == 24) ? 3 : 2
+        // 16-bit, but for a pass asked for the DCP's own 24 bits. A mix was
+        // always 16-bit, "summed and scaled anyway": a stereo mix exported in
+        // a 24-bit track then had its low eight bits empty. A sum of 24-bit
+        // samples is worth 24 bits when the file is one to keep.
+        let bytesPerSample = bitsPerSample == 24 ? 3 : 2
         let bytesPerFrame = channels * bytesPerSample
         // The scratch file exists only for the caching path. A streaming caller
         // is avoiding exactly this file.
@@ -726,7 +780,10 @@ public final class DCPMediaExtractor {
         guard rename(rawURL.path, wavURL.path) == 0 else {
             throw ExtractError.failed("could not move the extracted sound into the cache (errno \(errno))")
         }
-        Self.pruneStaleAudioCaches(for: composition)
+        // Not after an export's own extraction: its job holds the composition
+        // as it was queued, and pruning by that one would take the files of
+        // the composition as it is now — the player's among them.
+        if bytesPerSample != 3 { Self.pruneStaleAudioCaches(for: composition) }
         // A new feature-length WAV is the moment the cache grows: hold it to
         // its limits now rather than at the next launch.
         DispatchQueue.global(qos: .utility).async { Self.sweepCache(keeping: composition) }
